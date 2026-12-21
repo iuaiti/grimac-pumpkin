@@ -7,7 +7,8 @@ pub mod ticker;
 
 use std::collections::VecDeque;
 
-use pumpkin_data::{BlockDirection, Fluid};
+use pumpkin_data::fluid::Fluid;
+use pumpkin_data::BlockDirection;
 
 use crate::collisions::{BlockProperties, Collisions, effect_ids, riptide_velocity};
 use crate::config::GrimConfig;
@@ -17,7 +18,7 @@ use crate::data::{
 };
 use crate::entities::{CompensatedEntities, CompensatedFireworks, EntityKind};
 use crate::latency::now_millis;
-use crate::math::{Aabb, GrimMath, ReachUtils, TrigHandler, Vec2f, Vec3d};
+use crate::math::{Aabb, GrimMath, TrigHandler, Vec2f, Vec3d};
 use crate::world::CompensatedWorld;
 
 /// All physics/movement state owned by a player during prediction ticks.
@@ -1551,8 +1552,12 @@ impl MovementCheckRunner {
         ps.min_attack_slow = 0;
         ps.max_attack_slow = 0;
         ps.trig.set_offset(offset, ps.actual_movement, ps.start_tick_client_vel, ps.yaw);
-        ps.point_three.end_of_tick(ps, world);
-        ps.sneaking_estimator.update(ps);
+        let mut pt3 = ps.point_three.clone();
+        pt3.end_of_tick(ps, world);
+        ps.point_three = pt3;
+        let mut sneak = ps.sneaking_estimator.clone();
+        sneak.update(ps);
+        ps.sneaking_estimator = sneak;
 
         outcome
     }

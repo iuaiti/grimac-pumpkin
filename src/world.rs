@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 
 use pumpkin_data::block_state::BlockState;
-use pumpkin_data::{Block, BlockDirection, BlockStateId, Fluid};
+use pumpkin_data::fluid::Fluid;
+use pumpkin_data::{Block, BlockDirection, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
 use rustc_hash::FxHashMap;
 

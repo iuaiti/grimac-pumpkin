@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use pumpkin_core::command::CommandSender;
-use pumpkin_core::command::argument_builder::{ArgumentBuilder, command};
+use pumpkin_core::command::argument_builder::{ArgumentBuilder, command, literal};
 use pumpkin_core::command::context::command_context::CommandContext;
 use pumpkin_core::command::node::{CommandExecutor, CommandExecutorResult};
 use pumpkin_core::plugin::api::context::Context;
@@ -36,7 +35,7 @@ impl CommandExecutor for SimpleSubcommand {
         };
         match self.kind {
             SubKind::Alerts => {
-                if let CommandSender::Player(p) = &ctx.source {
+                if let Some(p) = ctx.source.player_or_none() {
                     let on = self.state.alerts.toggle_alerts(p.gameprofile.id);
                     let tpl = if on {
                         &cfg.messages.alerts_enabled
@@ -47,7 +46,7 @@ impl CommandExecutor for SimpleSubcommand {
                 }
             }
             SubKind::Verbose => {
-                if let CommandSender::Player(p) = &ctx.source {
+                if let Some(p) = ctx.source.player_or_none() {
                     let on = self.state.alerts.toggle_verbose(p.gameprofile.id);
                     let tpl = if on {
                         &cfg.messages.verbose_enabled
@@ -58,7 +57,7 @@ impl CommandExecutor for SimpleSubcommand {
                 }
             }
             SubKind::Brands => {
-                if let CommandSender::Player(p) = &ctx.source {
+                if let Some(p) = ctx.source.player_or_none() {
                     let on = self.state.alerts.toggle_brands(p.gameprofile.id);
                     let tpl = if on {
                         &cfg.messages.brands_enabled
@@ -108,7 +107,7 @@ impl CommandExecutor for SimpleSubcommand {
 
 pub fn register_all(context: &Context, state: &Arc<GrimState>) {
     let sub = |name: &'static str, kind: SubKind| {
-        command(name, "GrimAC subcommand").executes(SimpleSubcommand {
+        literal(name).executes(SimpleSubcommand {
             state: Arc::clone(state),
             kind,
         })

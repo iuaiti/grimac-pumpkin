@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use pumpkin_data::block_state::BlockState;
-use pumpkin_data::{Block, BlockDirection};
+use pumpkin_data::Block;
 use pumpkin_util::math::position::BlockPos;
 
 use crate::data::{MainSupportingBlockData, Movement, StuckSpeed};

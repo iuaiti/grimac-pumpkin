@@ -244,7 +244,7 @@ impl SteppedInterpolation {
     pub const SNAP_DISTANCE_SQUARED: f64 = 4096.0;
 
     #[must_use]
-    pub const fn new(pos: Vec3d, update_interval: i32, interpolation_ticks: i32) -> Self {
+    pub fn new(pos: Vec3d, update_interval: i32, interpolation_ticks: i32) -> Self {
         let box_ = Aabb::new(pos.x, pos.y, pos.z, pos.x, pos.y, pos.z);
         Self {
             current: box_,

@@ -224,9 +224,11 @@ impl Plugin for GrimPumpkinPlugin {
     }
 }
 
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub static PUMPKIN_API_VERSION: u32 = PLUGIN_API_VERSION;
 
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub static METADATA: LazyLock<PluginMetadata> = LazyLock::new(|| PluginMetadata {
     name: "grimac-pumpkin".to_owned(),
@@ -247,6 +249,7 @@ pub static METADATA: LazyLock<PluginMetadata> = LazyLock::new(|| PluginMetadata 
     ],
 });
 
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub fn plugin() -> Box<dyn Plugin> {
     Box::new(GrimPumpkinPlugin::new())

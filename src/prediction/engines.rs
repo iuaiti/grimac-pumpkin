@@ -2,7 +2,7 @@
 //! `Boat`, `HappyGhast`, `NautilusWater`, `Rideable*`) ported 1:1 from GrimAC.
 
 use crate::collisions::{
-    BlockProperties, Collisions, effect_ids, fluid_falling_adjusted_movement, jump_from_ground,
+    BlockProperties, Collisions, effect_ids, jump_from_ground,
     riptide_velocity,
 };
 use crate::config::GrimConfig;
@@ -205,7 +205,8 @@ impl PredictionEngine {
             let air_mod = entities.self_entity.attributes.air_drag_modifier.get() as f32;
             let has_slow_falling = entities.entity_in_control().has_potion(effect_ids::SLOW_FALLING);
             for _ in 0..2 {
-                Self::static_normal_end_of_tick(ps, &mut sim, sim.y, None, has_slow_falling, air_mod);
+                let sy = sim.y;
+                Self::static_normal_end_of_tick(ps, &mut sim, sy, None, has_slow_falling, air_mod);
                 velocities.push(VectorData::new(sim, VectorType::Lenience));
             }
         }

@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::checks::{CheckSuite, FlagEvent};
 use crate::config::GrimConfig;
 use crate::data::{
-    BlockBreakContext, BlockPlaceContext, BlockPlaceSnapshot, PacketStateData, PlayerBlockHistory,
+    BlockBreakContext, BlockPlaceContext, PacketStateData, PlayerBlockHistory,
     RelativeFlags, RotationData, VehicleData,
 };
 use crate::entities::{
@@ -61,7 +61,6 @@ pub struct GrimPlayer {
     pub fireworks: CompensatedFireworks,
     pub block_history: PlayerBlockHistory,
     pub pending_rotations: VecDeque<RotationData>,
-    pub queued_places: VecDeque<BlockPlaceSnapshot>,
     pub queued_breaks: VecDeque<BlockBreakContext>,
     pub setback: SetbackTeleportUtil,
     pub checks: CheckSuite,
@@ -100,7 +99,6 @@ impl GrimPlayer {
             fireworks: CompensatedFireworks::default(),
             block_history: PlayerBlockHistory::default(),
             pending_rotations: VecDeque::new(),
-            queued_places: VecDeque::new(),
             queued_breaks: VecDeque::new(),
             setback: SetbackTeleportUtil::default(),
             checks,
@@ -404,10 +402,6 @@ impl GrimPlayer {
                 &TextComponent::text(timeout_msg.to_owned()),
             );
         }
-    }
-
-    pub fn push_place_snapshot(&mut self, snap: BlockPlaceSnapshot) {
-        self.queued_places.push_back(snap);
     }
 
     #[must_use]

@@ -5,13 +5,13 @@ use crate::collisions::{
     BlockProperties, Collisions, effect_ids, fluid_falling_adjusted_movement,
 };
 use crate::config::GrimConfig;
-use crate::data::{Movement, PacketStateData, StuckSpeed, VectorData, VectorType, VehicleData, VelocityData};
+use crate::data::{Movement, PacketStateData, StuckSpeed, VectorData, VehicleData, VelocityData};
 use crate::entities::{CompensatedEntities, CompensatedFireworks, CompensatedInventory, EntityKind};
 use crate::math::{Aabb, GrimMath, Vec3d};
 use crate::world::CompensatedWorld;
 
 use super::engines::{EngineKind, PredictionEngine};
-use super::{ModernInputTransformer, PhysicsState, PlayerBaseTick};
+use super::{ModernInputTransformer, PhysicsState};
 
 pub struct MovementTicker;
 
