@@ -600,7 +600,7 @@ pub fn predict_placement(
         | BlockPlaceRule::BigDripleaf | BlockPlaceRule::SmallDripleaf | BlockPlaceRule::Fire
         | BlockPlaceRule::TripwireHook | BlockPlaceRule::CaveVine | BlockPlaceRule::WeepingVine
         | BlockPlaceRule::TwistedVine | BlockPlaceRule::Vine | BlockPlaceRule::Mushroom
-        | BlockPlaceRule::PowderSnowBucket | BlockPlaceRule::GameMaster => {}
+        | BlockPlaceRule::PowderSnowBucket | BlockPlaceRule::GameMaster | BlockPlaceRule::Grindstone => {}
     }
 
     Some(PlacementOutcome {
