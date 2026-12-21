@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use pumpkin_data::block_state::BlockState;
-use pumpkin_data::Block;
+use pumpkin_data::{Block, Property, PropertyKey};
 use pumpkin_util::math::position::BlockPos;
 
 use crate::data::{MainSupportingBlockData, Movement, StuckSpeed};
@@ -1050,8 +1050,10 @@ impl Collisions {
             }
             "bubble_column" if magic => {
                 let above_air = world.get_block_state(pos.0.x, pos.0.y + 1, pos.0.z).is_air();
-                // Without block-property drag flag we inspect `drag=true` via state id helper:
-                let is_drag = state.is_solid_block(); // conservative placeholder until property query
+                let is_drag = matches!(
+                    state.id.to_block().get_property(state.id, PropertyKey::Drag),
+                    Some(Property::Drag(true))
+                );
                 if is_boat {
                     if !above_air {
                         vel.y = if is_drag {

@@ -13,6 +13,7 @@ pub mod data;
 pub mod entities;
 pub mod latency;
 pub mod math;
+pub mod outbound;
 pub mod packets;
 pub mod player;
 pub mod prediction;

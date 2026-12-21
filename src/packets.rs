@@ -1140,6 +1140,303 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                 gp.schedule_or_apply(tx, LatencyTask::ConfirmPrediction(seq.0));
             }
         }
+        id if id == clientbound::play::LEVEL_CHUNK_WITH_LIGHT.0 => {
+            let tx = gp.tx.last_sent_id();
+            if let Some(col) = crate::outbound::decode_chunk_column(
+                &mut payload,
+                gp.world.min_height,
+                gp.world.max_height,
+                tx,
+            ) {
+                gp.schedule_or_apply(tx, LatencyTask::LoadChunk(col));
+            }
+        }
+        id if id == clientbound::play::SECTION_BLOCKS_UPDATE.0 => {
+            if let Some(updates) = crate::outbound::decode_section_blocks_update(&mut payload) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::MultiBlockUpdate(updates));
+            }
+        }
+        id if id == clientbound::play::ADD_ENTITY.0 => {
+            if let Some(spawn) = crate::outbound::decode_spawn_entity(&mut payload) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::SpawnEntity(spawn));
+            }
+        }
+        id if id == clientbound::play::MOVE_ENTITY_POS.0 => {
+            if let Some(mv) = crate::outbound::decode_entity_pos_delta(&mut payload, false) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::MoveEntityDelta(mv));
+            }
+        }
+        id if id == clientbound::play::MOVE_ENTITY_POS_ROT.0 => {
+            if let Some(mv) = crate::outbound::decode_entity_pos_delta(&mut payload, true) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::MoveEntityDelta(mv));
+            }
+        }
+        id if id == clientbound::play::MOVE_ENTITY_ROT.0 => {
+            if let Some((entity_id, yaw, pitch, _on_ground)) =
+                crate::outbound::decode_entity_rot(&mut payload)
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(
+                    tx,
+                    LatencyTask::RotateEntity {
+                        entity_id,
+                        yaw,
+                        pitch,
+                    },
+                );
+            }
+        }
+        id if id == clientbound::play::TELEPORT_ENTITY.0 => {
+            if let Some(tp) = crate::outbound::decode_teleport_entity(&mut payload) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::TeleportEntity(tp));
+            }
+        }
+        id if id == clientbound::play::ENTITY_POSITION_SYNC.0 => {
+            if let Some(sync) = crate::outbound::decode_entity_position_sync(&mut payload) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::SyncEntityPos(sync));
+            }
+        }
+        id if id == clientbound::play::REMOVE_ENTITIES.0 => {
+            if let Some(ids) = crate::outbound::decode_remove_entities(&mut payload) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::RemoveEntities(ids));
+            }
+        }
+        id if id == clientbound::play::SET_PASSENGERS.0 => {
+            if let Some((vehicle_id, passengers)) =
+                crate::outbound::decode_set_passengers(&mut payload)
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(
+                    tx,
+                    LatencyTask::SetPassengers {
+                        vehicle_id,
+                        passengers,
+                    },
+                );
+                if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
+                    event.extra_packets.push((ping_id, ping_payload.into()));
+                }
+            }
+        }
+        id if id == clientbound::play::UPDATE_ATTRIBUTES.0 => {
+            if let Some((entity_id, attrs)) =
+                crate::outbound::decode_update_attributes(&mut payload)
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::UpdateAttributes { entity_id, attrs });
+                if entity_id == gp.entity_id
+                    || gp.entities.server_player_vehicle == Some(entity_id)
+                {
+                    if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
+                        event.extra_packets.push((ping_id, ping_payload.into()));
+                    }
+                }
+            }
+        }
+        id if id == clientbound::play::UPDATE_MOB_EFFECT.0 => {
+            if let Some((entity_id, effect_id, amplifier, _duration, _flags)) =
+                crate::outbound::decode_update_mob_effect(&mut payload)
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(
+                    tx,
+                    LatencyTask::UpdateMobEffect {
+                        entity_id,
+                        effect_id,
+                        amplifier,
+                    },
+                );
+                if entity_id == gp.entity_id
+                    && let Some((ping_id, ping_payload)) = gp.build_ping_packet()
+                {
+                    event.extra_packets.push((ping_id, ping_payload.into()));
+                }
+            }
+        }
+        id if id == clientbound::play::REMOVE_MOB_EFFECT.0 => {
+            if let Some((entity_id, effect_id)) =
+                crate::outbound::decode_remove_mob_effect(&mut payload)
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::RemoveMobEffect { entity_id, effect_id });
+                if entity_id == gp.entity_id
+                    && let Some((ping_id, ping_payload)) = gp.build_ping_packet()
+                {
+                    event.extra_packets.push((ping_id, ping_payload.into()));
+                }
+            }
+        }
+        id if id == clientbound::play::ADD_ENTITY_MOTION.0 => {
+            if let Some((entity_id, impulse)) =
+                crate::outbound::decode_add_entity_motion(&mut payload)
+            {
+                let target_id = gp.entities.server_player_vehicle.unwrap_or(gp.entity_id);
+                if entity_id == target_id {
+                    let tx = gp.tx.last_sent_id();
+                    gp.checks
+                        .velocity
+                        .add_explosion(tx, gp.setback.is_sending_setback, impulse);
+                    if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
+                        event.extra_packets.push((ping_id, ping_payload.into()));
+                    }
+                }
+            }
+        }
+        id if id == clientbound::play::EXPLODE.0 => {
+            let _ = crate::outbound::decode_explode(&mut payload);
+            if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
+                event.extra_packets.push((ping_id, ping_payload.into()));
+            }
+        }
+        id if id == clientbound::play::SET_ENTITY_DATA.0 => {
+            if let Some((entity_id, patch)) =
+                crate::outbound::decode_entity_metadata_flags(&mut payload)
+                && entity_id == gp.entity_id
+                && patch.has_any()
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(
+                    tx,
+                    LatencyTask::SetMetadataFlags {
+                        is_gliding: patch.is_gliding,
+                        is_swimming: patch.is_swimming,
+                        is_sprinting: patch.is_sprinting,
+                        has_gravity: patch.has_gravity,
+                        frozen_ticks: patch.frozen_ticks,
+                        is_riptide: patch.is_riptide,
+                        active_use: patch.active_use,
+                        marked_tx: tx,
+                    },
+                );
+                if let Some(hp) = patch.health {
+                    gp.schedule_or_apply(
+                        if hp <= 0.0 { tx } else { tx + 1 },
+                        LatencyTask::SetDead(hp <= 0.0),
+                    );
+                }
+                if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
+                    event.extra_packets.push((ping_id, ping_payload.into()));
+                }
+            }
+        }
+        id if id == clientbound::play::INITIALIZE_BORDER.0 => {
+            if let Some(border) = crate::outbound::decode_initialize_border(&mut payload) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::InitBorder(border));
+            }
+        }
+        id if id == clientbound::play::LOGIN.0 => {
+            if let Some((entity_id, min_y, height, gamemode)) =
+                crate::outbound::decode_login_dimension(&mut payload)
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(
+                    tx,
+                    LatencyTask::SetDimension {
+                        entity_id: Some(entity_id),
+                        min_y,
+                        height,
+                        gamemode,
+                        data_kept: 0,
+                        is_respawn: false,
+                    },
+                );
+            }
+        }
+        id if id == clientbound::play::RESPAWN.0 => {
+            if let Some((min_y, height, gamemode, data_kept)) =
+                crate::outbound::decode_respawn(&mut payload)
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(
+                    tx,
+                    LatencyTask::SetDimension {
+                        entity_id: None,
+                        min_y,
+                        height,
+                        gamemode,
+                        data_kept,
+                        is_respawn: true,
+                    },
+                );
+                if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
+                    event.extra_packets.push((ping_id, ping_payload.into()));
+                }
+            }
+        }
+        id if id == clientbound::play::SET_CAMERA.0 => {
+            if let Some(cam_id) = crate::outbound::decode_set_camera(&mut payload) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::SetCamera(cam_id));
+                if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
+                    event.extra_packets.push((ping_id, ping_payload.into()));
+                }
+            }
+        }
+        id if id == clientbound::play::SET_PLAYER_INVENTORY.0 => {
+            if let Some((slot, item)) = crate::outbound::decode_set_player_inventory(&mut payload) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(
+                    tx,
+                    LatencyTask::SetInventorySlot {
+                        window_id: 0,
+                        state_id: gp.inventory.state_id,
+                        slot,
+                        direct: true,
+                        item,
+                    },
+                );
+            }
+        }
+        id if id == clientbound::play::CONTAINER_SET_SLOT.0 => {
+            if let Some((window_id, state_id, slot, item)) =
+                crate::outbound::decode_set_container_slot(&mut payload)
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(
+                    tx,
+                    LatencyTask::SetInventorySlot {
+                        window_id,
+                        state_id,
+                        slot: i32::from(slot),
+                        direct: false,
+                        item,
+                    },
+                );
+            }
+        }
+        id if id == clientbound::play::CONTAINER_SET_CONTENT.0 => {
+            if let Some((window_id, state_id, items)) =
+                crate::outbound::decode_set_container_content(&mut payload)
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(
+                    tx,
+                    LatencyTask::SetInventoryContent {
+                        window_id,
+                        state_id,
+                        items,
+                    },
+                );
+            }
+        }
+        id if id == clientbound::play::CONTAINER_CLOSE.0 => {
+            let tx = gp.tx.last_sent_id();
+            gp.schedule_or_apply(tx, LatencyTask::CloseContainer);
+        }
+        id if id == clientbound::play::SET_HELD_SLOT.0 => {
+            if let Some(slot) = crate::outbound::decode_set_held_slot(&mut payload) {
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::SetHeldSlot(slot));
+            }
+        }
         _ => {}
     }
 }

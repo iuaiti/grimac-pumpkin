@@ -1,0 +1,842 @@
+//! Zero-panic Java `26.4.1` outbound (`clientbound::play`) packet decoders backed by
+//! PumpkinMC's exact wire layout and `pumpkin_data` registries.
+
+use pumpkin_data::dimension::Dimension;
+use pumpkin_data::entity::EntityType;
+use pumpkin_data::meta_data_type::MetaDataType;
+use pumpkin_protocol::ServerPacket;
+use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
+use pumpkin_protocol::codec::lp_vector_3d::LpVector3d;
+use pumpkin_protocol::java::client::play::CRespawn;
+use pumpkin_protocol::ser::{NetworkReadExt, NetworkReadSliceExt};
+use pumpkin_util::GameMode;
+use pumpkin_util::version::JavaMinecraftVersion;
+use uuid::Uuid;
+
+use crate::data::RelativeFlags;
+use crate::entities::{AttributeModifier, EntityKind, ModifierOp, TrackedItem};
+use crate::math::Vec3d;
+use crate::world::{ChunkColumn, ChunkSection};
+
+const VERSION: JavaMinecraftVersion = JavaMinecraftVersion::V_26_4_1;
+const MAX_MULTI_BLOCK_UPDATES: i32 = 4096;
+const MAX_ENTITY_BATCH: i32 = 65_536;
+const MAX_ATTRIBUTES_PER_PACKET: i32 = 256;
+const MAX_MODIFIERS_PER_ATTR: i32 = 256;
+const MAX_CONTAINER_SLOTS: i32 = 256;
+
+/// Decoded `ADD_ENTITY` payload.
+#[derive(Debug, Clone)]
+pub struct DecodedSpawnEntity {
+    pub entity_id: i32,
+    pub uuid: Uuid,
+    pub entity_type_id: i32,
+    pub kind: EntityKind,
+    pub width: f32,
+    pub height: f32,
+    pub pos: Vec3d,
+    pub velocity: Vec3d,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub data: i32,
+}
+
+/// Decoded `MOVE_ENTITY_POS` / `MOVE_ENTITY_POS_ROT` payload (`26.3+`/`26.4.1`).
+#[derive(Debug, Clone, Copy)]
+pub struct DecodedEntityMove {
+    pub entity_id: i32,
+    pub dx: f64,
+    pub dy: f64,
+    pub dz: f64,
+    pub yaw: Option<f32>,
+    pub pitch: Option<f32>,
+    pub on_ground: bool,
+    pub steps: i32,
+}
+
+/// Decoded `TELEPORT_ENTITY` payload.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodedEntityTeleport {
+    pub entity_id: i32,
+    pub pos: Vec3d,
+    pub delta: Vec3d,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub flags: RelativeFlags,
+    pub on_ground: bool,
+}
+
+/// Decoded `ENTITY_POSITION_SYNC` payload (`26.4.1`).
+#[derive(Debug, Clone, Copy)]
+pub struct DecodedEntityPosSync {
+    pub entity_id: i32,
+    pub path_steps: i32,
+    pub pos: Vec3d,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub head_yaw: f32,
+    pub on_ground: bool,
+}
+
+/// Decoded attribute snapshot entry inside `UPDATE_ATTRIBUTES`.
+#[derive(Debug, Clone)]
+pub struct DecodedAttribute {
+    pub attr_id: i32,
+    pub base: f64,
+    pub modifiers: Vec<AttributeModifier>,
+}
+
+/// Decoded `EXPLODE` metadata (`26.4.1`; impulse arrives via `ADD_ENTITY_MOTION`).
+#[derive(Debug, Clone, Copy)]
+pub struct DecodedExplode {
+    pub center: Vec3d,
+    pub radius: f32,
+    pub block_count: i32,
+}
+
+/// Decoded `INITIALIZE_BORDER` payload.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodedInitBorder {
+    pub center_x: f64,
+    pub center_z: f64,
+    pub old_diameter: f64,
+    pub new_diameter: f64,
+    pub speed_ticks: i64,
+}
+
+/// Subset of `SET_ENTITY_DATA` fields needed by GrimAC prediction.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetadataPatch {
+    pub is_gliding: Option<bool>,
+    pub is_swimming: Option<bool>,
+    pub is_sprinting: Option<bool>,
+    pub has_gravity: Option<bool>,
+    pub frozen_ticks: Option<i32>,
+    pub is_riptide: Option<bool>,
+    pub active_use: Option<(bool, bool)>,
+    pub health: Option<f32>,
+}
+
+impl MetadataPatch {
+    #[must_use]
+    pub const fn has_any(&self) -> bool {
+        self.is_gliding.is_some()
+            || self.is_swimming.is_some()
+            || self.is_sprinting.is_some()
+            || self.has_gravity.is_some()
+            || self.frozen_ticks.is_some()
+            || self.is_riptide.is_some()
+            || self.active_use.is_some()
+            || self.health.is_some()
+    }
+}
+
+/// Convert `pumpkin_data::entity::EntityType` into GrimAC `EntityKind` and `(width, height)`.
+#[must_use]
+pub fn classify_entity_type(type_id: i32) -> (EntityKind, f32, f32) {
+    let Ok(raw) = u16::try_from(type_id) else {
+        return (EntityKind::Generic, 0.6, 1.8);
+    };
+    let Some(et) = EntityType::from_raw(raw) else {
+        return (EntityKind::Generic, 0.6, 1.8);
+    };
+    let kind = match et.resource_name {
+        "player" => EntityKind::Player,
+        n if n.ends_with("_boat") || n.ends_with("_raft") => EntityKind::Boat,
+        n if n.ends_with("minecart") => EntityKind::Minecart,
+        "armor_stand" => EntityKind::ArmorStand,
+        "shulker" => EntityKind::Shulker,
+        "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "llama" | "trader_llama" => {
+            EntityKind::Horse
+        }
+        "camel" => EntityKind::Camel,
+        "pig" => EntityKind::Pig,
+        "strider" => EntityKind::Strider,
+        "happy_ghast" => EntityKind::HappyGhast,
+        "nautilus" | "zombie_nautilus" => EntityKind::Nautilus,
+        "end_crystal" => EntityKind::EndCrystal,
+        "fishing_bobber" => EntityKind::FishingBobber,
+        "ender_dragon" => EntityKind::EnderDragon,
+        "firework_rocket" => EntityKind::FireworkRocket,
+        "slime" | "magma_cube" => EntityKind::SlimeLike,
+        "item" | "experience_orb" | "area_effect_cloud" | "marker" | "text_display"
+        | "item_display" | "block_display" | "falling_block" | "tnt" | "lightning_bolt" => {
+            EntityKind::UnHittable
+        }
+        _ => EntityKind::Generic,
+    };
+    (kind, et.dimension[0], et.dimension[1])
+}
+
+/// Convert `u8` protocol angle step to degrees.
+#[inline]
+#[must_use]
+pub fn byte_angle_to_deg(angle: u8) -> f32 {
+    f32::from(angle) * (360.0_f32 / 256.0_f32)
+}
+
+/// Map dimension ID (`0..=3`) to `(min_y, height)`.
+#[must_use]
+pub const fn dimension_bounds_by_id(id: i32) -> (i32, i32) {
+    match id {
+        1 => (Dimension::OVERWORLD_CAVES.min_y, Dimension::OVERWORLD_CAVES.height),
+        2 => (Dimension::THE_END.min_y, Dimension::THE_END.height),
+        3 => (Dimension::THE_NETHER.min_y, Dimension::THE_NETHER.height),
+        _ => (Dimension::OVERWORLD.min_y, Dimension::OVERWORLD.height),
+    }
+}
+
+/// Convert protocol gamemode ID to `GameMode`.
+#[must_use]
+pub const fn gamemode_from_id(id: u8) -> GameMode {
+    match id {
+        1 => GameMode::Creative,
+        2 => GameMode::Adventure,
+        3 => GameMode::Spectator,
+        _ => GameMode::Survival,
+    }
+}
+
+/// Skip `n` bytes from a borrowed slice cursor safely.
+fn skip_bytes(buf: &mut &[u8], n: usize) -> Option<()> {
+    if buf.len() < n {
+        return None;
+    }
+    *buf = &buf[n..];
+    Some(())
+}
+
+/// Decode a `1.21.5+`/`26.4.1` `PalettedContainer` for block states (4096 entries).
+fn decode_block_section_palette(buf: &mut &[u8]) -> Option<Box<[u16; 4096]>> {
+    let bits = buf.get_u8().ok()?;
+    let mut blocks = Box::new([0_u16; 4096]);
+    if bits == 0 {
+        let single = buf.get_var_int().ok()?.0 as u16;
+        if single != 0 {
+            blocks.fill(single);
+        }
+        return Some(blocks);
+    }
+
+    let bpe = usize::from(bits);
+    if bpe == 0 || bpe > 32 {
+        return None;
+    }
+    let palette = if bits <= 8 {
+        let len = buf.get_var_int().ok()?.0;
+        if !(0..=4096).contains(&len) {
+            return None;
+        }
+        let mut p = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            p.push(buf.get_var_int().ok()?.0 as u16);
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    let entries_per_long = 64 / bpe;
+    if entries_per_long == 0 {
+        return None;
+    }
+    let long_count = 4096_usize.div_ceil(entries_per_long);
+    let mask = if bpe >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << bpe) - 1
+    };
+
+    let mut idx = 0_usize;
+    for _ in 0..long_count {
+        let word = buf.get_i64_be().ok()? as u64;
+        for slot in 0..entries_per_long {
+            if idx >= 4096 {
+                break;
+            }
+            let raw = (word >> (slot * bpe)) & mask;
+            let state_id = if let Some(ref pal) = palette {
+                pal.get(raw as usize).copied().unwrap_or(0)
+            } else {
+                raw as u16
+            };
+            blocks[idx] = state_id;
+            idx += 1;
+        }
+    }
+    Some(blocks)
+}
+
+/// Skip a `1.21.5+`/`26.4.1` biome `PalettedContainer` (64 entries).
+fn skip_biome_palette(buf: &mut &[u8]) -> Option<()> {
+    let bits = buf.get_u8().ok()?;
+    if bits == 0 {
+        let _ = buf.get_var_int().ok()?;
+        return Some(());
+    }
+    let bpe = usize::from(bits);
+    if bpe == 0 || bpe > 32 {
+        return None;
+    }
+    if bits <= 3 {
+        let len = buf.get_var_int().ok()?.0;
+        if !(0..=1024).contains(&len) {
+            return None;
+        }
+        for _ in 0..len {
+            let _ = buf.get_var_int().ok()?;
+        }
+    }
+    let entries_per_long = 64 / bpe;
+    if entries_per_long == 0 {
+        return None;
+    }
+    let long_count = 64_usize.div_ceil(entries_per_long);
+    let byte_len = long_count.checked_mul(8)?;
+    skip_bytes(buf, byte_len)
+}
+
+/// Decode `LEVEL_CHUNK_WITH_LIGHT` (`26.4.1`) into a `ChunkColumn`.
+pub fn decode_chunk_column(
+    buf: &mut &[u8],
+    min_y: i32,
+    max_y: i32,
+    tx_id: i32,
+) -> Option<ChunkColumn> {
+    let chunk_x = buf.get_i32_be().ok()?;
+    let chunk_z = buf.get_i32_be().ok()?;
+
+    // Heightmaps map (1.21.5+): VarInt count, then (index: VarInt, len: VarInt, len * i64_be).
+    let hm_count = buf.get_var_int().ok()?.0;
+    if !(0..=32).contains(&hm_count) {
+        return None;
+    }
+    for _ in 0..hm_count {
+        let _index = buf.get_var_int().ok()?;
+        let len = buf.get_var_int().ok()?.0;
+        if !(0..=4096).contains(&len) {
+            return None;
+        }
+        skip_bytes(buf, (len as usize).checked_mul(8)?)?;
+    }
+
+    let data_len = buf.get_var_int().ok()?.0;
+    if data_len < 0 || (data_len as usize) > buf.len() {
+        return None;
+    }
+    let mut section_buf = &buf[..data_len as usize];
+    *buf = &buf[data_len as usize..];
+
+    let section_count = ((max_y - min_y).max(0) / 16) as usize;
+    let mut sections = Vec::with_capacity(section_count);
+    for _ in 0..section_count {
+        if section_buf.is_empty() {
+            sections.push(None);
+            continue;
+        }
+        let non_air_count = section_buf.get_i16_be().ok()?;
+        let _liquid_count = section_buf.get_i16_be().ok()?;
+        let blocks = decode_block_section_palette(&mut section_buf)?;
+        skip_biome_palette(&mut section_buf)?;
+        if non_air_count <= 0 {
+            sections.push(None);
+        } else {
+            sections.push(Some(ChunkSection::from_raw_blocks(blocks)));
+        }
+    }
+
+    Some(ChunkColumn::from_sections(chunk_x, chunk_z, sections, tx_id))
+}
+
+/// Decode `SECTION_BLOCKS_UPDATE` (`26.4.1`) into world-space `(x, y, z, state_id)` updates.
+pub fn decode_section_blocks_update(buf: &mut &[u8]) -> Option<Vec<(i32, i32, i32, u16)>> {
+    let packed = buf.get_i64_be().ok()?;
+    let sx = (packed >> 42) as i32;
+    let sz = ((packed << 22) >> 42) as i32;
+    let sy = ((packed << 44) >> 44) as i32;
+
+    let count = buf.get_var_int().ok()?.0;
+    if !(0..=MAX_MULTI_BLOCK_UPDATES).contains(&count) {
+        return None;
+    }
+    let base_x = sx << 4;
+    let base_y = sy << 4;
+    let base_z = sz << 4;
+
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let entry = buf.get_var_long().ok()?.0 as u64;
+        let state_id = (entry >> 12) as u16;
+        let local = (entry & 0xFFF) as i32;
+        let lx = (local >> 8) & 0xF;
+        let lz = (local >> 4) & 0xF;
+        let ly = local & 0xF;
+        out.push((base_x + lx, base_y + ly, base_z + lz, state_id));
+    }
+    Some(out)
+}
+
+/// Decode `ADD_ENTITY` (`26.4.1`).
+pub fn decode_spawn_entity(buf: &mut &[u8]) -> Option<DecodedSpawnEntity> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let uuid = buf.get_uuid().ok()?;
+    let entity_type_id = buf.get_var_int().ok()?.0;
+    let x = buf.get_f64_be().ok()?;
+    let y = buf.get_f64_be().ok()?;
+    let z = buf.get_f64_be().ok()?;
+    let velocity = Vec3d::from_pumpkin(LpVector3d::read(buf).ok()?.0);
+    let pitch = byte_angle_to_deg(buf.get_u8().ok()?);
+    let yaw = byte_angle_to_deg(buf.get_u8().ok()?);
+    let _head_yaw = buf.get_u8().ok()?;
+    let data = buf.get_var_int().ok()?.0;
+    let (kind, width, height) = classify_entity_type(entity_type_id);
+    Some(DecodedSpawnEntity {
+        entity_id,
+        uuid,
+        entity_type_id,
+        kind,
+        width,
+        height,
+        pos: Vec3d::new(x, y, z),
+        velocity,
+        yaw,
+        pitch,
+        data,
+    })
+}
+
+/// Decode `MOVE_ENTITY_POS` (`has_rot = false`) or `MOVE_ENTITY_POS_ROT` (`has_rot = true`) for `26.4.1`.
+pub fn decode_entity_pos_delta(buf: &mut &[u8], has_rot: bool) -> Option<DecodedEntityMove> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let props = buf.get_var_int().ok()?.0;
+    let on_ground = (props & 1) != 0;
+    let steps = props >> 1;
+    let dx = f64::from(buf.get_i16_be().ok()?) / 4096.0;
+    let dy = f64::from(buf.get_i16_be().ok()?) / 4096.0;
+    let dz = f64::from(buf.get_i16_be().ok()?) / 4096.0;
+    let (yaw, pitch) = if has_rot {
+        (
+            Some(byte_angle_to_deg(buf.get_u8().ok()?)),
+            Some(byte_angle_to_deg(buf.get_u8().ok()?)),
+        )
+    } else {
+        (None, None)
+    };
+    Some(DecodedEntityMove {
+        entity_id,
+        dx,
+        dy,
+        dz,
+        yaw,
+        pitch,
+        on_ground,
+        steps,
+    })
+}
+
+/// Decode `MOVE_ENTITY_ROT` (`26.3+`/`26.4.1`: `on_ground` precedes `yaw`/`pitch`).
+pub fn decode_entity_rot(buf: &mut &[u8]) -> Option<(i32, f32, f32, bool)> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let on_ground = buf.get_bool().ok()?;
+    let yaw = byte_angle_to_deg(buf.get_u8().ok()?);
+    let pitch = byte_angle_to_deg(buf.get_u8().ok()?);
+    Some((entity_id, yaw, pitch, on_ground))
+}
+
+/// Decode `TELEPORT_ENTITY` (`26.4.1`).
+pub fn decode_teleport_entity(buf: &mut &[u8]) -> Option<DecodedEntityTeleport> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let x = buf.get_f64_be().ok()?;
+    let y = buf.get_f64_be().ok()?;
+    let z = buf.get_f64_be().ok()?;
+    let dx = buf.get_f64_be().ok()?;
+    let dy = buf.get_f64_be().ok()?;
+    let dz = buf.get_f64_be().ok()?;
+    let yaw = buf.get_f32_be().ok()?;
+    let pitch = buf.get_f32_be().ok()?;
+    let mask = buf.get_i32_be().ok()?;
+    let on_ground = buf.get_bool().ok()?;
+    let mut flags = RelativeFlags(0);
+    for bit in 0..9_u32 {
+        if (mask & (1 << bit)) != 0 {
+            flags = flags.or(RelativeFlags(1 << bit));
+        }
+    }
+    Some(DecodedEntityTeleport {
+        entity_id,
+        pos: Vec3d::new(x, y, z),
+        delta: Vec3d::new(dx, dy, dz),
+        yaw,
+        pitch,
+        flags,
+        on_ground,
+    })
+}
+
+/// Decode `ENTITY_POSITION_SYNC` (`26.4.1`: `path_steps`, no delta `f64`s, includes `head_yaw`).
+pub fn decode_entity_position_sync(buf: &mut &[u8]) -> Option<DecodedEntityPosSync> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let path_steps = buf.get_var_int().ok()?.0;
+    let x = buf.get_f64_be().ok()?;
+    let y = buf.get_f64_be().ok()?;
+    let z = buf.get_f64_be().ok()?;
+    let yaw = buf.get_f32_be().ok()?;
+    let pitch = buf.get_f32_be().ok()?;
+    let head_yaw = buf.get_f32_be().ok()?;
+    let on_ground = buf.get_bool().ok()?;
+    Some(DecodedEntityPosSync {
+        entity_id,
+        path_steps,
+        pos: Vec3d::new(x, y, z),
+        yaw,
+        pitch,
+        head_yaw,
+        on_ground,
+    })
+}
+
+/// Decode `REMOVE_ENTITIES`.
+pub fn decode_remove_entities(buf: &mut &[u8]) -> Option<Vec<i32>> {
+    let count = buf.get_var_int().ok()?.0;
+    if !(0..=MAX_ENTITY_BATCH).contains(&count) {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        ids.push(buf.get_var_int().ok()?.0);
+    }
+    Some(ids)
+}
+
+/// Decode `SET_PASSENGERS`.
+pub fn decode_set_passengers(buf: &mut &[u8]) -> Option<(i32, Vec<i32>)> {
+    let vehicle_id = buf.get_var_int().ok()?.0;
+    let count = buf.get_var_int().ok()?.0;
+    if !(0..=MAX_ENTITY_BATCH).contains(&count) {
+        return None;
+    }
+    let mut passengers = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        passengers.push(buf.get_var_int().ok()?.0);
+    }
+    Some((vehicle_id, passengers))
+}
+
+/// Decode `UPDATE_ATTRIBUTES` (`26.4.1`).
+pub fn decode_update_attributes(buf: &mut &[u8]) -> Option<(i32, Vec<DecodedAttribute>)> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let count = buf.get_var_int().ok()?.0;
+    if !(0..=MAX_ATTRIBUTES_PER_PACKET).contains(&count) {
+        return None;
+    }
+    let mut attrs = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let attr_id = buf.get_var_int().ok()?.0;
+        let base = buf.get_f64_be().ok()?;
+        let mod_count = buf.get_var_int().ok()?.0;
+        if !(0..=MAX_MODIFIERS_PER_ATTR).contains(&mod_count) {
+            return None;
+        }
+        let mut modifiers = Vec::with_capacity(mod_count as usize);
+        for _ in 0..mod_count {
+            let id = buf.get_str_borrowed().ok()?.to_owned();
+            let amount = buf.get_f64_be().ok()?;
+            let op_raw = buf.get_u8().ok()? as i8;
+            if let Some(op) = ModifierOp::from_i8(op_raw) {
+                modifiers.push(AttributeModifier { id, amount, op });
+            }
+        }
+        attrs.push(DecodedAttribute {
+            attr_id,
+            base,
+            modifiers,
+        });
+    }
+    Some((entity_id, attrs))
+}
+
+/// Decode `UPDATE_MOB_EFFECT` (`26.4.1`).
+pub fn decode_update_mob_effect(buf: &mut &[u8]) -> Option<(i32, i32, i32, i32, i8)> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let effect_id = buf.get_var_int().ok()?.0;
+    let amplifier = buf.get_var_int().ok()?.0;
+    let duration = buf.get_var_int().ok()?.0;
+    let flags = buf.get_i8().ok()?;
+    Some((entity_id, effect_id, amplifier, duration, flags))
+}
+
+/// Decode `REMOVE_MOB_EFFECT` (`26.4.1`).
+pub fn decode_remove_mob_effect(buf: &mut &[u8]) -> Option<(i32, i32)> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let effect_id = buf.get_var_int().ok()?.0;
+    Some((entity_id, effect_id))
+}
+
+/// Decode `ADD_ENTITY_MOTION` (`26.4.1` explosion knockback impulse).
+pub fn decode_add_entity_motion(buf: &mut &[u8]) -> Option<(i32, Vec3d)> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let impulse = Vec3d::from_pumpkin(LpVector3d::read(buf).ok()?.0);
+    Some((entity_id, impulse))
+}
+
+/// Decode `EXPLODE` header (`26.4.1`).
+pub fn decode_explode(buf: &mut &[u8]) -> Option<DecodedExplode> {
+    let x = buf.get_f64_be().ok()?;
+    let y = buf.get_f64_be().ok()?;
+    let z = buf.get_f64_be().ok()?;
+    let radius = buf.get_f32_be().ok()?;
+    let block_count = buf.get_i32_be().ok()?;
+    Some(DecodedExplode {
+        center: Vec3d::new(x, y, z),
+        radius,
+        block_count,
+    })
+}
+
+/// Decode `SET_ENTITY_DATA` (`26.4.1`) extracting movement-relevant tracked metadata fields.
+/// Stops cleanly on terminator `0xFF` or complex unsupported value types.
+pub fn decode_entity_metadata_flags(buf: &mut &[u8]) -> Option<(i32, MetadataPatch)> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let mut patch = MetadataPatch::default();
+
+    while !buf.is_empty() {
+        let index = buf.get_u8().ok()?;
+        if index == 0xFF {
+            break;
+        }
+        let type_id = buf.get_var_int().ok()?.0;
+        match type_id {
+            t if t == MetaDataType::BYTE.id => {
+                let val = buf.get_u8().ok()?;
+                if index == 0 {
+                    patch.is_sprinting = Some((val & (1 << 3)) != 0);
+                    patch.is_swimming = Some((val & (1 << 4)) != 0);
+                    patch.is_gliding = Some((val & (1 << 7)) != 0);
+                } else if index == 8 {
+                    let active = (val & 0x01) != 0;
+                    let offhand = (val & 0x02) != 0;
+                    patch.active_use = Some((active, offhand));
+                    patch.is_riptide = Some((val & 0x04) != 0);
+                }
+            }
+            t if t == MetaDataType::INT.id => {
+                let val = buf.get_var_int().ok()?.0;
+                if index == 7 {
+                    patch.frozen_ticks = Some(val);
+                }
+            }
+            t if t == MetaDataType::LONG.id => {
+                let _ = buf.get_var_long().ok()?;
+            }
+            t if t == MetaDataType::FLOAT.id => {
+                let val = buf.get_f32_be().ok()?;
+                if index == 9 {
+                    patch.health = Some(val);
+                }
+            }
+            t if t == MetaDataType::STRING.id => {
+                let _ = buf.get_str_borrowed().ok()?;
+            }
+            t if t == MetaDataType::OPTIONAL_COMPONENT.id => {
+                // Most entities send `false` (absent custom name); stop if rich NBT component follows.
+                if buf.get_bool().ok()? {
+                    break;
+                }
+            }
+            t if t == MetaDataType::ITEM_STACK.id => {
+                if ItemStackSerializer::read_with_version(buf, &VERSION).is_err() {
+                    break;
+                }
+            }
+            t if t == MetaDataType::BOOLEAN.id => {
+                let val = buf.get_bool().ok()?;
+                if index == 5 {
+                    patch.has_gravity = Some(!val);
+                }
+            }
+            t if t == MetaDataType::ROTATIONS.id || t == MetaDataType::VECTOR3.id => {
+                skip_bytes(buf, 12)?;
+            }
+            t if t == MetaDataType::BLOCK_POS.id => {
+                skip_bytes(buf, 8)?;
+            }
+            t if t == MetaDataType::OPTIONAL_BLOCK_POS.id => {
+                if buf.get_bool().ok()? {
+                    skip_bytes(buf, 8)?;
+                }
+            }
+            t if t == MetaDataType::OPTIONAL_LIVING_ENTITY_REFERENCE.id => {
+                if buf.get_bool().ok()? {
+                    let _ = buf.get_uuid().ok()?;
+                }
+            }
+            t if t == MetaDataType::DIRECTION.id
+                || t == MetaDataType::BLOCK_STATE.id
+                || t == MetaDataType::OPTIONAL_BLOCK_STATE.id
+                || t == MetaDataType::OPTIONAL_UNSIGNED_INT.id
+                || t == MetaDataType::POSE.id
+                || t == MetaDataType::CAT_VARIANT.id
+                || t == MetaDataType::CAT_SOUND_VARIANT.id
+                || t == MetaDataType::COW_VARIANT.id
+                || t == MetaDataType::COW_SOUND_VARIANT.id
+                || t == MetaDataType::WOLF_VARIANT.id
+                || t == MetaDataType::WOLF_SOUND_VARIANT.id
+                || t == MetaDataType::FROG_VARIANT.id
+                || t == MetaDataType::PIG_VARIANT.id
+                || t == MetaDataType::PIG_SOUND_VARIANT.id
+                || t == MetaDataType::CHICKEN_VARIANT.id
+                || t == MetaDataType::CHICKEN_SOUND_VARIANT.id
+                || t == MetaDataType::ZOMBIE_NAUTILUS_VARIANT.id
+                || t == MetaDataType::SNIFFER_STATE.id
+                || t == MetaDataType::ARMADILLO_STATE.id
+                || t == MetaDataType::COPPER_GOLEM_STATE.id
+                || t == MetaDataType::WEATHERING_COPPER_STATE.id
+                || t == MetaDataType::HUMANOID_ARM.id
+                || t == MetaDataType::DYE_COLOR.id =>
+            {
+                let _ = buf.get_var_int().ok()?;
+            }
+            t if t == MetaDataType::VILLAGER_DATA.id => {
+                let _ = buf.get_var_int().ok()?;
+                let _ = buf.get_var_int().ok()?;
+                let _ = buf.get_var_int().ok()?;
+            }
+            t if t == MetaDataType::OPTIONAL_GLOBAL_POS.id => {
+                if buf.get_bool().ok()? {
+                    let _ = buf.get_str_borrowed().ok()?;
+                    skip_bytes(buf, 8)?;
+                }
+            }
+            t if t == MetaDataType::QUATERNION.id => {
+                skip_bytes(buf, 16)?;
+            }
+            _ => {
+                // Unknown or NBT-backed metadata (COMPONENT, PARTICLE, etc.); keep parsed prefix.
+                break;
+            }
+        }
+    }
+    Some((entity_id, patch))
+}
+
+/// Decode `INITIALIZE_BORDER`.
+pub fn decode_initialize_border(buf: &mut &[u8]) -> Option<DecodedInitBorder> {
+    let center_x = buf.get_f64_be().ok()?;
+    let center_z = buf.get_f64_be().ok()?;
+    let old_diameter = buf.get_f64_be().ok()?;
+    let new_diameter = buf.get_f64_be().ok()?;
+    let speed_ticks = buf.get_var_long().ok()?.0;
+    Some(DecodedInitBorder {
+        center_x,
+        center_z,
+        old_diameter,
+        new_diameter,
+        speed_ticks,
+    })
+}
+
+/// Decode `LOGIN` (`26.4.1`) returning `(entity_id, min_y, height, gamemode)`.
+pub fn decode_login_dimension(buf: &mut &[u8]) -> Option<(i32, i32, i32, GameMode)> {
+    let entity_id = buf.get_i32_be().ok()?;
+    let _is_hardcore = buf.get_bool().ok()?;
+    let dim_count = buf.get_var_int().ok()?.0;
+    if !(0..=1024).contains(&dim_count) {
+        return None;
+    }
+    for _ in 0..dim_count {
+        let _ = buf.get_str_borrowed().ok()?;
+    }
+    let _max_players = buf.get_var_int().ok()?;
+    let _view_distance = buf.get_var_int().ok()?;
+    let _sim_distance = buf.get_var_int().ok()?;
+    let _reduced_debug = buf.get_bool().ok()?;
+    let _respawn_screen = buf.get_bool().ok()?;
+    let _limited_crafting = buf.get_bool().ok()?;
+    let dim_id = buf.get_var_int().ok()?.0;
+    let dim_name = buf.get_str_borrowed().ok()?;
+    let gm_id = buf.get_var_int().ok()?.0 as u8;
+    let (min_y, height) = Dimension::from_name(dim_name)
+        .map_or_else(|| dimension_bounds_by_id(dim_id), |d| (d.min_y, d.height));
+    Some((entity_id, min_y, height, gamemode_from_id(gm_id)))
+}
+
+/// Decode `RESPAWN` (`26.4.1`) using Pumpkin's own `CRespawn::read`.
+pub fn decode_respawn(buf: &mut &[u8]) -> Option<(i32, i32, GameMode, u8)> {
+    let pkt = CRespawn::read(buf, &VERSION).ok()?;
+    let dim = &pkt.player_spawn_info.dimension;
+    Some((
+        dim.min_y,
+        dim.height,
+        gamemode_from_id(pkt.player_spawn_info.game_mode),
+        pkt.data_kept,
+    ))
+}
+
+/// Decode `SET_CAMERA`.
+pub fn decode_set_camera(buf: &mut &[u8]) -> Option<i32> {
+    Some(buf.get_var_int().ok()?.0)
+}
+
+/// Decode `SET_HELD_SLOT` (`26.4.1` `VarInt`).
+pub fn decode_set_held_slot(buf: &mut &[u8]) -> Option<i32> {
+    Some(buf.get_var_int().ok()?.0)
+}
+
+/// Convert `ItemStackSerializer` into lightweight `TrackedItem`.
+#[must_use]
+fn tracked_from_serializer(stack: &ItemStackSerializer<'_>) -> TrackedItem {
+    let inner = &stack.0;
+    if inner.is_empty() {
+        return TrackedItem::EMPTY;
+    }
+    let is_glider = inner.item.registry_key == "elytra" || inner.item.registry_key.ends_with("elytra");
+    TrackedItem {
+        item_id: inner.item.id,
+        count: inner.item_count,
+        damage: inner.get_damage(),
+        max_damage: 0,
+        riptide_level: 0,
+        knockback_level: 0,
+        efficiency_level: 0,
+        has_aqua_affinity: false,
+        has_soul_speed: false,
+        has_glider: is_glider,
+        attack_range: None,
+        min_attack_charge: None,
+        is_consumable: false,
+        is_always_usable: false,
+    }
+}
+
+/// Decode `SET_PLAYER_INVENTORY` (`26.4.1`, zero `Box::leak`).
+pub fn decode_set_player_inventory(buf: &mut &[u8]) -> Option<(i32, TrackedItem)> {
+    let slot = buf.get_var_int().ok()?.0;
+    let stack = ItemStackSerializer::read_with_version(buf, &VERSION).ok()?;
+    Some((slot, tracked_from_serializer(&stack)))
+}
+
+/// Decode `CONTAINER_SET_SLOT` (`26.4.1`, zero `Box::leak`).
+pub fn decode_set_container_slot(buf: &mut &[u8]) -> Option<(i32, i32, i16, TrackedItem)> {
+    let window_id = buf.get_container_id(&VERSION).ok()?.0;
+    let state_id = buf.get_var_int().ok()?.0;
+    let slot = buf.get_i16_be().ok()?;
+    let stack = ItemStackSerializer::read_with_version(buf, &VERSION).ok()?;
+    Some((window_id, state_id, slot, tracked_from_serializer(&stack)))
+}
+
+/// Decode `CONTAINER_SET_CONTENT` (`26.4.1`, zero `Box::leak`).
+pub fn decode_set_container_content(buf: &mut &[u8]) -> Option<(i32, i32, Vec<TrackedItem>)> {
+    let window_id = buf.get_container_id(&VERSION).ok()?.0;
+    let state_id = buf.get_var_int().ok()?.0;
+    let count = buf.get_var_int().ok()?.0;
+    if !(0..=MAX_CONTAINER_SLOTS).contains(&count) {
+        return None;
+    }
+    let mut items = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let stack = ItemStackSerializer::read_with_version(buf, &VERSION).ok()?;
+        items.push(tracked_from_serializer(&stack));
+    }
+    let _carried = ItemStackSerializer::read_with_version(buf, &VERSION).ok()?;
+    Some((window_id, state_id, items))
+}

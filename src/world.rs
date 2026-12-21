@@ -40,6 +40,29 @@ impl Default for ChunkSection {
 }
 
 impl ChunkSection {
+    #[must_use]
+    pub fn from_raw_blocks(blocks: Box<[u16; 4096]>) -> Self {
+        let mut non_air_count = 0_u16;
+        let mut fluid_count = 0_u16;
+        for &raw in blocks.iter() {
+            if raw == 0 {
+                continue;
+            }
+            let st = BlockStateId::new_or_air(raw).to_state();
+            if !st.is_air() {
+                non_air_count = non_air_count.saturating_add(1);
+            }
+            if st.is_liquid() {
+                fluid_count = fluid_count.saturating_add(1);
+            }
+        }
+        Self {
+            blocks,
+            non_air_count,
+            fluid_count,
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn index(lx: i32, ly: i32, lz: i32) -> usize {
@@ -103,6 +126,21 @@ impl ChunkColumn {
             x,
             z,
             sections: vec![None; section_count],
+            transaction,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_sections(
+        x: i32,
+        z: i32,
+        sections: Vec<Option<ChunkSection>>,
+        transaction: i32,
+    ) -> Self {
+        Self {
+            x,
+            z,
+            sections,
             transaction,
         }
     }

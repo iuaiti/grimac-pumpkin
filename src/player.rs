@@ -164,6 +164,317 @@ impl GrimPlayer {
             LatencyTask::UnloadChunk { cx, cz } => {
                 self.world.remove_chunk(cx, cz);
             }
+            LatencyTask::LoadChunk(column) => {
+                self.world.add_column(column);
+            }
+            LatencyTask::MultiBlockUpdate(updates) => {
+                let ppos = Vec3d::new(self.physics.x, self.physics.y, self.physics.z);
+                for (x, y, z, state_id) in updates {
+                    let _ = self
+                        .world
+                        .update_block(x, y, z, BlockStateId::new_or_air(state_id), ppos);
+                }
+            }
+            LatencyTask::SpawnEntity(s) => {
+                if s.entity_id != self.entity_id {
+                    let mut ent = crate::entities::PacketEntity::new(
+                        s.entity_id,
+                        Some(s.uuid),
+                        s.entity_type_id,
+                        s.kind,
+                        s.pos,
+                        s.width,
+                        s.height,
+                    );
+                    ent.interpolation.yaw = s.yaw;
+                    ent.interpolation.pitch = s.pitch;
+                    self.entities.server_positions.insert(
+                        s.entity_id,
+                        crate::entities::TrackerData {
+                            pos: s.pos,
+                            yaw: s.yaw,
+                            pitch: s.pitch,
+                            entity_type_id: s.entity_type_id,
+                            last_transaction_hung: self.tx.last_sent_id(),
+                        },
+                    );
+                    self.entities.entity_map.insert(s.entity_id, ent);
+                    if s.kind == crate::entities::EntityKind::FireworkRocket && s.data > 0 {
+                        self.fireworks.add(s.entity_id);
+                    }
+                }
+            }
+            LatencyTask::MoveEntityDelta(mv) => {
+                if let Some(tracker) = self.entities.server_positions.get_mut(&mv.entity_id) {
+                    tracker.pos = tracker.pos.add_xyz(mv.dx, mv.dy, mv.dz);
+                    if let Some(y) = mv.yaw {
+                        tracker.yaw = y;
+                    }
+                    if let Some(p) = mv.pitch {
+                        tracker.pitch = p;
+                    }
+                    let new_pos = tracker.pos;
+                    if let Some(ent) = self.entities.entity_map.get_mut(&mv.entity_id) {
+                        let steps = ent.interpolation.interpolation_ticks.max(mv.steps.max(1));
+                        ent.interpolation.begin(new_pos, mv.yaw, mv.pitch, steps);
+                    }
+                }
+            }
+            LatencyTask::RotateEntity {
+                entity_id,
+                yaw,
+                pitch,
+            } => {
+                if let Some(tracker) = self.entities.server_positions.get_mut(&entity_id) {
+                    tracker.yaw = yaw;
+                    tracker.pitch = pitch;
+                }
+                if let Some(ent) = self.entities.entity_map.get_mut(&entity_id) {
+                    ent.interpolation.target_yaw = yaw;
+                    ent.interpolation.pitch = pitch;
+                    ent.interpolation.yaw_steps = ent.interpolation.interpolation_ticks.max(1);
+                }
+            }
+            LatencyTask::TeleportEntity(tp) => {
+                let resolved = if let Some(tracker) = self.entities.server_positions.get_mut(&tp.entity_id) {
+                    let next = Vec3d::new(
+                        if tp.flags.has(RelativeFlags::X) {
+                            tracker.pos.x + tp.pos.x
+                        } else {
+                            tp.pos.x
+                        },
+                        if tp.flags.has(RelativeFlags::Y) {
+                            tracker.pos.y + tp.pos.y
+                        } else {
+                            tp.pos.y
+                        },
+                        if tp.flags.has(RelativeFlags::Z) {
+                            tracker.pos.z + tp.pos.z
+                        } else {
+                            tp.pos.z
+                        },
+                    );
+                    tracker.pos = next;
+                    tracker.yaw = if tp.flags.has(RelativeFlags::YAW) {
+                        tracker.yaw + tp.yaw
+                    } else {
+                        tp.yaw
+                    };
+                    tracker.pitch = if tp.flags.has(RelativeFlags::PITCH) {
+                        tracker.pitch + tp.pitch
+                    } else {
+                        tp.pitch
+                    };
+                    Some((next, tracker.yaw, tracker.pitch))
+                } else {
+                    None
+                };
+                if let Some((pos, yaw, pitch)) = resolved {
+                    if let Some(ent) = self.entities.entity_map.get_mut(&tp.entity_id) {
+                        let steps = ent.interpolation.interpolation_ticks.max(1);
+                        ent.interpolation.begin(pos, Some(yaw), Some(pitch), steps);
+                    }
+                    if self.entities.self_entity.riding == Some(tp.entity_id) {
+                        self.vehicle_data
+                            .vehicle_teleports
+                            .push_back((self.tx.last_sent_id(), pos));
+                    }
+                }
+            }
+            LatencyTask::SyncEntityPos(sync) => {
+                if let Some(tracker) = self.entities.server_positions.get_mut(&sync.entity_id) {
+                    tracker.pos = sync.pos;
+                    tracker.yaw = sync.yaw;
+                    tracker.pitch = sync.pitch;
+                }
+                if let Some(ent) = self.entities.entity_map.get_mut(&sync.entity_id) {
+                    let steps = ent
+                        .interpolation
+                        .interpolation_ticks
+                        .max(sync.path_steps.max(1));
+                    ent.interpolation
+                        .begin(sync.pos, Some(sync.yaw), Some(sync.pitch), steps);
+                }
+                if self.entities.self_entity.riding == Some(sync.entity_id) {
+                    self.vehicle_data
+                        .vehicle_teleports
+                        .push_back((self.tx.last_sent_id(), sync.pos));
+                }
+            }
+            LatencyTask::RemoveEntities(ids) => {
+                for id in ids {
+                    self.entities.server_positions.remove(&id);
+                    if let Some(removed) = self.entities.entity_map.remove(&id) {
+                        for pid in removed.passengers {
+                            if pid == self.entity_id {
+                                self.entities.self_entity.riding = None;
+                                self.entities.server_player_vehicle = None;
+                                self.vehicle_data.was_vehicle_switch = true;
+                            } else if let Some(p) = self.entities.entity_map.get_mut(&pid) {
+                                p.riding = None;
+                            }
+                        }
+                    }
+                    if self.entities.self_entity.riding == Some(id) {
+                        self.entities.self_entity.riding = None;
+                        self.entities.server_player_vehicle = None;
+                        self.vehicle_data.was_vehicle_switch = true;
+                    }
+                    if self.camera.camera_id == id {
+                        self.camera.reset();
+                    }
+                    self.fireworks.remove(id);
+                    self.entities.entities_removed_this_tick.insert(id);
+                }
+            }
+            LatencyTask::SetPassengers {
+                vehicle_id,
+                passengers,
+            } => {
+                let prev_passengers = self
+                    .entities
+                    .entity_map
+                    .get_mut(&vehicle_id)
+                    .map(|v| std::mem::replace(&mut v.passengers, passengers.clone()))
+                    .unwrap_or_default();
+                let was_riding_this = self.entities.self_entity.riding == Some(vehicle_id);
+                let now_riding_this = passengers.contains(&self.entity_id);
+                for old_pid in prev_passengers {
+                    if !passengers.contains(&old_pid) {
+                        if old_pid == self.entity_id {
+                            self.entities.self_entity.riding = None;
+                        } else if let Some(p) = self.entities.entity_map.get_mut(&old_pid) {
+                            p.riding = None;
+                        }
+                    }
+                }
+                for pid in passengers {
+                    if pid == self.entity_id {
+                        self.entities.self_entity.riding = Some(vehicle_id);
+                    } else if let Some(p) = self.entities.entity_map.get_mut(&pid) {
+                        p.riding = Some(vehicle_id);
+                    }
+                }
+                if was_riding_this != now_riding_this {
+                    self.entities.server_player_vehicle = if now_riding_this {
+                        Some(vehicle_id)
+                    } else {
+                        None
+                    };
+                    self.vehicle_data.was_vehicle_switch = true;
+                }
+            }
+            LatencyTask::UpdateAttributes { entity_id, attrs } => {
+                if let Some(ent) = self.entities.get_entity_mut(entity_id) {
+                    for attr in attrs {
+                        ent.attributes
+                            .apply_by_id(attr.attr_id, attr.base, attr.modifiers);
+                    }
+                }
+            }
+            LatencyTask::UpdateMobEffect {
+                entity_id,
+                effect_id,
+                amplifier,
+            } => {
+                if let Some(ent) = self.entities.get_entity_mut(entity_id) {
+                    ent.potions.insert(effect_id, amplifier);
+                }
+            }
+            LatencyTask::RemoveMobEffect {
+                entity_id,
+                effect_id,
+            } => {
+                if let Some(ent) = self.entities.get_entity_mut(entity_id) {
+                    ent.potions.remove(&effect_id);
+                }
+            }
+            LatencyTask::SetCamera(cam_id) => {
+                self.camera.camera_id = cam_id;
+            }
+            LatencyTask::SetDimension {
+                entity_id,
+                min_y,
+                height,
+                gamemode,
+                data_kept,
+                is_respawn,
+            } => {
+                if let Some(eid) = entity_id {
+                    self.entity_id = eid;
+                    self.entities.self_entity.entity_id = eid;
+                    self.camera.self_id = eid;
+                    self.camera.reset();
+                }
+                self.world.set_dimension(min_y, height);
+                self.world.clear_for_world_change();
+                self.entities.entity_map.clear();
+                self.entities.server_positions.clear();
+                self.entities.self_entity.riding = None;
+                self.entities.server_player_vehicle = None;
+                self.fireworks.active.clear();
+                self.gamemode = gamemode;
+                if is_respawn {
+                    if (data_kept & 0b01) == 0 {
+                        self.entities.self_entity.attributes.reset_all();
+                    }
+                    if (data_kept & 0b10) == 0 {
+                        self.entities.self_entity.potions.clear();
+                        self.physics.is_gliding = false;
+                        self.physics.is_swimming = false;
+                        self.physics.powder_snow_frozen_ticks = 0;
+                    }
+                    self.entities.self_entity.is_dead = false;
+                    self.checks.badpackets.on_respawn();
+                }
+                self.checks.badpackets.on_world_change();
+            }
+            LatencyTask::SetInventorySlot {
+                window_id,
+                state_id,
+                slot,
+                direct,
+                item,
+            } => {
+                self.inventory.state_id = state_id;
+                if direct {
+                    if let Some(idx) = crate::entities::CompensatedInventory::map_direct_slot(slot) {
+                        self.inventory.set_slot(idx, item);
+                    }
+                } else if window_id == 0 && slot >= 0 {
+                    self.inventory.set_slot(slot as usize, item);
+                }
+            }
+            LatencyTask::SetInventoryContent {
+                window_id,
+                state_id,
+                items,
+            } => {
+                self.inventory.state_id = state_id;
+                if window_id == 0 {
+                    for (idx, item) in items.into_iter().enumerate() {
+                        self.inventory.set_slot(idx, item);
+                    }
+                }
+            }
+            LatencyTask::SetHeldSlot(slot) => {
+                if (0..=8).contains(&slot) {
+                    self.inventory.selected_slot = slot as usize;
+                    self.packet_state.last_slot_selected = slot;
+                }
+            }
+            LatencyTask::CloseContainer => {
+                self.inventory.open_window_id = 0;
+            }
+            LatencyTask::InitBorder(border) => {
+                self.world.border.center_x = border.center_x;
+                self.world.border.center_z = border.center_z;
+                self.world.border.set_lerp_ticks(
+                    border.old_diameter,
+                    border.new_diameter,
+                    border.speed_ticks,
+                );
+            }
             LatencyTask::SetRaining(raining) => {
                 self.world.is_raining = raining;
             }
