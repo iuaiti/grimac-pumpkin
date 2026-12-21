@@ -1,0 +1,70 @@
+name: Build and Test GrimAC-Pumpkin
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  PUMPKIN_COMMIT: f4680c146ab2be96207d37e06a88217cc84174ab
+
+jobs:
+  build-and-test:
+    name: Check, Clippy, Build, Test (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout grimac-pumpkin
+        uses: actions/checkout@v4
+        with:
+          path: grimac-pumpkin
+
+      - name: Checkout PumpkinMC (pinned commit)
+        run: |
+          mkdir -p Pumpkin
+          cd Pumpkin
+          git init -q
+          git remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
+          git fetch --depth 1 origin "${PUMPKIN_COMMIT}"
+          git checkout -q FETCH_HEAD
+          git rev-parse --short HEAD
+
+      - name: Install Rust stable toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add clippy rustfmt
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: grimac-pumpkin
+          shared-key: grimac-pumpkin-${{ env.PUMPKIN_COMMIT }}
+
+      - name: Cargo check
+        run: cargo check --manifest-path grimac-pumpkin/Cargo.toml --all-targets
+
+      - name: Cargo clippy
+        run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml --all-targets
+
+      - name: Cargo build (cdylib + rlib)
+        run: cargo build --manifest-path grimac-pumpkin/Cargo.toml --lib
+
+      - name: Cargo test
+        run: cargo test --manifest-path grimac-pumpkin/Cargo.toml --no-fail-fast
+
+      - name: Upload compiled plugin artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libgrimac_pumpkin-linux-x86_64
+          path: grimac-pumpkin/target/debug/libgrimac_pumpkin.so
+          if-no-files-found: warn

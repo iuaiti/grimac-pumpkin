@@ -1,0 +1,56 @@
+[package]
+name = "grimac-pumpkin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+authors = ["GrimAC-Pumpkin Port"]
+description = "Port of GrimAC simulation anticheat engine to PumpkinMC (Java 26.4.1)"
+license = "GPL-3.0-only"
+
+[lib]
+name = "grimac_pumpkin"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Native PumpkinMC crates (kept untouched in ../Pumpkin)
+pumpkin-core = { path = "../Pumpkin/crates/pumpkin-core", default-features = false }
+pumpkin-data = { path = "../Pumpkin/crates/pumpkin-data", features = ["default"] }
+pumpkin-protocol = { path = "../Pumpkin/crates/pumpkin-protocol", features = ["default", "serverbound", "clientbound"] }
+pumpkin-util = { path = "../Pumpkin/crates/pumpkin-util", default-features = false }
+
+bytes = "1.12"
+dashmap = "6.2"
+rustc-hash = "2.1.4"
+serde = { version = "1.0", features = ["derive", "std"] }
+tokio = { version = "1.54", default-features = false, features = ["rt", "sync", "time"] }
+toml = "1.2"
+tracing = "0.1.44"
+uuid = { version = "1.29", features = ["serde", "v4", "std"] }
+rand = { version = "0.10.5", features = ["std", "std_rng", "thread_rng"] }
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+float_cmp = "allow"
+suboptimal_flops = "allow"

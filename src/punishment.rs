@@ -1,0 +1,475 @@
+//! Punishment groups, rolling violation history, alert manager, spectate manager,
+//! and server-stall detector matching `manager/{PunishmentManager,AlertManagerImpl,SpectateManager,ServerStall}.java`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pumpkin_core::server::Server;
+use pumpkin_util::text::TextComponent;
+use uuid::Uuid;
+
+use crate::config::{GrimConfig, PunishmentGroupConfig};
+use crate::latency::now_nanos;
+
+/// Rolling FIFO violation history per punishment group.
+#[derive(Debug)]
+struct ViolationHistory {
+    max_age_nanos: i64,
+    entries: VecDeque<(i64, String)>,
+    counts: HashMap<String, usize>,
+}
+
+impl ViolationHistory {
+    fn new(max_age_secs: u64) -> Self {
+        Self {
+            max_age_nanos: (max_age_secs as i64).saturating_mul(1_000_000_000),
+            entries: VecDeque::new(),
+            counts: HashMap::new(),
+        }
+    }
+
+    fn record(&mut self, check_name: &str, now_ns: i64) -> usize {
+        self.expire(now_ns);
+        self.entries.push_back((now_ns, check_name.to_owned()));
+        let count = self.counts.entry(check_name.to_owned()).or_insert(0);
+        *count += 1;
+        *count
+    }
+
+    fn expire(&mut self, now_ns: i64) {
+        while let Some((ts, _)) = self.entries.front() {
+            if now_ns.saturating_sub(*ts) > self.max_age_nanos {
+                if let Some((_, name)) = self.entries.pop_front()
+                    && let Some(c) = self.counts.get_mut(&name)
+                {
+                    if *c <= 1 {
+                        self.counts.remove(&name);
+                    } else {
+                        *c -= 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ParsedCommand {
+    threshold: usize,
+    interval: usize,
+    command: String,
+    execute_count: usize,
+    next_boundary: usize,
+}
+
+impl ParsedCommand {
+    fn parse(raw: &str) -> Option<Self> {
+        let (spec, cmd) = raw.split_once(' ')?;
+        let (th, iv) = spec.split_once(':')?;
+        let threshold = th.parse::<usize>().ok()?;
+        let interval = iv.parse::<usize>().ok()?;
+        Some(Self {
+            threshold,
+            interval,
+            command: cmd.to_owned(),
+            execute_count: 0,
+            next_boundary: threshold,
+        })
+    }
+}
+
+/// Active punishment group bound to a player.
+#[derive(Debug)]
+pub struct PunishmentGroup {
+    pub name: String,
+    match_tokens: Vec<(bool, String)>, // (negated, lowercase substring)
+    commands: Vec<ParsedCommand>,
+    history: ViolationHistory,
+}
+
+impl PunishmentGroup {
+    #[must_use]
+    pub fn from_config(cfg: &PunishmentGroupConfig) -> Self {
+        let match_tokens = cfg
+            .checks
+            .iter()
+            .map(|tok| {
+                if let Some(stripped) = tok.strip_prefix('!') {
+                    (true, stripped.to_ascii_lowercase())
+                } else {
+                    (false, tok.to_ascii_lowercase())
+                }
+            })
+            .collect();
+        let commands = cfg
+            .commands
+            .iter()
+            .filter_map(|c| ParsedCommand::parse(c))
+            .collect();
+        Self {
+            name: cfg.name.clone(),
+            match_tokens,
+            commands,
+            history: ViolationHistory::new(cfg.remove_violations_after_secs),
+        }
+    }
+
+    #[must_use]
+    pub fn matches(&self, check_name: &str, alt_name: &str) -> bool {
+        let cn = check_name.to_ascii_lowercase();
+        let an = alt_name.to_ascii_lowercase();
+        let mut matched = false;
+        for (negated, token) in &self.match_tokens {
+            let hit = cn.contains(token) || (!an.is_empty() && an != "unknown" && an.contains(token));
+            if *negated && hit {
+                return false;
+            }
+            if !*negated && hit {
+                matched = true;
+            }
+        }
+        matched
+    }
+}
+
+/// Action returned by `PunishmentManager::handle_violation`.
+#[derive(Debug, Clone)]
+pub enum PunishmentAction {
+    Alert { formatted: String },
+    Log { check_name: String, vl: usize, verbose: String },
+    Webhook { formatted: String },
+    Proxy { formatted: String },
+    Command { command: String },
+}
+
+/// Per-player punishment manager matching `PunishmentManager.java`.
+#[derive(Debug)]
+pub struct PunishmentManager {
+    groups: Vec<PunishmentGroup>,
+    alerts_format: String,
+    prefix: String,
+    experimental_symbol: String,
+}
+
+impl PunishmentManager {
+    #[must_use]
+    pub fn from_config(cfg: &GrimConfig) -> Self {
+        let groups = cfg
+            .punishments
+            .iter()
+            .map(PunishmentGroup::from_config)
+            .collect();
+        Self {
+            groups,
+            alerts_format: cfg.messages.alerts_format.clone(),
+            prefix: cfg.messages.prefix.clone(),
+            experimental_symbol: cfg.messages.experimental_symbol.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_check_enabled(&self, check_name: &str, alt_name: &str) -> bool {
+        self.groups.iter().any(|g| g.matches(check_name, alt_name))
+    }
+
+    pub fn handle_violation(
+        &mut self,
+        player_name: &str,
+        check_name: &str,
+        alt_name: &str,
+        display_name: &str,
+        experimental: bool,
+        verbose: &str,
+    ) -> Vec<PunishmentAction> {
+        let now_ns = now_nanos();
+        let mut out = Vec::new();
+        for group in &mut self.groups {
+            if !group.matches(check_name, alt_name) {
+                continue;
+            }
+            let vl = group.history.record(check_name, now_ns);
+            let exp_sym = if experimental {
+                self.experimental_symbol.as_str()
+            } else {
+                ""
+            };
+            let format_msg = |template: &str| {
+                template
+                    .replace("%prefix%", &self.prefix)
+                    .replace("%player%", player_name)
+                    .replace("%check_name%", display_name)
+                    .replace("%experimental%", exp_sym)
+                    .replace("%vl%", &vl.to_string())
+                    .replace("%verbose%", verbose)
+            };
+            for cmd in &mut group.commands {
+                if vl < cmd.threshold {
+                    cmd.next_boundary = cmd.threshold;
+                    continue;
+                }
+                let should_fire = if cmd.interval == 0 {
+                    cmd.execute_count == 0
+                } else if vl >= cmd.next_boundary {
+                    cmd.next_boundary += ((vl - cmd.next_boundary) / cmd.interval + 1) * cmd.interval;
+                    true
+                } else {
+                    false
+                };
+                if !should_fire {
+                    continue;
+                }
+                cmd.execute_count += 1;
+                match cmd.command.as_str() {
+                    "[alert]" => out.push(PunishmentAction::Alert {
+                        formatted: format_msg(&self.alerts_format),
+                    }),
+                    "[log]" => out.push(PunishmentAction::Log {
+                        check_name: check_name.to_owned(),
+                        vl,
+                        verbose: verbose.to_owned(),
+                    }),
+                    "[webhook]" => out.push(PunishmentAction::Webhook {
+                        formatted: format_msg(&self.alerts_format),
+                    }),
+                    "[proxy]" => out.push(PunishmentAction::Proxy {
+                        formatted: format_msg(&self.alerts_format),
+                    }),
+                    other => out.push(PunishmentAction::Command {
+                        command: format_msg(other),
+                    }),
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Alert subscriber manager matching `AlertManagerImpl.java`.
+#[derive(Debug)]
+pub struct AlertManager {
+    inner: Mutex<AlertState>,
+}
+
+#[derive(Debug)]
+struct AlertState {
+    alerts_players: HashSet<Uuid>,
+    verbose_players: HashSet<Uuid>,
+    brand_players: HashSet<Uuid>,
+    alerts_console: bool,
+    verbose_console: bool,
+    brand_console: bool,
+}
+
+impl AlertManager {
+    #[must_use]
+    pub fn new(print_alerts_console: bool, print_verbose_console: bool) -> Self {
+        Self {
+            inner: Mutex::new(AlertState {
+                alerts_players: HashSet::new(),
+                verbose_players: HashSet::new(),
+                brand_players: HashSet::new(),
+                alerts_console: print_alerts_console,
+                verbose_console: print_verbose_console,
+                brand_console: print_alerts_console,
+            }),
+        }
+    }
+
+    pub fn toggle_alerts(&self, uuid: Uuid) -> bool {
+        let Ok(mut s) = self.inner.lock() else {
+            return false;
+        };
+        if s.alerts_players.remove(&uuid) {
+            // Disabling NORMAL auto-disables VERBOSE (GrimAC cascade rule).
+            s.verbose_players.remove(&uuid);
+            false
+        } else {
+            s.alerts_players.insert(uuid);
+            true
+        }
+    }
+
+    pub fn toggle_verbose(&self, uuid: Uuid) -> bool {
+        let Ok(mut s) = self.inner.lock() else {
+            return false;
+        };
+        if s.verbose_players.remove(&uuid) {
+            false
+        } else {
+            // Enabling VERBOSE auto-enables NORMAL (GrimAC cascade rule).
+            s.alerts_players.insert(uuid);
+            s.verbose_players.insert(uuid);
+            true
+        }
+    }
+
+    pub fn toggle_brands(&self, uuid: Uuid) -> bool {
+        let Ok(mut s) = self.inner.lock() else {
+            return false;
+        };
+        if s.brand_players.remove(&uuid) {
+            false
+        } else {
+            s.brand_players.insert(uuid);
+            true
+        }
+    }
+
+    pub fn handle_quit(&self, uuid: Uuid) {
+        if let Ok(mut s) = self.inner.lock() {
+            s.alerts_players.remove(&uuid);
+            s.verbose_players.remove(&uuid);
+            s.brand_players.remove(&uuid);
+        }
+    }
+
+    pub fn broadcast_alert(&self, server: &Arc<Server>, message: &str) {
+        let (targets, log_console) = self
+            .inner
+            .lock()
+            .map_or((Vec::new(), true), |s| {
+                (s.alerts_players.iter().copied().collect(), s.alerts_console)
+            });
+        if log_console {
+            tracing::info!("{message}");
+        }
+        let comp = TextComponent::text(message.to_owned());
+        for uuid in targets {
+            if let Some(p) = server.get_player_by_uuid(uuid) {
+                p.send_system_message(&comp);
+            }
+        }
+    }
+
+    pub fn broadcast_brand(&self, server: &Arc<Server>, message: &str) {
+        let (targets, log_console) = self
+            .inner
+            .lock()
+            .map_or((Vec::new(), true), |s| {
+                (s.brand_players.iter().copied().collect(), s.brand_console)
+            });
+        if log_console {
+            tracing::info!("{message}");
+        }
+        let comp = TextComponent::text(message.to_owned());
+        for uuid in targets {
+            if let Some(p) = server.get_player_by_uuid(uuid) {
+                p.send_system_message(&comp);
+            }
+        }
+    }
+}
+
+/// Spectate manager matching `SpectateManager.java`.
+#[derive(Debug, Default)]
+pub struct SpectateManager {
+    spectating: Mutex<HashMap<Uuid, (pumpkin_util::GameMode, f64, f64, f64)>>,
+    hidden: Mutex<HashSet<Uuid>>,
+}
+
+impl SpectateManager {
+    pub fn on_login(&self, uuid: Uuid, hide_regardless: bool) {
+        if hide_regardless && let Ok(mut h) = self.hidden.lock() {
+            h.insert(uuid);
+        }
+    }
+
+    pub fn on_quit(&self, uuid: Uuid) {
+        if let Ok(mut s) = self.spectating.lock() {
+            s.remove(&uuid);
+        }
+        if let Ok(mut h) = self.hidden.lock() {
+            h.remove(&uuid);
+        }
+    }
+
+    #[must_use]
+    pub fn should_hide(&self, receiver: Uuid, target: Uuid) -> bool {
+        if receiver == target {
+            return false;
+        }
+        let spec_hidden = self
+            .spectating
+            .lock()
+            .is_ok_and(|s| s.contains_key(&target) && !s.contains_key(&receiver));
+        let always_hidden = self
+            .hidden
+            .lock()
+            .is_ok_and(|h| h.contains(&target) && !h.contains(&receiver));
+        spec_hidden || always_hidden
+    }
+
+    #[must_use]
+    pub fn is_spectating(&self, uuid: Uuid) -> bool {
+        self.spectating
+            .lock()
+            .is_ok_and(|s| s.contains_key(&uuid))
+    }
+
+    pub fn enable(&self, uuid: Uuid, prev_gamemode: pumpkin_util::GameMode, x: f64, y: f64, z: f64) {
+        if let Ok(mut s) = self.spectating.lock() {
+            s.insert(uuid, (prev_gamemode, x, y, z));
+        }
+    }
+
+    pub fn disable(&self, uuid: Uuid) -> Option<(pumpkin_util::GameMode, f64, f64, f64)> {
+        self.spectating.lock().ok()?.remove(&uuid)
+    }
+}
+
+/// Server-stall detector matching `ServerStall.java` (250ms stall threshold).
+#[derive(Debug)]
+pub struct ServerStall {
+    last_beat_nanos: AtomicI64,
+    last_stall_ended_nanos: AtomicI64,
+    running: AtomicBool,
+}
+
+impl Default for ServerStall {
+    fn default() -> Self {
+        let now = now_nanos();
+        Self {
+            last_beat_nanos: AtomicI64::new(now),
+            last_stall_ended_nanos: AtomicI64::new(now - 60_000_000_000),
+            running: AtomicBool::new(true),
+        }
+    }
+}
+
+impl ServerStall {
+    pub const THRESHOLD_NANOS: i64 = 250_000_000;
+
+    pub fn beat(&self) {
+        let now = now_nanos();
+        let prev = self.last_beat_nanos.swap(now, Ordering::Relaxed);
+        if now.saturating_sub(prev) >= Self::THRESHOLD_NANOS {
+            self.last_stall_ended_nanos.store(now, Ordering::Relaxed);
+        }
+    }
+
+    #[must_use]
+    pub fn has_stalled_since(&self, time_nanos: i64) -> bool {
+        let now = now_nanos();
+        let last = self.last_beat_nanos.load(Ordering::Relaxed);
+        let ended = self.last_stall_ended_nanos.load(Ordering::Relaxed);
+        now.saturating_sub(last) >= Self::THRESHOLD_NANOS || ended - time_nanos > 0
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub const fn beat_interval() -> Duration {
+        Duration::from_millis(50)
+    }
+}
