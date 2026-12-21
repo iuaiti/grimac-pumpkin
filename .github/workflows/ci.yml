@@ -125,6 +125,12 @@ jobs:
           set -euo pipefail
           cd smoke-run
           cat > pumpkin.toml <<'EOF'
+          [telemetry]
+          enabled = false
+
+          [update_checker]
+          enabled = false
+
           [networking.java]
           enabled = true
           address = "127.0.0.1:25599"
@@ -189,7 +195,7 @@ jobs:
                   except Exception:
                       pass
                   try:
-                      return proc.wait(timeout=20)
+                      return proc.wait(timeout=45)
                   except subprocess.TimeoutExpired:
                       print("Server did not exit after 'stop'; sending SIGTERM", flush=True)
                       proc.terminate()
@@ -200,7 +206,7 @@ jobs:
                           proc.kill()
                           return proc.wait(timeout=5)
 
-              deadline = time.time() + 240.0
+              deadline = time.time() + 120.0
               printed_len = 0
               ready = False
               while time.time() < deadline:

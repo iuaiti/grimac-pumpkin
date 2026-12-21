@@ -208,6 +208,7 @@ impl Default for GrimPumpkinPlugin {
 impl Plugin for GrimPumpkinPlugin {
     fn on_load(&self, context: Arc<Context>) -> PluginFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            context.init_log();
             let config_path = context.get_data_folder().join("config.toml");
             let cfg = GrimConfig::load_or_create(&config_path)?;
             let state = Arc::new(GrimState::new(config_path, cfg));
