@@ -214,7 +214,7 @@ impl CommandExecutor for GrimSubcommand {
                 if !check_perm(ctx, prefix, "grim.spectate") {
                     return Ok(0);
                 }
-                let Some(viewer) = ctx.source.player_or_none() else {
+                let Some(viewer) = ctx.source.as_player() else {
                     reply(format!("{prefix} Only players can spectate."));
                     return Ok(0);
                 };
@@ -259,7 +259,7 @@ impl CommandExecutor for GrimSubcommand {
                 if !check_perm(ctx, prefix, "grim.spectate") {
                     return Ok(0);
                 }
-                let Some(viewer) = ctx.source.player_or_none() else {
+                let Some(viewer) = ctx.source.as_player() else {
                     reply(format!("{prefix} Only players can stop spectating."));
                     return Ok(0);
                 };

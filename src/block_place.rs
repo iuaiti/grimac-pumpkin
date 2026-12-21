@@ -1,7 +1,7 @@
 //! Complete 73-variant `BlockPlaceResult` table ported from
 //! `ac.grim.grimac.utils.blockplace.BlockPlaceResult`, backed by `pumpkin_data`.
 
-use pumpkin_data::block_properties::{Axis, Facing, Half, HorizontalFacing};
+use pumpkin_data::block_properties::{Axis, Facing, Half};
 use pumpkin_data::fluid::Fluid;
 use pumpkin_data::item::Item;
 use pumpkin_data::{Block, BlockDirection, BlockStateId, Property, PropertyKey};
@@ -239,15 +239,6 @@ fn to_prop_facing(dir: BlockDirection) -> Facing {
     }
 }
 
-fn to_prop_horiz_facing(dir: BlockDirection) -> HorizontalFacing {
-    match dir {
-        BlockDirection::North => HorizontalFacing::North,
-        BlockDirection::East => HorizontalFacing::East,
-        BlockDirection::West => HorizontalFacing::West,
-        _ => HorizontalFacing::South,
-    }
-}
-
 fn is_dirt_like(name: &str) -> bool {
     matches!(
         name,
@@ -342,7 +333,7 @@ pub fn predict_placement(
             };
             if let Some(next) = block.with_property(
                 state_id,
-                Property::HorizontalFacing(to_prop_horiz_facing(dir)),
+                Property::Facing(to_prop_facing(dir)),
             ) {
                 state_id = next;
             }
@@ -388,7 +379,7 @@ pub fn predict_placement(
             };
             if let Some(next) = block.with_property(
                 state_id,
-                Property::HorizontalFacing(to_prop_horiz_facing(pfacing)),
+                Property::Facing(to_prop_facing(pfacing)),
             ) {
                 state_id = next;
             }
@@ -424,7 +415,7 @@ pub fn predict_placement(
         BlockPlaceRule::FenceGate => {
             if let Some(next) = block.with_property(
                 state_id,
-                Property::HorizontalFacing(to_prop_horiz_facing(pfacing)),
+                Property::Facing(to_prop_facing(pfacing)),
             ) {
                 state_id = next;
             }
@@ -449,7 +440,7 @@ pub fn predict_placement(
             }
             if let Some(next) = block.with_property(
                 state_id,
-                Property::HorizontalFacing(to_prop_horiz_facing(pfacing)),
+                Property::Facing(to_prop_facing(pfacing)),
             ) {
                 state_id = next;
             }
