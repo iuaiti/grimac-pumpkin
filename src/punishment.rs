@@ -345,6 +345,24 @@ impl AlertManager {
         }
     }
 
+    pub fn broadcast_verbose(&self, server: &Arc<Server>, message: &str) {
+        let (targets, log_console) = self
+            .inner
+            .lock()
+            .map_or((Vec::new(), false), |s| {
+                (s.verbose_players.iter().copied().collect(), s.verbose_console)
+            });
+        if log_console {
+            tracing::info!("{message}");
+        }
+        let comp = TextComponent::text(message.to_owned());
+        for uuid in targets {
+            if let Some(p) = server.get_player_by_uuid(uuid) {
+                p.send_system_message(&comp);
+            }
+        }
+    }
+
     pub fn broadcast_brand(&self, server: &Arc<Server>, message: &str) {
         let (targets, log_console) = self
             .inner

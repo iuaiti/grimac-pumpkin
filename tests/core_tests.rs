@@ -26,7 +26,9 @@ fn aabb_collision_and_cut() {
     let wall = Aabb::unit_at(1, 0, 0);
     let player = Aabb::from_pos_size(0.2, 0.0, 0.5, 0.6, 1.8);
     let dx = wall.collide_x(player, 1.0);
-    assert!((dx - 0.5).abs() < 1e-9);
+    // Player width is f32 (0.6_f32), matching vanilla Minecraft IEEE-754 hitbox precision.
+    let expected = 1.0 - (0.2 + f64::from(0.6_f32) / 2.0);
+    assert!((dx - expected).abs() < 1e-12);
 
     let clamped = wall.cut_vector(Vec3d::new(5.0, -3.0, 0.5));
     assert_eq!(clamped, Vec3d::new(2.0, 0.0, 0.5));
