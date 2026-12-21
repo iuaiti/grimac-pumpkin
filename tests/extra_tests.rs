@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use grimac_pumpkin::block_place::{BlockPlaceRule, predict_placement};
-use grimac_pumpkin::collisions::{chorus_plant_boxes, get_collision_boxes};
+use grimac_pumpkin::collisions::{Collisions, chorus_plant_boxes};
 use grimac_pumpkin::config::DiscordConfig;
 use grimac_pumpkin::data::{BlockPlaceContext, Hand};
 use grimac_pumpkin::datastore::{ViolationRecord, ViolationStore};
@@ -187,18 +187,18 @@ fn dynamic_scaffolding_chorus_and_fence_gate_collisions() {
 
     let query = Aabb::new(1.2, 10.0, 1.2, 1.8, 11.2, 1.8);
     let mut boxes = Vec::new();
-    let _ = get_collision_boxes(&world, query, 1.5, 11.5, 1.5, false, false, 0.0, false, false, &mut boxes);
+    let _ = Collisions::get_collision_boxes(&world, query, 1.5, 11.5, 1.5, false, false, 0.0, false, false, &mut boxes);
     assert!(!boxes.is_empty());
     assert!((boxes[0].min_y - (10.0 + 14.0 / 16.0)).abs() < 1e-6);
 
     boxes.clear();
-    let _ = get_collision_boxes(&world, query, 1.5, 10.5, 1.5, false, false, 0.0, false, false, &mut boxes);
+    let _ = Collisions::get_collision_boxes(&world, query, 1.5, 10.5, 1.5, false, false, 0.0, false, false, &mut boxes);
     assert!(!boxes.is_empty());
     assert!((boxes[0].max_y - (10.0 + 2.0 / 16.0)).abs() < 1e-6);
 
     // Sneaking removes scaffolding collision
     boxes.clear();
-    let _ = get_collision_boxes(&world, query, 1.5, 11.5, 1.5, true, false, 0.0, false, false, &mut boxes);
+    let _ = Collisions::get_collision_boxes(&world, query, 1.5, 11.5, 1.5, true, false, 0.0, false, false, &mut boxes);
     assert!(boxes.is_empty());
 
     // Chorus plant connects down to end_stone and north to another chorus_plant
@@ -216,7 +216,7 @@ fn dynamic_scaffolding_chorus_and_fence_gate_collisions() {
     let _ = world.update_block(8, 10, 8, fg_open, pos);
     let fg_q = Aabb::new(8.2, 10.0, 8.2, 8.8, 11.5, 8.8);
     boxes.clear();
-    let _ = get_collision_boxes(&world, fg_q, 8.5, 10.0, 8.5, false, false, 0.0, false, false, &mut boxes);
+    let _ = Collisions::get_collision_boxes(&world, fg_q, 8.5, 10.0, 8.5, false, false, 0.0, false, false, &mut boxes);
     assert!(boxes.is_empty());
 
     let fg_closed = fg
@@ -224,7 +224,7 @@ fn dynamic_scaffolding_chorus_and_fence_gate_collisions() {
         .unwrap_or(fg.default_state.id);
     let _ = world.update_block(8, 10, 8, fg_closed, pos);
     boxes.clear();
-    let _ = get_collision_boxes(&world, fg_q, 8.5, 10.0, 8.5, false, false, 0.0, false, false, &mut boxes);
+    let _ = Collisions::get_collision_boxes(&world, fg_q, 8.5, 10.0, 8.5, false, false, 0.0, false, false, &mut boxes);
     assert!(!boxes.is_empty());
 }
 
