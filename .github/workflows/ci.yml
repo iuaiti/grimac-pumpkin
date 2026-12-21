@@ -19,6 +19,7 @@ jobs:
   build-and-test:
     name: Check, Clippy, Test, Debug & Release Build
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout grimac-pumpkin
         uses: actions/checkout@v4
@@ -84,6 +85,7 @@ jobs:
     name: Headless PumpkinMC Plugin Load/Unload Smoke Test
     needs: build-and-test
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout PumpkinMC (pinned commit)
         run: |
@@ -118,6 +120,7 @@ jobs:
           path: smoke-run/plugins
 
       - name: Boot PumpkinMC, verify plugin load, commands, and clean unload
+        timeout-minutes: 6
         run: |
           set -euo pipefail
           cd smoke-run
@@ -160,63 +163,88 @@ jobs:
           ]
           EOF
 
-          ls -la plugins/libgrimac_pumpkin.so
-          mkfifo server.in
-          ../Pumpkin/target/debug/pumpkin < server.in > server.log 2>&1 &
-          SERVER_PID=$!
-          exec 3> server.in
+          ls -lh plugins/libgrimac_pumpkin.so
+          python3 -u - <<'PY'
+          import os, subprocess, sys, time
 
-          READY=0
-          for i in $(seq 1 120); do
-            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-              echo "Server exited prematurely!"
-              cat server.log
-              exit 1
-            fi
-            if grep -q "GrimAC-Pumpkin loaded" server.log && grep -q "Server is now running" server.log; then
-              READY=1
-              break
-            fi
-            sleep 1
-          done
+          log_path = "server.log"
+          with open(log_path, "wb") as log_out:
+              proc = subprocess.Popen(
+                  ["../Pumpkin/target/debug/pumpkin"],
+                  stdin=subprocess.PIPE,
+                  stdout=log_out,
+                  stderr=subprocess.STDOUT,
+              )
 
-          if [ "$READY" -ne 1 ]; then
-            echo "Timed out waiting for server startup and plugin load!"
-            kill -TERM "$SERVER_PID" 2>/dev/null || true
-            wait "$SERVER_PID" || true
-            cat server.log
-            exit 1
-          fi
+              def read_log():
+                  with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                      return f.read()
 
-          echo "grim version" >&3
-          echo "grim perf" >&3
-          echo "grim dump" >&3
-          sleep 2
-          echo "stop" >&3
-          exec 3>&-
+              def shutdown():
+                  try:
+                      if proc.stdin and not proc.stdin.closed:
+                          proc.stdin.write(b"stop\n")
+                          proc.stdin.flush()
+                          proc.stdin.close()
+                  except Exception:
+                      pass
+                  try:
+                      return proc.wait(timeout=20)
+                  except subprocess.TimeoutExpired:
+                      print("Server did not exit after 'stop'; sending SIGTERM", flush=True)
+                      proc.terminate()
+                      try:
+                          return proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          print("Server ignored SIGTERM; sending SIGKILL", flush=True)
+                          proc.kill()
+                          return proc.wait(timeout=5)
 
-          EXIT_CODE=0
-          for i in $(seq 1 30); do
-            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-              wait "$SERVER_PID" || EXIT_CODE=$?
-              break
-            fi
-            sleep 1
-          done
-          if kill -0 "$SERVER_PID" 2>/dev/null; then
-            echo "Server did not stop after 'stop'; sending SIGTERM"
-            kill -TERM "$SERVER_PID" 2>/dev/null || true
-            wait "$SERVER_PID" || EXIT_CODE=$?
-          fi
+              deadline = time.time() + 240.0
+              printed_len = 0
+              ready = False
+              while time.time() < deadline:
+                  text = read_log()
+                  if len(text) > printed_len:
+                      sys.stdout.write(text[printed_len:])
+                      sys.stdout.flush()
+                      printed_len = len(text)
+                  if proc.poll() is not None:
+                      print(f"Server exited prematurely with code {proc.returncode}", flush=True)
+                      sys.exit(1)
+                  if "GrimAC-Pumpkin loaded" in text and "Server is now running" in text:
+                      ready = True
+                      break
+                  time.sleep(1.0)
 
-          echo "=== server.log ==="
-          cat server.log
-          echo "=== assertions ==="
-          grep -q "GrimAC-Pumpkin loaded" server.log
-          grep -q "GrimAC-Pumpkin unloaded" server.log
-          grep -q "GrimAC-Pumpkin v" server.log
-          grep -q "Perf: version=" server.log
-          grep -q "Dump:" server.log
-          test -f plugins/grimac-pumpkin/config.toml
-          test "$EXIT_CODE" -eq 0
-          echo "Smoke test PASSED (exit code $EXIT_CODE)."
+              if not ready:
+                  print("Timed out waiting for server startup and plugin load!", flush=True)
+                  rc = shutdown()
+                  text = read_log()
+                  if len(text) > printed_len:
+                      sys.stdout.write(text[printed_len:])
+                      sys.stdout.flush()
+                  print(f"Final return code after timeout shutdown: {rc}", flush=True)
+                  sys.exit(1)
+
+              for cmd in (b"grim version\n", b"grim perf\n", b"grim dump\n"):
+                  proc.stdin.write(cmd)
+                  proc.stdin.flush()
+              time.sleep(2.0)
+
+              rc = shutdown()
+              text = read_log()
+              if len(text) > printed_len:
+                  sys.stdout.write(text[printed_len:])
+                  sys.stdout.flush()
+
+          print("=== assertions ===", flush=True)
+          assert "GrimAC-Pumpkin loaded" in text, "Missing plugin loaded log"
+          assert "GrimAC-Pumpkin unloaded" in text, "Missing plugin unloaded log"
+          assert "GrimAC-Pumpkin v" in text, "Missing grim version output"
+          assert "Perf: version=" in text, "Missing grim perf output"
+          assert "Dump:" in text, "Missing grim dump output"
+          assert os.path.isfile("plugins/grimac-pumpkin/config.toml"), "Missing generated config.toml"
+          assert rc == 0, f"Expected exit code 0, got {rc}"
+          print(f"Smoke test PASSED (exit code {rc}).", flush=True)
+          PY
