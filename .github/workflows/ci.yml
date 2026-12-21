@@ -17,7 +17,7 @@ env:
 
 jobs:
   build-and-test:
-    name: Check, Clippy, Build, Test (Ubuntu)
+    name: Check, Clippy, Test, Debug & Release Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout grimac-pumpkin
@@ -55,16 +55,168 @@ jobs:
       - name: Cargo clippy
         run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml --all-targets
 
-      - name: Cargo build (cdylib + rlib)
+      - name: Cargo build (debug cdylib + rlib)
         run: cargo build --manifest-path grimac-pumpkin/Cargo.toml --lib
 
       - name: Cargo test
         run: cargo test --manifest-path grimac-pumpkin/Cargo.toml --no-fail-fast
 
-      - name: Upload compiled plugin artifact
+      - name: Upload debug plugin artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: libgrimac_pumpkin-linux-x86_64
           path: grimac-pumpkin/target/debug/libgrimac_pumpkin.so
-          if-no-files-found: warn
+          if-no-files-found: error
+
+      - name: Cargo build (release cdylib)
+        run: cargo build --manifest-path grimac-pumpkin/Cargo.toml --lib --release
+
+      - name: Upload release plugin artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libgrimac_pumpkin-release-linux-x86_64
+          path: grimac-pumpkin/target/release/libgrimac_pumpkin.so
+          if-no-files-found: error
+
+  smoke-test:
+    name: Headless PumpkinMC Plugin Load/Unload Smoke Test
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PumpkinMC (pinned commit)
+        run: |
+          mkdir -p Pumpkin
+          cd Pumpkin
+          git init -q
+          git remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
+          git fetch --depth 1 origin "${PUMPKIN_COMMIT}"
+          git checkout -q FETCH_HEAD
+          git rev-parse --short HEAD
+
+      - name: Install Rust stable toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Pumpkin binary artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Pumpkin
+          shared-key: pumpkin-bin-${{ env.PUMPKIN_COMMIT }}
+
+      - name: Build headless PumpkinMC server (debug, matching plugin ABI)
+        run: cargo build --manifest-path Pumpkin/Cargo.toml --bin pumpkin
+
+      - name: Download debug plugin artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: libgrimac_pumpkin-linux-x86_64
+          path: smoke-run/plugins
+
+      - name: Boot PumpkinMC, verify plugin load, commands, and clean unload
+        run: |
+          set -euo pipefail
+          cd smoke-run
+          cat > pumpkin.toml <<'EOF'
+          [networking.java]
+          enabled = true
+          address = "127.0.0.1:25599"
+          online_mode = false
+          encryption = false
+
+          [networking.bedrock]
+          enabled = false
+
+          [plugins]
+          enabled = true
+          ask_permission_confirmation = false
+          allow_unsigned = true
+
+          [plugins.overrides."grimac-pumpkin"]
+          enabled = true
+          allowed_permissions = [
+            "grim.alerts",
+            "grim.verbose",
+            "grim.brand",
+            "grim.help",
+            "grim.list",
+            "grim.reload",
+            "grim.exempt",
+            "grim.nosetback",
+            "grim.nomodifypacket",
+            "grim.debug",
+            "grim.spectate",
+            "grim.profile",
+            "grim.perf",
+            "grim.log",
+            "grim.history",
+            "grim.dump",
+            "grim.sendalert",
+            "grim.testwebhook",
+          ]
+          EOF
+
+          ls -la plugins/libgrimac_pumpkin.so
+          mkfifo server.in
+          ../Pumpkin/target/debug/pumpkin < server.in > server.log 2>&1 &
+          SERVER_PID=$!
+          exec 3> server.in
+
+          READY=0
+          for i in $(seq 1 120); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "Server exited prematurely!"
+              cat server.log
+              exit 1
+            fi
+            if grep -q "GrimAC-Pumpkin loaded" server.log && grep -q "Server is now running" server.log; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "Timed out waiting for server startup and plugin load!"
+            kill -TERM "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" || true
+            cat server.log
+            exit 1
+          fi
+
+          echo "grim version" >&3
+          echo "grim perf" >&3
+          echo "grim dump" >&3
+          sleep 2
+          echo "stop" >&3
+          exec 3>&-
+
+          EXIT_CODE=0
+          for i in $(seq 1 30); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              wait "$SERVER_PID" || EXIT_CODE=$?
+              break
+            fi
+            sleep 1
+          done
+          if kill -0 "$SERVER_PID" 2>/dev/null; then
+            echo "Server did not stop after 'stop'; sending SIGTERM"
+            kill -TERM "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" || EXIT_CODE=$?
+          fi
+
+          echo "=== server.log ==="
+          cat server.log
+          echo "=== assertions ==="
+          grep -q "GrimAC-Pumpkin loaded" server.log
+          grep -q "GrimAC-Pumpkin unloaded" server.log
+          grep -q "GrimAC-Pumpkin v" server.log
+          grep -q "Perf: version=" server.log
+          grep -q "Dump:" server.log
+          test -f plugins/grimac-pumpkin/config.toml
+          test "$EXIT_CODE" -eq 0
+          echo "Smoke test PASSED (exit code $EXIT_CODE)."

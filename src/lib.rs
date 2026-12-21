@@ -5,11 +5,14 @@
 //! - `METADATA: LazyLock<PluginMetadata>`
 //! - `plugin() -> Box<dyn Plugin>`
 
+pub mod block_place;
 pub mod checks;
 pub mod collisions;
 pub mod commands;
 pub mod config;
 pub mod data;
+pub mod datastore;
+pub mod discord;
 pub mod entities;
 pub mod latency;
 pub mod math;
@@ -39,6 +42,8 @@ use pumpkin_core::server::Server;
 use uuid::Uuid;
 
 use crate::config::GrimConfig;
+use crate::datastore::ViolationStore;
+use crate::discord::DiscordWebhook;
 use crate::player::GrimPlayer;
 use crate::punishment::{AlertManager, ServerStall, SpectateManager};
 
@@ -48,6 +53,8 @@ pub struct GrimState {
     pub config: arc_swap_compat::ArcSwap<GrimConfig>,
     pub players: DashMap<Uuid, GrimPlayer>,
     pub alerts: AlertManager,
+    pub datastore: ViolationStore,
+    pub discord: DiscordWebhook,
     pub spectate: SpectateManager,
     pub server_stall: ServerStall,
 }
@@ -86,12 +93,19 @@ pub mod arc_swap_compat {
 impl GrimState {
     #[must_use]
     pub fn new(config_path: PathBuf, cfg: GrimConfig) -> Self {
+        let data_dir = config_path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let datastore = ViolationStore::open(data_dir.join("violations.jsonl"));
+        let discord = DiscordWebhook::new(cfg.discord.clone());
         let alerts = AlertManager::new(cfg.alerts.print_to_console, cfg.verbose.print_to_console);
         Self {
             config_path,
             config: arc_swap_compat::ArcSwap::new(Arc::new(cfg)),
             players: DashMap::new(),
             alerts,
+            datastore,
+            discord,
             spectate: SpectateManager::default(),
             server_stall: ServerStall::default(),
         }
@@ -247,6 +261,15 @@ pub static METADATA: LazyLock<PluginMetadata> = LazyLock::new(|| PluginMetadata 
         "grim.exempt".to_owned(),
         "grim.nosetback".to_owned(),
         "grim.nomodifypacket".to_owned(),
+        "grim.debug".to_owned(),
+        "grim.spectate".to_owned(),
+        "grim.profile".to_owned(),
+        "grim.perf".to_owned(),
+        "grim.log".to_owned(),
+        "grim.history".to_owned(),
+        "grim.dump".to_owned(),
+        "grim.sendalert".to_owned(),
+        "grim.testwebhook".to_owned(),
     ],
 });
 

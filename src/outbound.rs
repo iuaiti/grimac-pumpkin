@@ -1,6 +1,10 @@
 //! Zero-panic Java `26.4.1` outbound (`clientbound::play`) packet decoders backed by
 //! PumpkinMC's exact wire layout and `pumpkin_data` registries.
 
+use pumpkin_data::data_component_impl::{
+    AttackRangeImpl, ConsumableImpl, EnchantmentsImpl, GliderImpl, MaxDamageImpl,
+    MinimumAttackChargeImpl,
+};
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::meta_data_type::MetaDataType;
@@ -204,6 +208,74 @@ fn skip_bytes(buf: &mut &[u8], n: usize) -> Option<()> {
     }
     *buf = &buf[n..];
     Some(())
+}
+
+/// Zero-allocation skip for a Java unnamed NBT tag (used for `COMPONENT` metadata).
+fn skip_nbt_payload(buf: &mut &[u8], tag_id: u8, depth: u8) -> Option<()> {
+    if depth > 32 {
+        return None;
+    }
+    match tag_id {
+        0 => Some(()),
+        1 => skip_bytes(buf, 1),
+        2 => skip_bytes(buf, 2),
+        3 | 5 => skip_bytes(buf, 4),
+        4 | 6 => skip_bytes(buf, 8),
+        7 => {
+            let len = buf.get_i32_be().ok()?;
+            if len < 0 || len > 1_048_576 {
+                return None;
+            }
+            skip_bytes(buf, len as usize)
+        }
+        8 => {
+            let len = buf.get_u16_be().ok()?;
+            skip_bytes(buf, usize::from(len))
+        }
+        9 => {
+            let elem_type = buf.get_u8().ok()?;
+            let len = buf.get_i32_be().ok()?;
+            if len < 0 || len > 65_536 {
+                return None;
+            }
+            for _ in 0..len {
+                skip_nbt_payload(buf, elem_type, depth + 1)?;
+            }
+            Some(())
+        }
+        10 => {
+            loop {
+                let child_type = buf.get_u8().ok()?;
+                if child_type == 0 {
+                    break;
+                }
+                let name_len = buf.get_u16_be().ok()?;
+                skip_bytes(buf, usize::from(name_len))?;
+                skip_nbt_payload(buf, child_type, depth + 1)?;
+            }
+            Some(())
+        }
+        11 => {
+            let len = buf.get_i32_be().ok()?;
+            if len < 0 || len > 262_144 {
+                return None;
+            }
+            skip_bytes(buf, (len as usize).checked_mul(4)?)
+        }
+        12 => {
+            let len = buf.get_i32_be().ok()?;
+            if len < 0 || len > 131_072 {
+                return None;
+            }
+            skip_bytes(buf, (len as usize).checked_mul(8)?)
+        }
+        _ => None,
+    }
+}
+
+fn skip_unnamed_nbt(buf: &mut &[u8]) -> Option<()> {
+    let tag_id = buf.get_u8().ok()?;
+    skip_nbt_payload(buf, tag_id, 0)
 }
 
 /// Decode a `1.21.5+`/`26.4.1` `PalettedContainer` for block states (4096 entries).
@@ -637,9 +709,13 @@ pub fn decode_entity_metadata_flags(buf: &mut &[u8]) -> Option<(i32, MetadataPat
             t if t == MetaDataType::STRING.id => {
                 let _ = buf.get_str_borrowed().ok()?;
             }
+            t if t == MetaDataType::COMPONENT.id => {
+                if skip_unnamed_nbt(buf).is_none() {
+                    break;
+                }
+            }
             t if t == MetaDataType::OPTIONAL_COMPONENT.id => {
-                // Most entities send `false` (absent custom name); stop if rich NBT component follows.
-                if buf.get_bool().ok()? {
+                if buf.get_bool().ok()? && skip_unnamed_nbt(buf).is_none() {
                     break;
                 }
             }
@@ -782,28 +858,71 @@ pub fn decode_set_held_slot(buf: &mut &[u8]) -> Option<i32> {
     Some(buf.get_var_int().ok()?.0)
 }
 
-/// Convert `ItemStackSerializer` into lightweight `TrackedItem`.
+/// Convert `ItemStackSerializer` into `TrackedItem` reading real `26.4.1` data components.
 #[must_use]
-fn tracked_from_serializer(stack: &ItemStackSerializer<'_>) -> TrackedItem {
-    let inner = &stack.0;
+pub fn tracked_from_serializer(stack: &ItemStackSerializer<'_>) -> TrackedItem {
+    tracked_from_item_stack(&stack.0)
+}
+
+/// Extract anticheat-relevant components & enchantments directly from a Pumpkin `ItemStack`.
+#[must_use]
+pub fn tracked_from_item_stack(inner: &pumpkin_data::item_stack::ItemStack) -> TrackedItem {
     if inner.is_empty() {
         return TrackedItem::EMPTY;
     }
-    let is_glider = inner.item.registry_key == "elytra" || inner.item.registry_key.ends_with("elytra");
+    let max_damage = inner
+        .get_data_component::<MaxDamageImpl>()
+        .map_or(0, |c| c.max_damage);
+    let has_glider = inner.get_data_component::<GliderImpl>().is_some()
+        || inner.item.registry_key == "elytra"
+        || inner.item.registry_key.ends_with("elytra");
+    let attack_range = inner
+        .get_data_component::<AttackRangeImpl>()
+        .map(|r| ((r.max_reach * 1000.0) as i32, (r.hitbox_margin * 1000.0) as i32));
+    let min_attack_charge = inner
+        .get_data_component::<MinimumAttackChargeImpl>()
+        .map(|c| (c.charge * 1000.0) as i32);
+    let is_consumable = inner.get_data_component::<ConsumableImpl>().is_some();
+
+    let mut riptide_level = 0_i32;
+    let mut knockback_level = 0_i32;
+    let mut efficiency_level = 0_i32;
+    let mut depth_strider_level = 0_i32;
+    let mut swift_sneak_level = 0_i32;
+    let mut has_aqua_affinity = false;
+    let mut has_soul_speed = false;
+
+    if let Some(ench) = inner.get_data_component::<EnchantmentsImpl>() {
+        for &(enc, level) in ench.enchantment.iter() {
+            match enc.registry_key {
+                "riptide" => riptide_level = riptide_level.max(level),
+                "knockback" => knockback_level = knockback_level.max(level),
+                "efficiency" => efficiency_level = efficiency_level.max(level),
+                "depth_strider" => depth_strider_level = depth_strider_level.max(level),
+                "swift_sneak" => swift_sneak_level = swift_sneak_level.max(level),
+                "aqua_affinity" if level > 0 => has_aqua_affinity = true,
+                "soul_speed" if level > 0 => has_soul_speed = true,
+                _ => {}
+            }
+        }
+    }
+
     TrackedItem {
         item_id: inner.item.id,
         count: inner.item_count,
         damage: inner.get_damage(),
-        max_damage: 0,
-        riptide_level: 0,
-        knockback_level: 0,
-        efficiency_level: 0,
-        has_aqua_affinity: false,
-        has_soul_speed: false,
-        has_glider: is_glider,
-        attack_range: None,
-        min_attack_charge: None,
-        is_consumable: false,
+        max_damage,
+        riptide_level,
+        knockback_level,
+        efficiency_level,
+        depth_strider_level,
+        swift_sneak_level,
+        has_aqua_affinity,
+        has_soul_speed,
+        has_glider,
+        attack_range,
+        min_attack_charge,
+        is_consumable,
         is_always_usable: false,
     }
 }

@@ -589,6 +589,7 @@ pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut 
                 && pkt.channel == "minecraft:brand"
                 && let Some(brand) = gp.checks.misc.on_brand_payload(pkt.data)
             {
+                gp.brand.clone_from(&brand);
                 let msg = cfg
                     .messages
                     .client_brand_format
@@ -605,7 +606,14 @@ pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut 
         event.cancelled = true;
         gp.on_packet_cancel(&event.player, &cfg.messages.disconnect_closed);
     }
-    gp.flush_flags(server, &event.player, &state.alerts);
+    gp.flush_flags(
+        server,
+        &event.player,
+        &state.alerts,
+        &state.datastore,
+        &state.discord,
+        cfg.alerts.proxy_send,
+    );
 }
 
 fn handle_attack(gp: &mut GrimPlayer, entity_id: i32, cancel: &mut bool) {

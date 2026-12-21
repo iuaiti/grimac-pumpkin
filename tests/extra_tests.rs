@@ -1,0 +1,423 @@
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use grimac_pumpkin::block_place::{BlockPlaceRule, predict_placement};
+use grimac_pumpkin::collisions::{chorus_plant_boxes, get_collision_boxes};
+use grimac_pumpkin::config::DiscordConfig;
+use grimac_pumpkin::data::{BlockPlaceContext, Hand};
+use grimac_pumpkin::datastore::{ViolationRecord, ViolationStore};
+use grimac_pumpkin::discord::DiscordWebhook;
+use grimac_pumpkin::math::{Aabb, Vec3d};
+use grimac_pumpkin::outbound::{decode_entity_metadata_flags, tracked_from_item_stack};
+use grimac_pumpkin::punishment::AlertManager;
+use grimac_pumpkin::world::{ChunkColumn, CompensatedWorld};
+use pumpkin_data::block_properties::Half;
+use pumpkin_data::data_component::DataComponent;
+use pumpkin_data::data_component_impl::{
+    AttackRangeImpl, ConsumableImpl, ConsumeAnimation, DataComponentImpl, EnchantmentsImpl,
+    GliderImpl, MaxDamageImpl, MinimumAttackChargeImpl,
+};
+use pumpkin_data::enchantment::Enchantment;
+use pumpkin_data::item::Item;
+use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::meta_data_type::MetaDataType;
+use pumpkin_data::{Block, BlockDirection, Property, PropertyKey};
+use pumpkin_protocol::VarInt;
+use pumpkin_protocol::ser::NetworkWriteExt;
+use pumpkin_util::math::position::BlockPos;
+use uuid::Uuid;
+
+fn make_world_with_chunk(cx: i32, cz: i32) -> CompensatedWorld {
+    let mut world = CompensatedWorld::default();
+    world.set_dimension(0, 64);
+    world.add_column(ChunkColumn::new(cx, cz, 4, 0));
+    world
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "grimac_pumpkin_{tag}_{}_{nanos}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn tracked_item_reads_real_data_components() {
+    let patch: Vec<(DataComponent, Option<Box<dyn DataComponentImpl>>)> = vec![
+        (
+            DataComponent::MaxDamage,
+            Some(Box::new(MaxDamageImpl { max_damage: 1561 })),
+        ),
+        (DataComponent::Glider, Some(Box::new(GliderImpl))),
+        (
+            DataComponent::AttackRange,
+            Some(Box::new(AttackRangeImpl {
+                min_reach: 0.0,
+                max_reach: 4.5,
+                min_creative_reach: 0.0,
+                max_creative_reach: 6.0,
+                hitbox_margin: 0.25,
+                mob_factor: 1.0,
+            })),
+        ),
+        (
+            DataComponent::MinimumAttackCharge,
+            Some(Box::new(MinimumAttackChargeImpl { charge: 0.75 })),
+        ),
+        (
+            DataComponent::Consumable,
+            Some(Box::new(ConsumableImpl::new(
+                1.6,
+                ConsumeAnimation::Eat,
+                None,
+                true,
+                Cow::Borrowed(&[]),
+            ))),
+        ),
+        (
+            DataComponent::Enchantments,
+            Some(Box::new(EnchantmentsImpl {
+                enchantment: Cow::Owned(vec![
+                    (&Enchantment::RIPTIDE, 3),
+                    (&Enchantment::KNOCKBACK, 2),
+                    (&Enchantment::EFFICIENCY, 5),
+                    (&Enchantment::DEPTH_STRIDER, 3),
+                    (&Enchantment::SWIFT_SNEAK, 2),
+                    (&Enchantment::AQUA_AFFINITY, 1),
+                    (&Enchantment::SOUL_SPEED, 3),
+                ]),
+            })),
+        ),
+    ];
+
+    let stack = ItemStack::new_with_component(1, &Item::TRIDENT, patch);
+    let tracked = tracked_from_item_stack(&stack);
+    assert_eq!(tracked.item_id, Item::TRIDENT.id);
+    assert_eq!(tracked.count, 1);
+    assert_eq!(tracked.max_damage, 1561);
+    assert!(tracked.has_glider);
+    assert_eq!(tracked.attack_range, Some((4500, 250)));
+    assert_eq!(tracked.min_attack_charge, Some(750));
+    assert!(tracked.is_consumable);
+    assert_eq!(tracked.riptide_level, 3);
+    assert_eq!(tracked.knockback_level, 2);
+    assert_eq!(tracked.efficiency_level, 5);
+    assert_eq!(tracked.depth_strider_level, 3);
+    assert_eq!(tracked.swift_sneak_level, 2);
+    assert!(tracked.has_aqua_affinity);
+    assert!(tracked.has_soul_speed);
+
+    let elytra = ItemStack::new(1, &Item::ELYTRA);
+    assert!(tracked_from_item_stack(&elytra).has_glider);
+    assert_eq!(tracked_from_item_stack(ItemStack::EMPTY).item_id, 0);
+}
+
+#[test]
+fn metadata_skips_component_and_optional_component_nbt() {
+    let mut raw = Vec::new();
+    assert!(raw.write_var_int(&VarInt(77)).is_ok());
+
+    // Index 2: OPTIONAL_COMPONENT present = true, unnamed Compound { text: "hi", lvl: 5, list: [1, 2] }
+    assert!(raw.write_u8(2).is_ok());
+    assert!(raw.write_var_int(&VarInt(MetaDataType::OPTIONAL_COMPONENT.id)).is_ok());
+    assert!(raw.write_bool(true).is_ok());
+    assert!(raw.write_u8(10).is_ok()); // TAG_Compound
+    assert!(raw.write_u8(8).is_ok()); // TAG_String
+    assert!(raw.write_u16_be(4).is_ok());
+    raw.extend_from_slice(b"text");
+    assert!(raw.write_u16_be(2).is_ok());
+    raw.extend_from_slice(b"hi");
+    assert!(raw.write_u8(3).is_ok()); // TAG_Int
+    assert!(raw.write_u16_be(3).is_ok());
+    raw.extend_from_slice(b"lvl");
+    assert!(raw.write_i32_be(5).is_ok());
+    assert!(raw.write_u8(9).is_ok()); // TAG_List
+    assert!(raw.write_u16_be(4).is_ok());
+    raw.extend_from_slice(b"list");
+    assert!(raw.write_u8(3).is_ok()); // elem type TAG_Int
+    assert!(raw.write_i32_be(2).is_ok());
+    assert!(raw.write_i32_be(1).is_ok());
+    assert!(raw.write_i32_be(2).is_ok());
+    assert!(raw.write_u8(0).is_ok()); // TAG_End
+
+    // Index 3: COMPONENT (non-optional), unnamed String "ok"
+    assert!(raw.write_u8(3).is_ok());
+    assert!(raw.write_var_int(&VarInt(MetaDataType::COMPONENT.id)).is_ok());
+    assert!(raw.write_u8(8).is_ok()); // TAG_String
+    assert!(raw.write_u16_be(2).is_ok());
+    raw.extend_from_slice(b"ok");
+
+    // Trailing fields must still decode cleanly!
+    assert!(raw.write_u8(5).is_ok()); // NoGravity = true => has_gravity = false
+    assert!(raw.write_var_int(&VarInt(MetaDataType::BOOLEAN.id)).is_ok());
+    assert!(raw.write_bool(true).is_ok());
+    assert!(raw.write_u8(9).is_ok()); // Health = 12.5
+    assert!(raw.write_var_int(&VarInt(MetaDataType::FLOAT.id)).is_ok());
+    assert!(raw.write_f32_be(12.5).is_ok());
+    assert!(raw.write_u8(0xFF).is_ok());
+
+    let mut slice = raw.as_slice();
+    let parsed = decode_entity_metadata_flags(&mut slice);
+    let Some((eid, patch)) = parsed else {
+        assert!(parsed.is_some());
+        return;
+    };
+    assert_eq!(eid, 77);
+    assert_eq!(patch.has_gravity, Some(false));
+    assert_eq!(patch.health, Some(12.5));
+}
+
+#[test]
+fn dynamic_scaffolding_chorus_and_fence_gate_collisions() {
+    let mut world = make_world_with_chunk(0, 0);
+    let pos = Vec3d::ZERO;
+
+    // Scaffolding with bottom=true, distance=1 gives bottom slab when entering from above 0.125
+    let scaff = Block::SCAFFOLDING;
+    let s0 = scaff.default_state.id;
+    let s1 = scaff.with_property(s0, Property::Bottom(true)).unwrap_or(s0);
+    let s2 = scaff.with_property(s1, Property::Distance(1)).unwrap_or(s1);
+    let _ = world.update_block(1, 10, 1, s2, pos);
+
+    let query = Aabb::new(1.2, 10.0, 1.2, 1.8, 11.2, 1.8);
+    let mut boxes = Vec::new();
+    let _ = get_collision_boxes(&world, query, 1.5, 11.5, 1.5, false, false, 0.0, false, false, &mut boxes);
+    assert!(!boxes.is_empty());
+    assert!((boxes[0].min_y - (10.0 + 14.0 / 16.0)).abs() < 1e-6);
+
+    boxes.clear();
+    let _ = get_collision_boxes(&world, query, 1.5, 10.5, 1.5, false, false, 0.0, false, false, &mut boxes);
+    assert!(!boxes.is_empty());
+    assert!((boxes[0].max_y - (10.0 + 2.0 / 16.0)).abs() < 1e-6);
+
+    // Sneaking removes scaffolding collision
+    boxes.clear();
+    let _ = get_collision_boxes(&world, query, 1.5, 11.5, 1.5, true, false, 0.0, false, false, &mut boxes);
+    assert!(boxes.is_empty());
+
+    // Chorus plant connects down to end_stone and north to another chorus_plant
+    let _ = world.update_block(5, 9, 5, Block::END_STONE.default_state.id, pos);
+    let _ = world.update_block(5, 10, 5, Block::CHORUS_PLANT.default_state.id, pos);
+    let _ = world.update_block(5, 10, 4, Block::CHORUS_PLANT.default_state.id, pos);
+    let cboxes = chorus_plant_boxes(&world, 5, 10, 5);
+    assert_eq!(cboxes.len(), 3); // center + down + north
+
+    // Open fence gate has empty collision; closed fence gate collides
+    let fg = Block::OAK_FENCE_GATE;
+    let fg_open = fg
+        .with_property(fg.default_state.id, Property::Open(true))
+        .unwrap_or(fg.default_state.id);
+    let _ = world.update_block(8, 10, 8, fg_open, pos);
+    let fg_q = Aabb::new(8.2, 10.0, 8.2, 8.8, 11.5, 8.8);
+    boxes.clear();
+    let _ = get_collision_boxes(&world, fg_q, 8.5, 10.0, 8.5, false, false, 0.0, false, false, &mut boxes);
+    assert!(boxes.is_empty());
+
+    let fg_closed = fg
+        .with_property(fg.default_state.id, Property::Open(false))
+        .unwrap_or(fg.default_state.id);
+    let _ = world.update_block(8, 10, 8, fg_closed, pos);
+    boxes.clear();
+    let _ = get_collision_boxes(&world, fg_q, 8.5, 10.0, 8.5, false, false, 0.0, false, false, &mut boxes);
+    assert!(!boxes.is_empty());
+}
+
+#[test]
+fn block_place_rules_stairs_scaffolding_and_concrete_powder() {
+    assert_eq!(BlockPlaceRule::ALL_COUNT, 73);
+    assert_eq!(BlockPlaceRule::classify_item("oak_stairs"), BlockPlaceRule::Stairs);
+    assert_eq!(BlockPlaceRule::classify_item("scaffolding"), BlockPlaceRule::Scaffolding);
+    assert_eq!(
+        BlockPlaceRule::classify_item("white_concrete_powder"),
+        BlockPlaceRule::ConcretePowder
+    );
+    assert_eq!(BlockPlaceRule::classify_item("anvil"), BlockPlaceRule::Anvil);
+    assert_eq!(BlockPlaceRule::classify_item("oak_door"), BlockPlaceRule::Door);
+    assert_eq!(BlockPlaceRule::classify_item("red_bed"), BlockPlaceRule::Bed);
+
+    let mut world = make_world_with_chunk(0, 0);
+    let _ = world.update_block(3, 5, 3, Block::STONE.default_state.id, Vec3d::ZERO);
+
+    // Stairs placed against underside of block => top half
+    let stair_ctx = BlockPlaceContext {
+        position: BlockPos::new(3, 5, 3),
+        face_id: BlockDirection::Down.to_index() as i32,
+        face: Some(BlockDirection::Down),
+        hand: Hand::MainHand,
+        cursor: Vec3d::new(0.5, 0.0, 0.5),
+        inside_block: false,
+        sequence: 1,
+        against_state_id: Block::STONE.default_state.id,
+        item_id: Item::OAK_STAIRS.id,
+        is_block: true,
+        cancelled: false,
+        replace_clicked: false,
+    };
+    let stair_out = predict_placement(&world, &stair_ctx, 0.0, false, false);
+    let Some(stair_out) = stair_out else {
+        assert!(stair_out.is_some());
+        return;
+    };
+    assert_eq!(stair_out.primary_pos, BlockPos::new(3, 4, 3));
+    assert_eq!(
+        Block::OAK_STAIRS.get_property(stair_out.primary_state, PropertyKey::Half),
+        Some(Property::Half(Half::Top))
+    );
+
+    // Scaffolding placed on side of stone with air below => bottom=true
+    let scaff_ctx = BlockPlaceContext {
+        position: BlockPos::new(3, 5, 3),
+        face_id: BlockDirection::East.to_index() as i32,
+        face: Some(BlockDirection::East),
+        hand: Hand::MainHand,
+        cursor: Vec3d::new(1.0, 0.5, 0.5),
+        inside_block: false,
+        sequence: 2,
+        against_state_id: Block::STONE.default_state.id,
+        item_id: Item::SCAFFOLDING.id,
+        is_block: true,
+        cancelled: false,
+        replace_clicked: false,
+    };
+    let scaff_out = predict_placement(&world, &scaff_ctx, 0.0, false, false);
+    let Some(scaff_out) = scaff_out else {
+        assert!(scaff_out.is_some());
+        return;
+    };
+    assert_eq!(scaff_out.primary_pos, BlockPos::new(4, 5, 3));
+    assert_eq!(
+        Block::SCAFFOLDING.get_property(scaff_out.primary_state, PropertyKey::Bottom),
+        Some(Property::Bottom(true))
+    );
+
+    // Concrete powder next to water hardens to white_concrete
+    let _ = world.update_block(4, 6, 3, Block::WATER.default_state.id, Vec3d::ZERO);
+    let cp_ctx = BlockPlaceContext {
+        position: BlockPos::new(3, 5, 3),
+        face_id: BlockDirection::Up.to_index() as i32,
+        face: Some(BlockDirection::Up),
+        hand: Hand::MainHand,
+        cursor: Vec3d::new(0.5, 1.0, 0.5),
+        inside_block: false,
+        sequence: 3,
+        against_state_id: Block::STONE.default_state.id,
+        item_id: Item::WHITE_CONCRETE_POWDER.id,
+        is_block: true,
+        cancelled: false,
+        replace_clicked: false,
+    };
+    let cp_out = predict_placement(&world, &cp_ctx, 0.0, false, false);
+    let Some(cp_out) = cp_out else {
+        assert!(cp_out.is_some());
+        return;
+    };
+    assert_eq!(cp_out.primary_state.to_block().name, "white_concrete");
+}
+
+#[test]
+fn violation_store_jsonl_copy_and_migrate() {
+    let dir = temp_dir("datastore");
+    let main_path = dir.join("violations.jsonl");
+    let export_path = dir.join("export.jsonl");
+    let migrated_dir = temp_dir("datastore_mig");
+    let migrated_path = migrated_dir.join("violations.jsonl");
+
+    let store = ViolationStore::open(main_path.clone());
+    assert_eq!(store.total_count(), 0);
+    store.record(ViolationRecord::new(
+        Uuid::nil(),
+        "Steve".to_owned(),
+        "Simulation".to_owned(),
+        3,
+        "offset=0.12".to_owned(),
+        45,
+    ));
+    store.record(ViolationRecord::new(
+        Uuid::nil(),
+        "Alex".to_owned(),
+        "TimerA".to_owned(),
+        1,
+        "drift=52".to_owned(),
+        22,
+    ));
+    assert_eq!(store.total_count(), 2);
+
+    let (logs, total) = store.recent_logs(1, 10);
+    assert_eq!(total, 2);
+    assert_eq!(logs[0].player_name, "Alex");
+
+    let (steve_hist, steve_total) = store.history("steve", 1, 10);
+    assert_eq!(steve_total, 1);
+    assert_eq!(steve_hist[0].check_name, "Simulation");
+
+    let copied = store.copy_to(&export_path);
+    assert_eq!(copied, Ok(2));
+
+    let store2 = ViolationStore::open(migrated_path);
+    let imported = store2.migrate_from(&export_path);
+    assert_eq!(imported, Ok(2));
+    assert_eq!(store2.total_count(), 2);
+
+    let reloaded = ViolationStore::open(main_path);
+    assert_eq!(reloaded.total_count(), 2);
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(migrated_dir);
+}
+
+#[test]
+fn discord_webhook_and_proxy_payload_framing() {
+    assert!(DiscordWebhook::is_valid_webhook_url(
+        "https://discord.com/api/webhooks/123/abc",
+        false
+    ));
+    assert!(!DiscordWebhook::is_valid_webhook_url("https://example.com/hook", false));
+    assert!(DiscordWebhook::is_valid_webhook_url("http://127.0.0.1:8080/hook", true));
+    assert_eq!(DiscordWebhook::parse_hex_color("#00FFFF"), 0x0000_FFFF);
+    assert_eq!(DiscordWebhook::parse_hex_color("FF00AA"), 0x00FF_00AA);
+
+    let cfg = DiscordConfig {
+        enabled: true,
+        include_verbose: true,
+        backtick_replacement_char: "'".to_owned(),
+        ..DiscordConfig::default()
+    };
+    let payload = DiscordWebhook::build_payload(
+        &cfg,
+        "Bad`Name",
+        "Simulation",
+        4,
+        "off=`0.5`",
+        30,
+        "fab`ric",
+    );
+    let desc = payload["embeds"][0]["description"].as_str().unwrap_or("");
+    assert!(desc.contains("Bad'Name"));
+    assert!(desc.contains("Simulation"));
+    assert!(desc.contains("fab'ric"));
+    assert!(desc.contains("off='0.5'"));
+
+    let wire = AlertManager::encode_proxy_alert_payload("hello proxy");
+    let read_utf = |buf: &[u8], off: &mut usize| -> String {
+        let len = u16::from_be_bytes([buf[*off], buf[*off + 1]]) as usize;
+        *off += 2;
+        let s = String::from_utf8_lossy(&buf[*off..*off + len]).into_owned();
+        *off += len;
+        s
+    };
+    let mut off = 0;
+    assert_eq!(read_utf(&wire, &mut off), "Forward");
+    assert_eq!(read_utf(&wire, &mut off), "ALL");
+    assert_eq!(read_utf(&wire, &mut off), "GrimAC");
+    let inner_len = u16::from_be_bytes([wire[off], wire[off + 1]]) as usize;
+    off += 2;
+    assert_eq!(inner_len, "hello proxy".len() + 2);
+    assert_eq!(read_utf(&wire, &mut off), "hello proxy");
+    assert_eq!(off, wire.len());
+}

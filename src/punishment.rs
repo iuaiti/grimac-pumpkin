@@ -141,7 +141,12 @@ impl PunishmentGroup {
 pub enum PunishmentAction {
     Alert { formatted: String },
     Log { check_name: String, vl: usize, verbose: String },
-    Webhook { formatted: String },
+    Webhook {
+        check_name: String,
+        vl: usize,
+        verbose: String,
+        formatted: String,
+    },
     Proxy { formatted: String },
     Command { command: String },
 }
@@ -233,6 +238,9 @@ impl PunishmentManager {
                         verbose: verbose.to_owned(),
                     }),
                     "[webhook]" => out.push(PunishmentAction::Webhook {
+                        check_name: check_name.to_owned(),
+                        vl,
+                        verbose: verbose.to_owned(),
                         formatted: format_msg(&self.alerts_format),
                     }),
                     "[proxy]" => out.push(PunishmentAction::Proxy {
@@ -378,6 +386,49 @@ impl AlertManager {
             if let Some(p) = server.get_player_by_uuid(uuid) {
                 p.send_system_message(&comp);
             }
+        }
+    }
+
+    /// Encode a BungeeCord/Velocity `"Forward"` `"ALL"` `"GrimAC"` proxy alert plugin message.
+    #[must_use]
+    pub fn encode_proxy_alert_payload(message: &str) -> Vec<u8> {
+        let mut inner = Vec::with_capacity(message.len() + 2);
+        let mlen = (message.len().min(u16::MAX as usize)) as u16;
+        inner.extend_from_slice(&mlen.to_be_bytes());
+        inner.extend_from_slice(&message.as_bytes()[..usize::from(mlen)]);
+
+        let write_utf = |buf: &mut Vec<u8>, s: &str| {
+            let l = (s.len().min(u16::MAX as usize)) as u16;
+            buf.extend_from_slice(&l.to_be_bytes());
+            buf.extend_from_slice(&s.as_bytes()[..usize::from(l)]);
+        };
+        let mut out = Vec::with_capacity(inner.len() + 32);
+        write_utf(&mut out, "Forward");
+        write_utf(&mut out, "ALL");
+        write_utf(&mut out, "GrimAC");
+        let ilen = (inner.len().min(u16::MAX as usize)) as u16;
+        out.extend_from_slice(&ilen.to_be_bytes());
+        out.extend_from_slice(&inner[..usize::from(ilen)]);
+        out
+    }
+
+    /// Send a BungeeCord proxy alert via any connected Java player (`ProxyAlertMessenger`).
+    pub fn send_proxy_alert(player: &pumpkin_core::entity::player::Player, message: &str) {
+        use pumpkin_protocol::ClientPacket;
+        use pumpkin_protocol::java::client::play::CCustomPayload;
+        use pumpkin_util::version::JavaMinecraftVersion;
+        let data = Self::encode_proxy_alert_payload(message);
+        let pkt = CCustomPayload::new("bungeecord:main", &data);
+        let mut payload = Vec::with_capacity(data.len() + 24);
+        if pkt
+            .write_packet_data(&mut payload, &JavaMinecraftVersion::V_26_4_1)
+            .is_ok()
+            && let pumpkin_core::net::ClientPlatform::Java(ref java) = *player.client
+        {
+            let _ = java.try_enqueue_raw_packet_direct(
+                pumpkin_data::packet::clientbound::play::CUSTOM_PAYLOAD.0,
+                &payload,
+            );
         }
     }
 }

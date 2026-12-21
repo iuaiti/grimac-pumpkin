@@ -1,0 +1,182 @@
+//! Persistent append-only JSONL violation database mirroring GrimAC `ViolationDatabase`
+//! (supports `/grim log`, `/grim history`, `/grim history copy`, `/grim history migrate`).
+
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::latency::now_millis;
+
+const MAX_MEMORY_RECORDS: usize = 50_000;
+
+/// Single persisted anticheat violation entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViolationRecord {
+    pub timestamp_ms: u64,
+    pub player_uuid: Uuid,
+    pub player_name: String,
+    pub check_name: String,
+    pub vl: usize,
+    pub verbose: String,
+    pub client_version: String,
+    pub ping_ms: i64,
+}
+
+impl ViolationRecord {
+    #[must_use]
+    pub fn new(
+        player_uuid: Uuid,
+        player_name: String,
+        check_name: String,
+        vl: usize,
+        verbose: String,
+        ping_ms: i64,
+    ) -> Self {
+        Self {
+            timestamp_ms: now_millis(),
+            player_uuid,
+            player_name,
+            check_name,
+            vl,
+            verbose,
+            client_version: "26.4.1".to_owned(),
+            ping_ms,
+        }
+    }
+}
+
+/// Thread-safe append-only JSONL violation store with in-memory ring cache.
+pub struct ViolationStore {
+    path: PathBuf,
+    records: Mutex<VecDeque<ViolationRecord>>,
+}
+
+impl ViolationStore {
+    /// Open or initialize `violations.jsonl` at `path`, loading existing entries best-effort.
+    #[must_use]
+    pub fn open(path: PathBuf) -> Self {
+        let mut loaded = VecDeque::new();
+        if let Ok(file) = fs::File::open(&path) {
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                if let Ok(rec) = serde_json::from_str::<ViolationRecord>(&line) {
+                    if loaded.len() >= MAX_MEMORY_RECORDS {
+                        loaded.pop_front();
+                    }
+                    loaded.push_back(rec);
+                }
+            }
+        }
+        Self {
+            path,
+            records: Mutex::new(loaded),
+        }
+    }
+
+    pub fn record(&self, rec: ViolationRecord) {
+        if let Ok(line) = serde_json::to_string(&rec) {
+            if let Some(parent) = self.path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+                let mut writer = BufWriter::new(file);
+                let _ = writeln!(writer, "{line}");
+                let _ = writer.flush();
+            }
+        }
+        if let Ok(mut guard) = self.records.lock() {
+            if guard.len() >= MAX_MEMORY_RECORDS {
+                guard.pop_front();
+            }
+            guard.push_back(rec);
+        }
+    }
+
+    #[must_use]
+    pub fn total_count(&self) -> usize {
+        self.records.lock().map_or(0, |g| g.len())
+    }
+
+    #[must_use]
+    pub fn recent_logs(&self, page: usize, per_page: usize) -> (Vec<ViolationRecord>, usize) {
+        let per = per_page.max(1);
+        let p = page.max(1);
+        let Ok(guard) = self.records.lock() else {
+            return (Vec::new(), 0);
+        };
+        let total = guard.len();
+        let skip = (p - 1).saturating_mul(per);
+        let items = guard.iter().rev().skip(skip).take(per).cloned().collect();
+        (items, total)
+    }
+
+    #[must_use]
+    pub fn history(&self, player_name: &str, page: usize, per_page: usize) -> (Vec<ViolationRecord>, usize) {
+        let per = per_page.max(1);
+        let p = page.max(1);
+        let Ok(guard) = self.records.lock() else {
+            return (Vec::new(), 0);
+        };
+        let needle = player_name.to_ascii_lowercase();
+        let filtered: Vec<&ViolationRecord> = guard
+            .iter()
+            .rev()
+            .filter(|r| r.player_name.to_ascii_lowercase() == needle)
+            .collect();
+        let total = filtered.len();
+        let skip = (p - 1).saturating_mul(per);
+        let items = filtered.into_iter().skip(skip).take(per).cloned().collect();
+        (items, total)
+    }
+
+    /// Export all in-memory records to `dest` as JSONL (`/grim history copy`).
+    pub fn copy_to(&self, dest: &Path) -> Result<usize, String> {
+        let snapshot: Vec<ViolationRecord> = self
+            .records
+            .lock()
+            .map_err(|_| "violation store lock poisoned".to_owned())?
+            .iter()
+            .cloned()
+            .collect();
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to create dir: {e}"))?;
+        }
+        let file = fs::File::create(dest).map_err(|e| format!("failed to create export: {e}"))?;
+        let mut writer = BufWriter::new(file);
+        for rec in &snapshot {
+            let line = serde_json::to_string(rec)
+                .map_err(|e| format!("failed to serialize record: {e}"))?;
+            writeln!(writer, "{line}").map_err(|e| format!("failed to write export: {e}"))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("failed to flush export: {e}"))?;
+        Ok(snapshot.len())
+    }
+
+    /// Import records from another JSONL file (`/grim history migrate`).
+    pub fn migrate_from(&self, src: &Path) -> Result<usize, String> {
+        let file = fs::File::open(src).map_err(|e| format!("failed to open source: {e}"))?;
+        let mut imported = 0_usize;
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<ViolationRecord>(trimmed) {
+                self.record(rec);
+                imported += 1;
+            }
+        }
+        Ok(imported)
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}

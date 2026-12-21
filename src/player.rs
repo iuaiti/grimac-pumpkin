@@ -22,6 +22,8 @@ use crate::data::{
     BlockBreakContext, BlockPlaceContext, PacketStateData, PlayerBlockHistory,
     RelativeFlags, RotationData, VehicleData,
 };
+use crate::datastore::{ViolationRecord, ViolationStore};
+use crate::discord::DiscordWebhook;
 use crate::entities::{
     CompensatedCameraEntity, CompensatedCooldown, CompensatedEntities, CompensatedFireworks,
     CompensatedInventory,
@@ -37,6 +39,7 @@ use crate::world::CompensatedWorld;
 pub struct GrimPlayer {
     pub uuid: Uuid,
     pub name: String,
+    pub brand: String,
     pub entity_id: i32,
     pub gamemode: GameMode,
     pub disable_grim: bool,
@@ -76,6 +79,7 @@ impl GrimPlayer {
         Self {
             uuid,
             name,
+            brand: "unknown".to_owned(),
             entity_id,
             gamemode,
             disable_grim: false,
@@ -590,9 +594,13 @@ impl GrimPlayer {
         server: &Arc<Server>,
         player: &Player,
         alerts: &AlertManager,
+        datastore: &ViolationStore,
+        discord: &DiscordWebhook,
+        proxy_send: bool,
     ) {
         let flags = std::mem::take(&mut self.pending_flags);
         let mut need_setback = false;
+        let ping_ms = self.tx.transaction_ping_ms();
         for f in flags {
             if f.request_setback {
                 need_setback = true;
@@ -611,10 +619,29 @@ impl GrimPlayer {
                         alerts.broadcast_alert(server, &formatted);
                     }
                     PunishmentAction::Log { check_name, vl, verbose } => {
-                        tracing::debug!(player = %self.name, check = check_name, vl, verbose = %verbose, "grim flag");
+                        datastore.record(ViolationRecord::new(
+                            self.uuid,
+                            self.name.clone(),
+                            check_name,
+                            vl,
+                            verbose,
+                            ping_ms,
+                        ));
                     }
-                    PunishmentAction::Webhook { formatted } | PunishmentAction::Proxy { formatted } => {
-                        tracing::debug!(player = %self.name, msg = %formatted, "grim webhook/proxy event");
+                    PunishmentAction::Webhook { check_name, vl, verbose, .. } => {
+                        discord.send_violation(
+                            self.name.clone(),
+                            check_name,
+                            vl,
+                            verbose,
+                            ping_ms,
+                            self.brand.clone(),
+                        );
+                    }
+                    PunishmentAction::Proxy { formatted } => {
+                        if proxy_send {
+                            AlertManager::send_proxy_alert(player, &formatted);
+                        }
                     }
                     PunishmentAction::Command { command } => {
                         tracing::info!(player = %self.name, command = %command, "grim punishment command queued");
@@ -760,6 +787,17 @@ impl GrimPlayer {
             self.no_modify_perm,
         ) {
             cancel = true;
+        }
+        if !cancel {
+            let can_gm = is_creative && self.entities.self_entity.op_level >= 2;
+            let _ = crate::block_place::apply_predicted_placement(
+                &mut self.world,
+                &c,
+                self.physics.yaw,
+                self.physics.is_sneaking,
+                can_gm,
+                Vec3d::new(self.physics.x, self.physics.y, self.physics.z),
+            );
         }
         cancel
     }

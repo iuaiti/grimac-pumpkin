@@ -12,6 +12,53 @@ use crate::data::{MainSupportingBlockData, Movement, StuckSpeed};
 use crate::math::{Aabb, Axis, COLLISION_EPSILON, GrimMath, TrigHandler, Vec3d};
 use crate::world::CompensatedWorld;
 
+#[inline]
+const fn state_id_of(st: &'static BlockState) -> pumpkin_data::BlockStateId {
+    st.id
+}
+
+/// Neighbor-connected collision boxes matching GrimAC `DynamicChorusPlant`.
+#[must_use]
+pub fn chorus_plant_boxes(world: &CompensatedWorld, x: i32, y: i32, z: i32) -> Vec<Aabb> {
+    let connects = |nx: i32, ny: i32, nz: i32, allow_end_stone: bool| {
+        let name = world.get_block(nx, ny, nz).name;
+        name == "chorus_plant"
+            || name == "chorus_flower"
+            || (allow_end_stone && name == "end_stone")
+    };
+    let xf = f64::from(x);
+    let yf = f64::from(y);
+    let zf = f64::from(z);
+    let mut boxes = Vec::with_capacity(7);
+    boxes.push(Aabb::new(
+        xf + 0.1875,
+        yf + 0.1875,
+        zf + 0.1875,
+        xf + 0.8125,
+        yf + 0.8125,
+        zf + 0.8125,
+    ));
+    if connects(x, y - 1, z, true) {
+        boxes.push(Aabb::new(xf + 0.1875, yf, zf + 0.1875, xf + 0.8125, yf + 0.1875, zf + 0.8125));
+    }
+    if connects(x, y + 1, z, false) {
+        boxes.push(Aabb::new(xf + 0.1875, yf + 0.8125, zf + 0.1875, xf + 0.8125, yf + 1.0, zf + 0.8125));
+    }
+    if connects(x, y, z - 1, false) {
+        boxes.push(Aabb::new(xf + 0.1875, yf + 0.1875, zf, xf + 0.8125, yf + 0.8125, zf + 0.1875));
+    }
+    if connects(x, y, z + 1, false) {
+        boxes.push(Aabb::new(xf + 0.1875, yf + 0.1875, zf + 0.8125, xf + 0.8125, yf + 0.8125, zf + 1.0));
+    }
+    if connects(x - 1, y, z, false) {
+        boxes.push(Aabb::new(xf, yf + 0.1875, zf + 0.1875, xf + 0.1875, yf + 0.8125, zf + 0.8125));
+    }
+    if connects(x + 1, y, z, false) {
+        boxes.push(Aabb::new(xf + 0.8125, yf + 0.1875, zf + 0.1875, xf + 1.0, yf + 0.8125, zf + 0.8125));
+    }
+    boxes
+}
+
 /// Normal axis orders (`YXZ`, `YZX`) and all 6 orders for `0.03` ticks.
 pub const NORMAL_AXIS_ORDERS: [[Axis; 3]; 2] = [
     [Axis::Y, Axis::X, Axis::Z],
@@ -387,7 +434,15 @@ impl Collisions {
                         continue;
                     }
                     if block.name == "scaffolding" {
-                        if last_y > f64::from(y) + 1.0 - COLLISION_EPSILON && !is_sneaking {
+                        let is_bottom = matches!(
+                            block.get_property(state_id_of(st), PropertyKey::Bottom),
+                            Some(Property::Bottom(true))
+                        );
+                        let _distance = match block.get_property(state_id_of(st), PropertyKey::Distance) {
+                            Some(Property::Distance(d)) => d,
+                            _ => 0,
+                        };
+                        if !is_sneaking && last_y > f64::from(y) + 1.0 - COLLISION_EPSILON {
                             let top = Aabb::new(
                                 f64::from(x),
                                 f64::from(y) + 14.0 / 16.0,
@@ -403,7 +458,50 @@ impl Collisions {
                             } else {
                                 out.push(top);
                             }
+                        } else if is_bottom && !is_sneaking && last_y > f64::from(y) + 0.125 - COLLISION_EPSILON {
+                            let bottom = Aabb::new(
+                                f64::from(x),
+                                f64::from(y),
+                                f64::from(z),
+                                f64::from(x + 1),
+                                f64::from(y) + 2.0 / 16.0,
+                                f64::from(z + 1),
+                            );
+                            if only_check_collide {
+                                if bottom.is_collided(wanted) {
+                                    return true;
+                                }
+                            } else {
+                                out.push(bottom);
+                            }
                         }
+                        y += 1;
+                        continue;
+                    }
+                    if block.name == "chorus_plant" {
+                        let mut hit = false;
+                        for b in chorus_plant_boxes(world, x, y, z) {
+                            if only_check_collide {
+                                if b.is_collided(wanted) {
+                                    hit = true;
+                                    break;
+                                }
+                            } else {
+                                out.push(b);
+                            }
+                        }
+                        if hit {
+                            return true;
+                        }
+                        y += 1;
+                        continue;
+                    }
+                    if block.name.ends_with("_fence_gate")
+                        && matches!(
+                            block.get_property(state_id_of(st), PropertyKey::Open),
+                            Some(Property::Open(true))
+                        )
+                    {
                         y += 1;
                         continue;
                     }
