@@ -20,7 +20,7 @@ use pumpkin_plugin_api::{
         ServerTickStartEvent,
     },
     events_wit::RawPacket,
-    player::JavaKickOptions,
+    player::{JavaKickOptions, JavaMinecraftVersion},
     register_plugin,
     uuid::Uuid as WitUuid,
 };
@@ -60,6 +60,57 @@ pub(crate) const fn to_wit_gamemode(gm: GameMode) -> WitGameMode {
     }
 }
 
+/// Remap a `26.4.1` host clientbound play packet ID (`PING`, `PLAYER_POSITION`, `CUSTOM_PAYLOAD`)
+/// to the connected client's Java version so raw/extra packets stay valid alongside `pumpkinvia.wasm`.
+/// Returns `None` for unsupported versions to avoid corrupting the client packet stream.
+#[must_use]
+pub(crate) const fn remap_cb_packet_id(
+    version: JavaMinecraftVersion,
+    host_id: i32,
+) -> Option<i32> {
+    match host_id {
+        // clientbound/minecraft:ping (CPlayPing, 4-byte BE i32 across 1.21.4-26.4.1)
+        63 => match version {
+            JavaMinecraftVersion::V1214 => Some(55),
+            JavaMinecraftVersion::V1215
+            | JavaMinecraftVersion::V1216
+            | JavaMinecraftVersion::V1217 => Some(54),
+            JavaMinecraftVersion::V1219 | JavaMinecraftVersion::V12111 => Some(59),
+            JavaMinecraftVersion::V261 | JavaMinecraftVersion::V262 => Some(61),
+            JavaMinecraftVersion::V263 => Some(62),
+            JavaMinecraftVersion::V264 | JavaMinecraftVersion::V2641 => Some(63),
+            _ => None,
+        },
+        // clientbound/minecraft:player_position (CPlayerPosition, unchanged layout across 1.21.4-26.4.1)
+        74 => match version {
+            JavaMinecraftVersion::V1214 => Some(66),
+            JavaMinecraftVersion::V1215
+            | JavaMinecraftVersion::V1216
+            | JavaMinecraftVersion::V1217 => Some(65),
+            JavaMinecraftVersion::V1219 | JavaMinecraftVersion::V12111 => Some(70),
+            JavaMinecraftVersion::V261 | JavaMinecraftVersion::V262 => Some(72),
+            JavaMinecraftVersion::V263 => Some(73),
+            JavaMinecraftVersion::V264 | JavaMinecraftVersion::V2641 => Some(74),
+            _ => None,
+        },
+        // clientbound/minecraft:custom_payload (CCustomPayload, bungeecord:main)
+        25 => match version {
+            JavaMinecraftVersion::V1214 => Some(25),
+            JavaMinecraftVersion::V1215
+            | JavaMinecraftVersion::V1216
+            | JavaMinecraftVersion::V1217
+            | JavaMinecraftVersion::V1219
+            | JavaMinecraftVersion::V12111
+            | JavaMinecraftVersion::V261
+            | JavaMinecraftVersion::V262
+            | JavaMinecraftVersion::V263 => Some(24),
+            JavaMinecraftVersion::V264 | JavaMinecraftVersion::V2641 => Some(25),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn with_state<R>(f: impl FnOnce(&mut GrimRuntime) -> R) -> Option<R> {
     let mut guard = STATE.lock().ok()?;
     let rt = guard.as_mut()?;
@@ -77,8 +128,9 @@ pub(crate) async fn apply_effects(server: &Server, effects: Vec<SideEffect>) {
             } => {
                 if let Some(player) = server.get_player_by_uuid(to_wit_uuid(uuid))
                     && let Some(java) = player.as_java()
+                    && let Some(mapped_id) = remap_cb_packet_id(java.get_version(), packet_id)
                 {
-                    java.send_raw_packet(packet_id, &payload);
+                    java.send_raw_packet(mapped_id, &payload);
                 }
             }
             SideEffect::Kick { uuid, reason } => {
@@ -155,21 +207,27 @@ impl EventHandler<PacketSentEvent> for OutboundPacketHandler {
         let Ok(mut ev) = event.get() else {
             return;
         };
-        if ev.player.as_java().is_none() {
+        let Some(java) = ev.player.as_java() else {
             return;
-        }
+        };
+        let client_ver = java.get_version();
         let uuid = to_uuid(ev.player.get_id());
         let Some(extras) =
             with_state(|rt| packets::handle_outbound(rt, uuid, ev.packet_id, &ev.raw_payload))
         else {
             return;
         };
-        if !extras.is_empty() {
-            ev.extra_packets
-                .extend(extras.into_iter().map(|(packet_id, payload)| RawPacket {
-                    packet_id,
+        let mapped: Vec<RawPacket> = extras
+            .into_iter()
+            .filter_map(|(packet_id, payload)| {
+                remap_cb_packet_id(client_ver, packet_id).map(|mapped_id| RawPacket {
+                    packet_id: mapped_id,
                     payload,
-                }));
+                })
+            })
+            .collect();
+        if !mapped.is_empty() {
+            ev.extra_packets.extend(mapped);
             let _ = event.set(ev);
         }
     }

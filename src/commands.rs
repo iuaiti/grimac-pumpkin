@@ -491,8 +491,10 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                             AlertManager::encode_proxy_alert_packet(&formatted)
                         && let Some(first) = server.get_all_players().into_iter().next()
                         && let Some(java) = first.as_java()
+                        && let Some(mapped_pid) =
+                            crate::remap_cb_packet_id(java.get_version(), pid)
                     {
-                        java.send_raw_packet(pid, &payload);
+                        java.send_raw_packet(mapped_pid, &payload);
                     }
                     send_reply(&sender, &format!("{prefix} Alert dispatched."));
                 }
