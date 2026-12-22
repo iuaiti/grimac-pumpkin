@@ -317,8 +317,8 @@ impl SessionHarness {
         h.ack_all_pings();
         let _ = h.confirm_teleport(1, 8.5, 64.0, 8.5, 0.0, 0.0);
 
-        // Clear post-teleport settle ticks by standing cleanly on spawn ground for 6 ticks
-        for _ in 0..6 {
+        // Clear post-teleport settle ticks (exactly 5 ticks matching post_teleport_grace_ticks = 5)
+        for _ in 0..5 {
             let _ = h.send_pos_ground(8.5, 64.0, 8.5, true);
             let _ = h.send_tick_end();
         }
@@ -632,11 +632,27 @@ fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
         vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
     }
 
-    // Phase C: Full vanilla jump arc (vy = 0.42) landing cleanly back at y = 64.0
+    // Decelerate cleanly to rest before jumping (obeying real vanilla ground friction)
     h.set_sprinting(false);
+    h.send_input(false, false, false);
+    for _ in 0..6 {
+        SessionHarness::sleep_tick();
+        if vz.abs() < 0.003 {
+            vz = 0.0;
+        }
+        z += vz;
+        let (_, fx) = h.send_pos_ground(x, y, z, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
+        if vz.abs() < 0.003 {
+            vz = 0.0;
+        }
+    }
+
+    // Phase C: Full vanilla jump arc (vy = 0.42) landing cleanly back at y = 64.0
     h.send_input(false, true, false);
     let mut vy = 0.42_f32 as f64;
-    vz = 0.0;
     for tick in 0..14 {
         SessionHarness::sleep_tick();
         let next_y = y + vy;
@@ -689,7 +705,8 @@ fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
     assert_eq!(
         h.rt.datastore.total_count(),
         0,
-        "Legit low-ping player must have 0 recorded flags, effects={all_fx:?}"
+        "Legit low-ping player must have 0 recorded flags, logs={:?}, effects={all_fx:?}",
+        h.rt.datastore.recent_logs(1, 20).0
     );
     assert!(
         !all_fx.iter().any(|e| matches!(
@@ -762,7 +779,8 @@ fn legit_high_ping_1_21_11_both_via_orders_zero_false_flags() {
         assert_eq!(
             h.rt.datastore.total_count(),
             0,
-            "High-ping 1.21.11 ({order:?}) must have 0 false flags after lag spike, fx={all_fx:?}"
+            "High-ping 1.21.11 ({order:?}) must have 0 false flags after lag spike, logs={:?}, fx={all_fx:?}",
+            h.rt.datastore.recent_logs(1, 20).0
         );
         assert!(
             !all_fx.iter().any(|e| matches!(
