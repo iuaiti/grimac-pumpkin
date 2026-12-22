@@ -1,35 +1,32 @@
+[workspace]
+resolver = "3"
+members = [".", "crates/grimac-core"]
+
 [package]
 name = "grimac-pumpkin"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
 authors = ["GrimAC-Pumpkin Port"]
-description = "Port of GrimAC simulation anticheat engine to PumpkinMC (Java 26.4.1)"
+description = "WASM (WIT v0.2.1) port of GrimAC simulation anticheat engine for PumpkinMC (Java 26.4.1)"
 license = "GPL-3.0-only"
 
 [lib]
 name = "grimac_pumpkin"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
-# Native PumpkinMC crates (kept untouched in ../Pumpkin)
-pumpkin-core = { path = "../Pumpkin/crates/pumpkin-core", default-features = false }
-pumpkin-data = { path = "../Pumpkin/crates/pumpkin-data", features = ["default"] }
-pumpkin-protocol = { path = "../Pumpkin/crates/pumpkin-protocol", features = ["default", "serverbound", "clientbound"] }
+grimac-core = { path = "crates/grimac-core" }
+pumpkin-plugin-api = { path = "../Pumpkin/crates/pumpkin-plugin-api" }
 pumpkin-util = { path = "../Pumpkin/crates/pumpkin-util", default-features = false }
-
-bytes = "1.12"
-dashmap = "6.2"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json"] }
-rustc-hash = "2.1.4"
-rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
-serde = { version = "1.0", features = ["derive", "std"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
-tokio = { version = "1.54", default-features = false, features = ["rt", "sync", "time"] }
-toml = "1.2"
 tracing = "0.1.44"
-uuid = { version = "1.29", features = ["serde", "v4", "std"] }
-rand = { version = "0.10.5", features = ["std", "std_rng", "thread_rng"] }
+uuid = { version = "1.29", features = ["std"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "debuginfo"
 
 [lints.rust]
 unsafe_code = "warn"

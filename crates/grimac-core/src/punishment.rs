@@ -3,11 +3,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use pumpkin_core::server::Server;
-use pumpkin_util::text::TextComponent;
 use uuid::Uuid;
 
 use crate::config::{GrimConfig, PunishmentGroupConfig};
@@ -335,58 +333,31 @@ impl AlertManager {
         }
     }
 
-    pub fn broadcast_alert(&self, server: &Arc<Server>, message: &str) {
-        let (targets, log_console) = self
-            .inner
+    #[must_use]
+    pub fn collect_alert(&self) -> (Vec<Uuid>, bool) {
+        self.inner
             .lock()
             .map_or((Vec::new(), true), |s| {
                 (s.alerts_players.iter().copied().collect(), s.alerts_console)
-            });
-        if log_console {
-            tracing::info!("{message}");
-        }
-        let comp = TextComponent::text(message.to_owned());
-        for uuid in targets {
-            if let Some(p) = server.get_player_by_uuid(uuid) {
-                p.send_system_message(&comp);
-            }
-        }
+            })
     }
 
-    pub fn broadcast_verbose(&self, server: &Arc<Server>, message: &str) {
-        let (targets, log_console) = self
-            .inner
+    #[must_use]
+    pub fn collect_verbose(&self) -> (Vec<Uuid>, bool) {
+        self.inner
             .lock()
             .map_or((Vec::new(), false), |s| {
                 (s.verbose_players.iter().copied().collect(), s.verbose_console)
-            });
-        if log_console {
-            tracing::info!("{message}");
-        }
-        let comp = TextComponent::text(message.to_owned());
-        for uuid in targets {
-            if let Some(p) = server.get_player_by_uuid(uuid) {
-                p.send_system_message(&comp);
-            }
-        }
+            })
     }
 
-    pub fn broadcast_brand(&self, server: &Arc<Server>, message: &str) {
-        let (targets, log_console) = self
-            .inner
+    #[must_use]
+    pub fn collect_brand(&self) -> (Vec<Uuid>, bool) {
+        self.inner
             .lock()
             .map_or((Vec::new(), true), |s| {
                 (s.brand_players.iter().copied().collect(), s.brand_console)
-            });
-        if log_console {
-            tracing::info!("{message}");
-        }
-        let comp = TextComponent::text(message.to_owned());
-        for uuid in targets {
-            if let Some(p) = server.get_player_by_uuid(uuid) {
-                p.send_system_message(&comp);
-            }
-        }
+            })
     }
 
     /// Encode a BungeeCord/Velocity `"Forward"` `"ALL"` `"GrimAC"` proxy alert plugin message.
@@ -412,24 +383,21 @@ impl AlertManager {
         out
     }
 
-    /// Send a BungeeCord proxy alert via any connected Java player (`ProxyAlertMessenger`).
-    pub fn send_proxy_alert(player: &pumpkin_core::entity::player::Player, message: &str) {
+    /// Encode a Java `CCustomPayload` packet body for channel `"bungeecord:main"`.
+    #[must_use]
+    pub fn encode_proxy_alert_packet(message: &str) -> Option<(i32, Vec<u8>)> {
         use pumpkin_protocol::ClientPacket;
         use pumpkin_protocol::java::client::play::CCustomPayload;
         use pumpkin_util::version::JavaMinecraftVersion;
         let data = Self::encode_proxy_alert_payload(message);
         let pkt = CCustomPayload::new("bungeecord:main", &data);
         let mut payload = Vec::with_capacity(data.len() + 24);
-        if pkt
-            .write_packet_data(&mut payload, &JavaMinecraftVersion::V_26_4_1)
-            .is_ok()
-            && let pumpkin_core::net::ClientPlatform::Java(ref java) = *player.client
-        {
-            let _ = java.try_enqueue_raw_packet_direct(
-                pumpkin_data::packet::clientbound::play::CUSTOM_PAYLOAD.0,
-                &payload,
-            );
-        }
+        pkt.write_packet_data(&mut payload, &JavaMinecraftVersion::V_26_4_1)
+            .ok()?;
+        Some((
+            pumpkin_data::packet::clientbound::play::CUSTOM_PAYLOAD.0,
+            payload,
+        ))
     }
 }
 

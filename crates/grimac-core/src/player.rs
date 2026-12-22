@@ -2,19 +2,16 @@
 //! world/entity/inventory replicas, setback utility, and all check suites.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use pumpkin_core::entity::player::Player;
-use pumpkin_core::net::DisconnectReason;
-use pumpkin_core::server::Server;
 use pumpkin_data::BlockStateId;
 use pumpkin_protocol::java::client::play::{CPlayPing, CPlayerPosition};
 use pumpkin_protocol::{ClientPacket, PositionFlag, VarInt};
 use pumpkin_util::GameMode;
-use pumpkin_util::text::TextComponent;
 use pumpkin_util::version::JavaMinecraftVersion;
 use uuid::Uuid;
+
+use crate::SideEffect;
 
 use crate::checks::{CheckSuite, FlagEvent};
 use crate::config::GrimConfig;
@@ -130,12 +127,14 @@ impl GrimPlayer {
         Some((pumpkin_data::packet::clientbound::play::PING.0, payload))
     }
 
-    /// Send a transaction ping directly via Pumpkin's unobserved raw packet API.
-    pub fn send_transaction(&self, player: &Player) {
-        if let Some((pid, payload)) = self.build_ping_packet()
-            && let pumpkin_core::net::ClientPlatform::Java(ref java) = *player.client
-        {
-            let _ = java.try_enqueue_raw_packet_direct(pid, &payload);
+    /// Enqueue a transaction ping directly via the shell's unobserved raw-packet sender.
+    pub fn send_transaction(&self, effects: &mut Vec<SideEffect>) {
+        if let Some((packet_id, payload)) = self.build_ping_packet() {
+            effects.push(SideEffect::SendRawPacket {
+                uuid: self.uuid,
+                packet_id,
+                payload,
+            });
         }
     }
 
@@ -574,29 +573,28 @@ impl GrimPlayer {
         }
     }
 
-    /// Increment spam counter and kick player when exceeding `packet-spam-threshold`.
-    pub fn on_packet_cancel(&self, player: &Player, disconnect_msg: &str) {
+    /// Increment spam counter and emit a kick effect when exceeding `packet-spam-threshold`.
+    pub fn on_packet_cancel(&self, disconnect_msg: &str, effects: &mut Vec<SideEffect>) {
         if self.spam_threshold == -1 {
             return;
         }
         if self.cancelled_packets.fetch_add(1, Ordering::Relaxed) + 1 > self.spam_threshold {
             self.cancelled_packets.store(0, Ordering::Relaxed);
-            player.kick(
-                DisconnectReason::Unknown,
-                &TextComponent::text(disconnect_msg.to_owned()),
-            );
+            effects.push(SideEffect::Kick {
+                uuid: self.uuid,
+                reason: disconnect_msg.to_owned(),
+            });
         }
     }
 
-    /// Flush all queued check flags through `PunishmentManager` and execute any requested setbacks.
+    /// Flush all queued check flags through `PunishmentManager` and emit any requested side effects.
     pub fn flush_flags(
         &mut self,
-        server: &Arc<Server>,
-        player: &Player,
         alerts: &AlertManager,
         datastore: &ViolationStore,
         discord: &DiscordWebhook,
         proxy_send: bool,
+        effects: &mut Vec<SideEffect>,
     ) {
         let flags = std::mem::take(&mut self.pending_flags);
         let mut need_setback = false;
@@ -616,7 +614,12 @@ impl GrimPlayer {
             for act in actions {
                 match act {
                     PunishmentAction::Alert { formatted } => {
-                        alerts.broadcast_alert(server, &formatted);
+                        let (targets, log_console) = alerts.collect_alert();
+                        effects.push(SideEffect::BroadcastAlert {
+                            targets,
+                            log_console,
+                            message: formatted,
+                        });
                     }
                     PunishmentAction::Log { check_name, vl, verbose } => {
                         datastore.record(ViolationRecord::new(
@@ -639,22 +642,37 @@ impl GrimPlayer {
                         );
                     }
                     PunishmentAction::Proxy { formatted } => {
-                        if proxy_send {
-                            AlertManager::send_proxy_alert(player, &formatted);
+                        if proxy_send
+                            && let Some((packet_id, payload)) =
+                                AlertManager::encode_proxy_alert_packet(&formatted)
+                        {
+                            effects.push(SideEffect::SendRawPacket {
+                                uuid: self.uuid,
+                                packet_id,
+                                payload,
+                            });
                         }
                     }
                     PunishmentAction::Command { command } => {
-                        tracing::info!(player = %self.name, command = %command, "grim punishment command queued");
+                        effects.push(SideEffect::PunishmentCommand {
+                            player_name: self.name.clone(),
+                            command,
+                        });
                     }
                 }
             }
         }
         if need_setback {
-            self.execute_setback(player, true, false);
+            self.execute_setback(true, false, effects);
         }
     }
 
-    pub fn execute_setback(&mut self, player: &Player, simulate_next_tick: bool, is_resync: bool) {
+    pub fn execute_setback(
+        &mut self,
+        simulate_next_tick: bool,
+        is_resync: bool,
+        effects: &mut Vec<SideEffect>,
+    ) {
         let action = self.setback.build_setback(
             &self.world,
             simulate_next_tick,
@@ -669,11 +687,11 @@ impl GrimPlayer {
             self.no_setback_perm,
         );
         if let Some(act) = action {
-            self.dispatch_setback_action(player, act);
+            self.dispatch_setback_action(act, effects);
         }
     }
 
-    pub fn dispatch_setback_action(&mut self, player: &Player, action: SetbackAction) {
+    pub fn dispatch_setback_action(&mut self, action: SetbackAction, effects: &mut Vec<SideEffect>) {
         match action {
             SetbackAction::FlagBadPacketsN => {
                 let _ = self.checks.badpackets.n.flag(
@@ -719,26 +737,36 @@ impl GrimPlayer {
                     pitch,
                     pflags,
                 );
-                self.send_transaction(player);
-                player.send_teleport_packet(&pkt);
-                self.send_transaction(player);
+                self.send_transaction(effects);
+                let mut payload = Vec::with_capacity(64);
+                if pkt
+                    .write_packet_data(&mut payload, &JavaMinecraftVersion::V_26_4_1)
+                    .is_ok()
+                {
+                    effects.push(SideEffect::SendRawPacket {
+                        uuid: self.uuid,
+                        packet_id: pumpkin_data::packet::clientbound::play::PLAYER_POSITION.0,
+                        payload,
+                    });
+                }
+                self.send_transaction(effects);
             }
         }
     }
 
     /// Periodic async heartbeat (`GrimPlayer.pollData`).
-    pub fn poll_data(&mut self, player: &Player, timeout_msg: &str) {
+    pub fn poll_data(&mut self, uuid: Uuid, timeout_msg: &str, effects: &mut Vec<SideEffect>) {
         let now_ms = now_millis();
         let last_sent_ms = self.tx.last_sent_ms.load(Ordering::Relaxed);
         if last_sent_ms != 0 && last_sent_ms + 80 < now_ms {
-            self.send_transaction(player);
+            self.send_transaction(effects);
         }
         let elapsed_ns = now_nanos().saturating_sub(self.tx.player_clock_at_least());
         if elapsed_ns > i64::from(self.max_transaction_time_secs) * 1_000_000_000 {
-            player.kick(
-                DisconnectReason::Unknown,
-                &TextComponent::text(timeout_msg.to_owned()),
-            );
+            effects.push(SideEffect::Kick {
+                uuid,
+                reason: timeout_msg.to_owned(),
+            });
         }
     }
 

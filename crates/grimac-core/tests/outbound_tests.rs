@@ -1,5 +1,5 @@
-use grimac_pumpkin::entities::{EntityKind, ModifierOp};
-use grimac_pumpkin::outbound::{
+use grimac_core::entities::{EntityKind, ModifierOp};
+use grimac_core::outbound::{
     decode_add_entity_motion, decode_chunk_column, decode_entity_metadata_flags,
     decode_entity_pos_delta, decode_entity_position_sync, decode_entity_rot,
     decode_initialize_border, decode_remove_entities, decode_remove_mob_effect, decode_respawn,

@@ -357,7 +357,17 @@ impl SetbackTeleportUtil {
         if is_resync {
             self.block_offsets = true;
         }
-        let teleport_id = (rand::random::<i32>() | i32::MIN).min(-1);
+        let teleport_id = {
+            use std::sync::atomic::{AtomicI32, Ordering};
+            static NEXT_TP_ID: AtomicI32 = AtomicI32::new(-1);
+            let id = NEXT_TP_ID.fetch_sub(1, Ordering::Relaxed);
+            if id >= 0 {
+                NEXT_TP_ID.store(-2, Ordering::Relaxed);
+                -1
+            } else {
+                id
+            }
+        };
         let on_ground = !Collisions::is_empty(
             world,
             Aabb::from_pos_size(target_pos.x, target_pos.y, target_pos.z, pose_width, 0.0)

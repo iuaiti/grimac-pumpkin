@@ -2,16 +2,16 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grimac_pumpkin::block_place::{BlockPlaceRule, predict_placement};
-use grimac_pumpkin::collisions::{Collisions, chorus_plant_boxes};
-use grimac_pumpkin::config::DiscordConfig;
-use grimac_pumpkin::data::{BlockPlaceContext, Hand};
-use grimac_pumpkin::datastore::{ViolationRecord, ViolationStore};
-use grimac_pumpkin::discord::DiscordWebhook;
-use grimac_pumpkin::math::{Aabb, Vec3d};
-use grimac_pumpkin::outbound::{decode_entity_metadata_flags, tracked_from_item_stack};
-use grimac_pumpkin::punishment::AlertManager;
-use grimac_pumpkin::world::{ChunkColumn, CompensatedWorld};
+use grimac_core::block_place::{BlockPlaceRule, predict_placement};
+use grimac_core::collisions::{Collisions, chorus_plant_boxes};
+use grimac_core::config::DiscordConfig;
+use grimac_core::data::{BlockPlaceContext, Hand};
+use grimac_core::datastore::{ViolationRecord, ViolationStore};
+use grimac_core::discord::DiscordWebhook;
+use grimac_core::math::{Aabb, Vec3d};
+use grimac_core::outbound::{decode_entity_metadata_flags, tracked_from_item_stack};
+use grimac_core::punishment::AlertManager;
+use grimac_core::world::{ChunkColumn, CompensatedWorld};
 use pumpkin_data::block_properties::Half;
 use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::{

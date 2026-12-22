@@ -1,38 +1,49 @@
-# GrimAC-Pumpkin (Rust Port for PumpkinMC 26.4.1)
+# GrimAC-Pumpkin (WASM Port for PumpkinMC 26.4.1)
 
-Port trực tiếp kiến trúc **GrimAC** (`GrimAnticheat/Grim` @ `509db8228f475b185881a7978fe093df2f1d7d9d`, ~75k LOC Java) sang **native Rust plugin** cho **PumpkinMC** (`Pumpkin-MC/Pumpkin` @ `f4680c146ab2be96207d37e06a88217cc84174ab`, `0.3.0+26.4.1-26.70`, Rust edition 2024).
+Port trực tiếp kiến trúc **GrimAC** (`GrimAnticheat/Grim` @ `509db8228f475b185881a7978fe093df2f1d7d9d`, ~75k LOC Java) sang **WASM component plugin (WIT `pumpkin:plugin@0.2.1`, `wasm32-wasip3`)** cho **PumpkinMC** (target Java `26.4.1`).
 
-> **Trạng thái build:** Không build trên máy local; toàn bộ `cargo check`, `cargo clippy`, `cargo build` và `cargo test` được chạy trên **GitHub Actions** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+> **Vì sao chuyển từ `.so` sang `.wasm`?** Native `.so` phụ thuộc chặt vào Rust ABI của từng commit PumpkinMC và phiên bản `rustc` (chỉ cần lệch vài commit là crash ngay khi player vào game). Bản `.wasm` giao tiếp qua **WIT v0.2.1** trong `wasmtime`, không bị lệch ABI giữa các commit PumpkinMC.
+>
+> **Trạng thái build:** Không build trên máy local; toàn bộ `check`, `clippy`, `test`, `build --release --target wasm32-wasip3` và smoke test headless PumpkinMC chạy trên **GitHub Actions** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
-## Cấu trúc module
+## Cấu trúc workspace
 
-| Module | Tương ứng GrimAC | Nội dung đã port |
-| --- | --- | --- |
-| `src/lib.rs` | `GrimAPI`, `InitManager`, `NativePluginLoader` | Native `pumpkin_core::plugin::Plugin`, exports `PUMPKIN_API_VERSION`, `METADATA`, `plugin()`, đăng ký `PacketReceivedEvent`, `PacketSentEvent`, `PlayerJoinEvent`, `PlayerLeaveEvent`, `ServerTickStartEvent` |
-| `src/config.rs` | `resources/*/en.yml`, `BaseConfigManager` | Toàn bộ cấu hình mặc định, chuẩn hóa bounds, punishment groups, messages, Discord settings |
-| `src/math.rs` | `utils/math/*`, `SimpleCollisionBox` | `Vec3d`, `Vec2f`, `Aabb` (`COLLISION_EPSILON = 1e-7`, `collide_x/y/z`, `y_point_positions`, `between_corners_in_direction`), `GrimMath` (`gcd`, `MINIMUM_DIVISOR`, `mojang_floor/ceil`, `as_long`), `TrigHandler` (`V26_4VanillaMath` + `OptifineFastMath`), `Ray`, `ReachUtils`, `RunningMode` |
-| `src/data.rs` | `utils/data/*`, `utils/enums/*`, `utils/change/*` | `VectorType` (28 variants), `VectorData`, `StuckSpeed`, `Pose`, `KnownInput`, `PacketStateData`, `LastUseItem`, `LastInstance`, `TeleportData`, `SetBackData`, `VelocityData`, `VehicleData`, `PistonData`, `ShulkerData`, `PlayerBlockHistory`, `PendingPredictionFlags` |
-| `src/latency.rs` | `LatencyUtils`, `GrimPlayer` tx tracker | `LatencyQueue` (two-pass, giữ nguyên rule `transaction == pair.first - 1`), `TransactionTracker` (negative `i16` ping ID, `TransactionOrder` detection) |
-| `src/world.rs` | `CompensatedWorld`, `PacketWorldBorder`, `FluidTypeFlowing` | Chunk column/section cache bằng `pumpkin_data::BlockStateId`, block prediction sequence tracking, fluid level/flow qua `pumpkin_data::Fluid`, pistons/shulkers, `BorderExtent` (`Static` / `RealTimeMoving` / `TickBasedMoving`) |
-| `src/entities.rs` | `CompensatedEntities`, `ValuedAttribute`, `SteppedEntityInterpolation`, `CompensatedInventory` | Attributes 26.4.1 (`SCALE`, `GRAVITY`, `AIR_DRAG_MODIFIER`, `BOUNCINESS`, `FRICTION_MODIFIER`, ...), stepped interpolation v26.4, fireworks, cooldowns, camera, inventory slot mapping |
-| `src/collisions.rs` | `Collisions`, `BlockEffectsResolverV1_21_10`, `BlockProperties`, `JumpPower`, `Riptide`, `BlockBreakSpeed` | Collision lookup qua `pumpkin_data::BlockState::get_block_collision_shapes_at` + dynamic `powder_snow`/`scaffolding` (`bottom`/`distance`)/`chorus_plant` (`chorus_plant_boxes`)/open `*_fence_gate`/`worldborder`, step-up 1.21+, 3D DDA block effects, 26.3+ vertical bounce restitution |
-| `src/block_place.rs` | `BlockPlaceResult` (73 rules) | Toàn bộ 73 quy tắc đặt block (`Anvil`, `Lectern`, `Stairs`, `Door`, `DoublePlant`, `Scaffolding` 7-step ray, `Snow`, `ConcretePowder` water hardening, `Hopper`, `Chain`, `FenceGate`, `Trapdoor`, ...) và `apply_predicted_placement` nối vào `queue_place_context` |
-| `src/datastore.rs` | `ViolationDatabase` | Append-only JSONL (`violations.jsonl`) kèm ring cache 50k bản ghi, hỗ trợ `recent_logs`, `history`, `copy_to`, `migrate_from` |
-| `src/discord.rs` | `DiscordManager` | Discord webhook HTTP qua `reqwest` + `rustls` (`aws_lc_rs`), URL validation, hex color parser, backtick sanitization, `send_violation` / `send_test` |
-| `src/prediction/` | `MovementCheckRunner`, `PlayerBaseTick`, `PredictionEngine*`, `MovementTicker*` | Full 27-step movement runner, `EntityFluidInteractionV26_4`, `ModernInputTransformer`, `PointThreeEstimator`, `UncertaintyHandler`, `SneakingEstimator`, các nhánh `Normal`/`Water`/`Lava`/`Elytra`/`Boat`/`HappyGhast`/`Nautilus`/`Rideable*`, `Horse`/`Camel`/`Pig`/`Strider` |
-| `src/setback.rs` | `SetbackTeleportUtil` | Teleport queue (26.3+ echoed pos/rot), vehicle teleport queue, `build_setback` mô phỏng next-tick + friction, `BadPacketsN` trigger |
-| `src/checks/` | Toàn bộ `checks/impl/*` | 15 module check (**131 `CheckState`**): `prediction` (`Simulation`, `GroundSpoof`, `Phase`, `NoFall`, `NoSlow`, `FlightA`), `velocity` (`AntiKB`, `AntiExplosion`, `LpVector3d`), `timer` (5), `combat` (8), `aim` (`AimProcessor` + 3), `badpackets` (26, A–Z), `packetorder` (`PacketOrderProcessor` + `Post` + `TransactionOrder` + A–P = 18), `breaking` (10), `scaffolding` (9), `elytra` (9), `sprint` (7), `multiactions` (7), `vehicle` (6), `crash` (9, A–I), `chat_exploit_misc` (`ChatA–D`, `ExploitA–B`) |
-| `src/punishment.rs` | `PunishmentManager`, `AlertManagerImpl`, `SpectateManager`, `ServerStall` | Group matching (có `!` phủ định), FIFO rolling `ViolationHistory`, `threshold:interval`, cascade verbose→normal, stall detector 250ms |
-| `src/player.rs` | `GrimPlayer` | Ghép nối toàn bộ state, tx ping (`CPlayPing`), `flush_flags`, `execute_setback`, `poll_data`, spam threshold kick |
-| `src/outbound.rs` | `events/packets/*` decoders | Giải mã zero-panic các gói outbound `26.4.1`, `tracked_from_item_stack` (đọc thật `MaxDamage`, `Glider`, `AttackRange`, `MinimumAttackCharge`, `Consumable`, `Enchantments`), `skip_unnamed_nbt` cho `COMPONENT`/`OPTIONAL_COMPONENT` metadata, chunk/entity/attribute/effect/explosion/dimension/inventory |
-| `src/packets.rs` | `events/packets/*` | Dispatch inbound (35 gói) / outbound (35+ gói) trực tiếp qua `pumpkin_data::packet::*`, `src/outbound.rs` & `pumpkin_protocol::java::*` |
-| `src/commands.rs` | `command/commands/*` | `/grim <alerts|verbose|brands|list|debug [player]|spectate <player>|stopspectating|profile <player>|perf|log [page]|history <player> [page]|history copy <file>|history migrate <file>|dump|sendalert <msg>|testwebhook|reload|version|help>` (alias `/grimac`) |
+- **`crates/grimac-core/`** (`rlib` thuần Rust — không phụ thuộc `pumpkin-core`, `tokio`, `reqwest`, `rustls`, `dashmap`, `rand`):
+  - `src/config.rs`, `src/math.rs`, `src/data.rs`, `src/latency.rs`, `src/world.rs`, `src/entities.rs`
+  - `src/collisions.rs` (dynamic `scaffolding` `bottom`/`distance`, `chorus_plant_boxes`, open `*_fence_gate`, `bubble_column` `drag`)
+  - `src/block_place.rs` (73 rules `BlockPlaceResult` + `apply_predicted_placement`)
+  - `src/prediction/` (27-step movement runner, fluid 26.4, vehicles, elytra, swimming, sneaking)
+  - `src/setback.rs` (negative `AtomicI32` teleport ID counter, không dùng `rand`)
+  - `src/checks/` (15 module, **131 `CheckState`**)
+  - `src/outbound.rs` (full `26.4.1` decoders, `tracked_from_item_stack` data components, `skip_unnamed_nbt`)
+  - `src/datastore.rs` (`violations.jsonl` append-only + ring cache 50k bản ghi)
+  - `src/discord.rs` (payload builder + URL validation + hex color parser; HTTP POST chưa bật trên WASM)
+  - `src/punishment.rs` (group matching, rolling history, `AlertManager::collect_*`, `encode_proxy_alert_packet`)
+  - `src/player.rs` & `src/packets.rs` (pure in-memory handlers trả về `Vec<SideEffect>` để tránh giữ lock qua `.await` / tránh deadlock re-entrancy khi `send_raw_packet` / `teleport` / `kick`)
+  - `tests/{core_tests,extra_tests,outbound_tests}.rs` (**19 tests** chạy trực tiếp trên host x86_64)
+- **`src/`** (WASM shell mỏng `cdylib`, `wasm32-wasip3`):
+  - `src/lib.rs`: `GrimWasmPlugin` (`pumpkin-plugin-api`, `register_plugin!`), xin quyền `fs.write.data`, chạy side effect sau khi thả `Mutex<Option<GrimRuntime>>`
+  - `src/commands.rs`: đầy đủ lệnh `/grim` (alias `/grimac`): `alerts`, `verbose`, `brands`, `list`, `debug [player]`, `spectate <player>`, `stopspectating`, `profile <player>`, `perf`, `log [page]`, `history <player> [page]`, `history copy <file>`, `history migrate <file>`, `dump`, `sendalert <msg>`, `testwebhook`, `reload`, `version`, `help`
 
-## Các phần còn hạn chế / lưu ý
+## Cách gắn vào server PumpkinMC
 
-1. **Metadata phức tạp hiếm gặp**: `COMPONENT` và `OPTIONAL_COMPONENT` đã được skip bằng `skip_unnamed_nbt` (tối đa độ sâu 32); các loại như `PARTICLE`, `PARTICLES`, `RESOLVABLE_PROFILE` vẫn dừng an toàn và giữ phần prefix đã parse.
-2. **Chi tiết `BlockPlaceResult` phụ**: các rule chuyên biệt (`Ladder`, `Vine`, `Bell`, `Candle`, `PointedDripstone`, `ChorusFlower`/`Plant`, `Dripleaf`, `TripwireHook`, ...) hiện được giữ ở dạng phân loại/pass-through thay vì mô phỏng toàn bộ neighbor state của Minecraft.
-3. **Datastore & Punishment command**: datastore dùng JSONL append-only (`violations.jsonl`) thay vì SQL (`sqlite`/`mysql`/`postgres`/`mongo`/`redis`). Các `PunishmentAction::Command` hiện chỉ ghi log (`tracing::info!`), chưa tự thực thi vào console server.
-4. **Kiểm thử smoke test headless**: GitHub Actions job `smoke-test` khởi động binary `pumpkin` thật (debug ABI khớp plugin), load `libgrimac_pumpkin.so`, gọi `context.init_log()`, chạy `grim version`/`perf`/`dump`, gửi `stop` xác nhận `GrimAC-Pumpkin unloaded` + `All plugins unloaded successfully` + `plugins/data/grimac-pumpkin/config.toml` được tạo. Ghi chú thực tế: upstream PumpkinMC `f4680c14` có thể giữ lại thư viện `.so` sau unload (vì plugin đăng ký commands) và bị kẹt ở bước `Starting save.` sau khi mọi plugin đã unload xong; ngoài ra chưa có phiên Minecraft client thật nối vào để stress-test gameplay packet end-to-end.
-5. **Check legacy-only**: trong 131 `CheckState` đã đăng ký cho target 26.4.1, một số check chỉ áp dụng cho phiên bản cũ được giữ làm stub cho đủ bộ (`BadPacketsG/S/U/V`, `PacketOrderA/C/H/K`, các nhánh `Sprint` cũ cho gliding/item_use/sneak). `ClientBrand` payload handler nằm trong `MiscChecks::on_brand_payload`.
-6. **Quirk cố ý giữ nguyên từ GrimAC**: `FlightA` (joke check gốc: flag mọi flying packet khi `!player.is_flying`), `OffsetHandler` xóa lenience ngay cuối cùng hàm, `Baritone` kiểm tra `divisor_pitch` nhưng log `divisor_yaw`, `MovementTicker` thiếu `abs` ở nhánh `old_y_jump - act_y`, `PointThreeEstimator` thiếu ngoặc ở levitation, `StuckSpeed::COBWEB_WEAVING` giữ tên `"cobweb_waving"`, `ChatB` cancel command không kiểm `should_modify_packets`, `TickBasedMovingBorderExtent` đọc `previous_size`, `GrimMath::distance_to_horizontal_collision` dùng `1/640`.
+1. Chép `grimac_pumpkin.wasm` vào `<server>/plugins/`.
+2. Thêm vào `pumpkin.toml` để cấp quyền lưu `config.toml` & `violations.jsonl` (nếu không cấp, plugin vẫn chạy với cấu hình mặc định trong bộ nhớ):
+   ```toml
+   [plugins]
+   enabled = true
+   allow_unsigned = true
+
+   [plugins.overrides."grimac-pumpkin"]
+   enabled = true
+   allowed_permissions = ["fs.write.data"]
+   ```
+
+## Giới hạn còn lại
+
+1. **Discord webhook HTTP trên WASM**: `src/discord.rs` hiện validate URL và build/log JSON payload; chưa gắn `wasi:http` để gửi HTTP POST thật từ trong sandbox WASM.
+2. **Metadata hiếm**: `PARTICLE`, `PARTICLES`, `RESOLVABLE_PROFILE` dừng an toàn ở prefix.
+3. **Rule `BlockPlaceResult` phụ**: `ladder`/`vine`/`bell`/`dripstone`/`chorus`/`dripleaf`/`tripwire_hook` giữ pass-through.
+4. **Punishment command**: `PunishmentAction::Command` ghi log (`tracing::info!`), chưa tự thực thi vào console server.
+5. **Datastore**: dùng JSONL (`plugins/data/grimac-pumpkin/violations.jsonl`) thay vì SQL.
+6. **Stress-test client thật**: smoke test CI khởi động PumpkinMC thật, load `.wasm`, chạy `/grim version|perf|dump` và unload; chưa test tải nhiều Minecraft client thật end-to-end.

@@ -1,4 +1,4 @@
-name: Build and Test GrimAC-Pumpkin
+name: Build and Test GrimAC-Pumpkin (WASM)
 
 on:
   push:
@@ -16,10 +16,10 @@ env:
   PUMPKIN_COMMIT: f4680c146ab2be96207d37e06a88217cc84174ab
 
 jobs:
-  build-and-test:
-    name: Check, Clippy, Test, Debug & Release Build
+  core-tests:
+    name: Check, Clippy & Test (grimac-core)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - name: Checkout grimac-pumpkin
         uses: actions/checkout@v4
@@ -44,46 +44,75 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Cache Cargo artifacts
+      - name: Cache Cargo artifacts (core)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: grimac-pumpkin
-          shared-key: grimac-pumpkin-${{ env.PUMPKIN_COMMIT }}
+          shared-key: grimac-core-${{ env.PUMPKIN_COMMIT }}
 
-      - name: Cargo check
-        run: cargo check --manifest-path grimac-pumpkin/Cargo.toml --all-targets
+      - name: Cargo check (grimac-core)
+        run: cargo check --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --all-targets
 
-      - name: Cargo clippy
-        run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml --all-targets
+      - name: Cargo clippy (grimac-core)
+        run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --all-targets
 
-      - name: Cargo build (debug cdylib + rlib)
-        run: cargo build --manifest-path grimac-pumpkin/Cargo.toml --lib
+      - name: Cargo test (grimac-core)
+        run: cargo test --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --no-fail-fast
 
-      - name: Cargo test
-        run: cargo test --manifest-path grimac-pumpkin/Cargo.toml --no-fail-fast
+  build-wasm:
+    name: Build WASM Component (wasm32-wasip3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout grimac-pumpkin
+        uses: actions/checkout@v4
+        with:
+          path: grimac-pumpkin
 
-      - name: Upload debug plugin artifact
-        if: success()
+      - name: Checkout PumpkinMC (pinned commit)
+        run: |
+          mkdir -p Pumpkin
+          cd Pumpkin
+          git init -q
+          git remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
+          git fetch --depth 1 origin "${PUMPKIN_COMMIT}"
+          git checkout -q FETCH_HEAD
+          git rev-parse --short HEAD
+
+      - name: Install Rust stable + wasm32-wasip3 target
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add wasm32-wasip3
+          rustup component add clippy
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo artifacts (wasm)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: grimac-pumpkin
+          shared-key: grimac-wasm-${{ env.PUMPKIN_COMMIT }}
+
+      - name: Cargo clippy (wasm32-wasip3)
+        run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml -p grimac-pumpkin --target wasm32-wasip3
+
+      - name: Cargo build release WASM component
+        run: cargo build --manifest-path grimac-pumpkin/Cargo.toml -p grimac-pumpkin --release --target wasm32-wasip3
+
+      - name: Inspect WASM output
+        run: ls -lh grimac-pumpkin/target/wasm32-wasip3/release/grimac_pumpkin.wasm
+
+      - name: Upload WASM plugin artifact
         uses: actions/upload-artifact@v4
         with:
-          name: libgrimac_pumpkin-linux-x86_64
-          path: grimac-pumpkin/target/debug/libgrimac_pumpkin.so
-          if-no-files-found: error
-
-      - name: Cargo build (release cdylib)
-        run: cargo build --manifest-path grimac-pumpkin/Cargo.toml --lib --release
-
-      - name: Upload release plugin artifact
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: libgrimac_pumpkin-release-linux-x86_64
-          path: grimac-pumpkin/target/release/libgrimac_pumpkin.so
+          name: grimac_pumpkin-wasm32-wasip3
+          path: grimac-pumpkin/target/wasm32-wasip3/release/grimac_pumpkin.wasm
           if-no-files-found: error
 
   smoke-test:
-    name: Headless PumpkinMC Plugin Load/Unload Smoke Test
-    needs: build-and-test
+    name: Headless PumpkinMC WASM Load/Unload Smoke Test
+    needs: [core-tests, build-wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -110,16 +139,16 @@ jobs:
           workspaces: Pumpkin
           shared-key: pumpkin-bin-${{ env.PUMPKIN_COMMIT }}
 
-      - name: Build headless PumpkinMC server (debug, matching plugin ABI)
+      - name: Build headless PumpkinMC server
         run: cargo build --manifest-path Pumpkin/Cargo.toml --bin pumpkin
 
-      - name: Download debug plugin artifact
+      - name: Download WASM plugin artifact
         uses: actions/download-artifact@v4
         with:
-          name: libgrimac_pumpkin-linux-x86_64
+          name: grimac_pumpkin-wasm32-wasip3
           path: smoke-run/plugins
 
-      - name: Boot PumpkinMC, verify plugin load, commands, and clean unload
+      - name: Boot PumpkinMC, verify WASM load, commands, and clean unload
         timeout-minutes: 6
         run: |
           set -euo pipefail
@@ -148,28 +177,11 @@ jobs:
           [plugins.overrides."grimac-pumpkin"]
           enabled = true
           allowed_permissions = [
-            "grim.alerts",
-            "grim.verbose",
-            "grim.brand",
-            "grim.help",
-            "grim.list",
-            "grim.reload",
-            "grim.exempt",
-            "grim.nosetback",
-            "grim.nomodifypacket",
-            "grim.debug",
-            "grim.spectate",
-            "grim.profile",
-            "grim.perf",
-            "grim.log",
-            "grim.history",
-            "grim.dump",
-            "grim.sendalert",
-            "grim.testwebhook",
+            "fs.write.data",
           ]
           EOF
 
-          ls -lh plugins/libgrimac_pumpkin.so
+          ls -lh plugins/grimac_pumpkin.wasm
           python3 -u - <<'PY'
           import os, subprocess, sys, time
 
@@ -218,13 +230,13 @@ jobs:
                   if proc.poll() is not None:
                       print(f"Server exited prematurely with code {proc.returncode}", flush=True)
                       sys.exit(1)
-                  if "GrimAC-Pumpkin loaded" in text and "Server is now running" in text:
+                  if "GrimAC-Pumpkin WASM loaded" in text and "Server is now running" in text:
                       ready = True
                       break
                   time.sleep(1.0)
 
               if not ready:
-                  print("Timed out waiting for server startup and plugin load!", flush=True)
+                  print("Timed out waiting for server startup and WASM plugin load!", flush=True)
                   rc = shutdown()
                   text = read_log()
                   if len(text) > printed_len:
@@ -245,13 +257,13 @@ jobs:
                   sys.stdout.flush()
 
           print("=== assertions ===", flush=True)
-          assert "GrimAC-Pumpkin loaded" in text, "Missing plugin loaded log"
-          assert "GrimAC-Pumpkin unloaded" in text, "Missing plugin unloaded log"
+          assert "GrimAC-Pumpkin WASM loaded" in text, "Missing WASM loaded log"
+          assert "GrimAC-Pumpkin WASM unloaded" in text, "Missing WASM unloaded log"
           assert "All plugins unloaded successfully" in text, "Missing host unload confirmation"
-          assert "GrimAC-Pumpkin v" in text, "Missing grim version output"
+          assert "GrimAC-Pumpkin WASM v" in text, "Missing grim version output"
           assert "Perf: version=" in text, "Missing grim perf output"
           assert "Dump:" in text, "Missing grim dump output"
-          assert "plugins/data/grimac-pumpkin/violations.jsonl" in text, "Missing datastore path in dump"
+          assert "wasm32-wasip3" in text, "Missing wasm runtime marker in dump"
           assert os.path.isfile("plugins/data/grimac-pumpkin/config.toml"), "Missing generated config.toml"
           if rc == 0:
               print(f"Smoke test PASSED (clean exit code {rc}).", flush=True)

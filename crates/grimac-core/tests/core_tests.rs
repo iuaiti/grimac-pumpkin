@@ -1,11 +1,11 @@
-use grimac_pumpkin::checks::CheckSuite;
-use grimac_pumpkin::checks::velocity::round_trip_lp_vector;
-use grimac_pumpkin::config::GrimConfig;
-use grimac_pumpkin::data::StuckSpeed;
-use grimac_pumpkin::latency::{LatencyQueue, LatencyTask, TransactionTracker};
-use grimac_pumpkin::math::{Aabb, GrimMath, RunningMode, TrigHandler, Vec3d};
-use grimac_pumpkin::punishment::{PunishmentAction, PunishmentManager};
-use grimac_pumpkin::world::BorderExtent;
+use grimac_core::checks::CheckSuite;
+use grimac_core::checks::velocity::round_trip_lp_vector;
+use grimac_core::config::GrimConfig;
+use grimac_core::data::StuckSpeed;
+use grimac_core::latency::{LatencyQueue, LatencyTask, TransactionTracker};
+use grimac_core::math::{Aabb, GrimMath, RunningMode, TrigHandler, Vec3d};
+use grimac_core::punishment::{PunishmentAction, PunishmentManager};
+use grimac_core::world::BorderExtent;
 
 #[test]
 fn math_basics_and_quirks() {

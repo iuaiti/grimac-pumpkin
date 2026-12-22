@@ -1,281 +1,300 @@
-//! Native PumpkinMC plugin entrypoint for **GrimAC-Pumpkin** (Java 26.4.1).
+//! WIT v0.2.1 WASM plugin shell for **GrimAC-Pumpkin** (Java 26.4.1).
 //!
-//! Exports the exact symbols required by `pumpkin_core::plugin::loader::native::NativePluginLoader`:
-//! - `PUMPKIN_API_VERSION: u32`
-//! - `METADATA: LazyLock<PluginMetadata>`
-//! - `plugin() -> Box<dyn Plugin>`
+//! Runs cleanly inside PumpkinMC's `wasmtime` host with zero Rust-ABI coupling
+//! across PumpkinMC commits or `rustc` versions. All simulation & check logic
+//! lives in the pure-Rust [`grimac_core`] crate; locks are never held across `.await`.
 
-pub mod block_place;
-pub mod checks;
-pub mod collisions;
 pub mod commands;
-pub mod config;
-pub mod data;
-pub mod datastore;
-pub mod discord;
-pub mod entities;
-pub mod latency;
-pub mod math;
-pub mod outbound;
-pub mod packets;
-pub mod player;
-pub mod prediction;
-pub mod punishment;
-pub mod setback;
-pub mod world;
 
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::{LazyLock, Mutex};
 
-use dashmap::DashMap;
-use pumpkin_core::plugin::api::context::Context;
-use pumpkin_core::plugin::api::events::EventPriority;
-use pumpkin_core::plugin::api::events::player::player_join::PlayerJoinEvent;
-use pumpkin_core::plugin::api::events::player::player_leave::PlayerLeaveEvent;
-use pumpkin_core::plugin::api::events::server::packet::{PacketReceivedEvent, PacketSentEvent};
-use pumpkin_core::plugin::api::events::server::server_tick_start::ServerTickStartEvent;
-use pumpkin_core::plugin::{
-    BoxFuture, EventRoHandler, EventRwHandler, PLUGIN_API_VERSION, Plugin, PluginFuture,
-    PluginMetadata,
+use grimac_core::config::GrimConfig;
+use grimac_core::{GrimRuntime, SideEffect, packets};
+use pumpkin_plugin_api::{
+    Context, EventHandler, EventPriority, EventRef, Plugin, PluginMetadata, Result, Server,
+    TextComponent,
+    common::GameMode as WitGameMode,
+    events::{
+        PacketReceivedEvent, PacketSentEvent, PlayerJoinEvent, PlayerLeaveEvent,
+        ServerTickStartEvent,
+    },
+    events_wit::RawPacket,
+    player::JavaKickOptions,
+    register_plugin,
+    uuid::Uuid as WitUuid,
 };
-use pumpkin_core::server::Server;
+use pumpkin_util::GameMode;
 use uuid::Uuid;
 
-use crate::config::GrimConfig;
-use crate::datastore::ViolationStore;
-use crate::discord::DiscordWebhook;
-use crate::player::GrimPlayer;
-use crate::punishment::{AlertManager, ServerStall, SpectateManager};
+pub(crate) static STATE: LazyLock<Mutex<Option<GrimRuntime>>> = LazyLock::new(|| Mutex::new(None));
 
-/// Shared anticheat state across event handlers and commands.
-pub struct GrimState {
-    pub config_path: PathBuf,
-    pub config: arc_swap_compat::ArcSwap<GrimConfig>,
-    pub players: DashMap<Uuid, GrimPlayer>,
-    pub alerts: AlertManager,
-    pub datastore: ViolationStore,
-    pub discord: DiscordWebhook,
-    pub spectate: SpectateManager,
-    pub server_stall: ServerStall,
+#[must_use]
+pub(crate) const fn to_uuid(id: WitUuid) -> Uuid {
+    Uuid::from_u64_pair(id.high, id.low)
 }
 
-/// Minimal lock-free-read wrapper avoiding extra direct crate dep beyond `std`.
-pub mod arc_swap_compat {
-    use std::sync::{Arc, RwLock};
+#[must_use]
+pub(crate) const fn to_wit_uuid(id: Uuid) -> WitUuid {
+    let (high, low) = id.as_u64_pair();
+    WitUuid { high, low }
+}
 
-    pub struct ArcSwap<T> {
-        inner: RwLock<Arc<T>>,
+#[must_use]
+pub(crate) const fn from_wit_gamemode(gm: WitGameMode) -> GameMode {
+    match gm {
+        WitGameMode::Survival => GameMode::Survival,
+        WitGameMode::Creative => GameMode::Creative,
+        WitGameMode::Adventure => GameMode::Adventure,
+        WitGameMode::Spectator => GameMode::Spectator,
     }
+}
 
-    impl<T> ArcSwap<T> {
-        #[must_use]
-        pub fn new(value: Arc<T>) -> Self {
-            Self {
-                inner: RwLock::new(value),
+#[must_use]
+pub(crate) const fn to_wit_gamemode(gm: GameMode) -> WitGameMode {
+    match gm {
+        GameMode::Survival => WitGameMode::Survival,
+        GameMode::Creative => WitGameMode::Creative,
+        GameMode::Adventure => WitGameMode::Adventure,
+        GameMode::Spectator => WitGameMode::Spectator,
+    }
+}
+
+pub(crate) fn with_state<R>(f: impl FnOnce(&mut GrimRuntime) -> R) -> Option<R> {
+    let mut guard = STATE.lock().ok()?;
+    let rt = guard.as_mut()?;
+    Some(f(rt))
+}
+
+/// Execute deferred side effects strictly after releasing the `STATE` mutex.
+pub(crate) async fn apply_effects(server: &Server, effects: Vec<SideEffect>) {
+    for effect in effects {
+        match effect {
+            SideEffect::SendRawPacket {
+                uuid,
+                packet_id,
+                payload,
+            } => {
+                if let Some(player) = server.get_player_by_uuid(to_wit_uuid(uuid))
+                    && let Some(java) = player.as_java()
+                {
+                    java.send_raw_packet(packet_id, &payload);
+                }
             }
-        }
-
-        #[must_use]
-        pub fn load(&self) -> Arc<T> {
-            self.inner
-                .read()
-                .map_or_else(|e| Arc::clone(&e.into_inner()), |g| Arc::clone(&g))
-        }
-
-        pub fn store(&self, value: Arc<T>) {
-            if let Ok(mut g) = self.inner.write() {
-                *g = value;
+            SideEffect::Kick { uuid, reason } => {
+                if let Some(player) = server.get_player_by_uuid(to_wit_uuid(uuid))
+                    && let Some(java) = player.as_java()
+                {
+                    let opts = JavaKickOptions::new(TextComponent::text(&reason));
+                    java.kick(opts).await;
+                }
             }
-        }
-    }
-}
-
-impl GrimState {
-    #[must_use]
-    pub fn new(config_path: PathBuf, cfg: GrimConfig) -> Self {
-        let data_dir = config_path
-            .parent()
-            .map_or_else(|| PathBuf::from("."), PathBuf::from);
-        let datastore = ViolationStore::open(data_dir.join("violations.jsonl"));
-        let discord = DiscordWebhook::new(cfg.discord.clone());
-        let alerts = AlertManager::new(cfg.alerts.print_to_console, cfg.verbose.print_to_console);
-        Self {
-            config_path,
-            config: arc_swap_compat::ArcSwap::new(Arc::new(cfg)),
-            players: DashMap::new(),
-            alerts,
-            datastore,
-            discord,
-            spectate: SpectateManager::default(),
-            server_stall: ServerStall::default(),
-        }
-    }
-}
-
-struct InboundPacketHandler(Arc<GrimState>);
-impl EventRwHandler<PacketReceivedEvent> for InboundPacketHandler {
-    fn handle<'a>(&'a self, server: &'a Arc<Server>, event: &'a mut PacketReceivedEvent) -> BoxFuture<'a, ()> {
-        let state = Arc::clone(&self.0);
-        Box::pin(async move {
-            packets::handle_inbound(&state, server, event);
-        })
-    }
-}
-
-struct OutboundPacketHandler(Arc<GrimState>);
-impl EventRwHandler<PacketSentEvent> for OutboundPacketHandler {
-    fn handle<'a>(&'a self, _server: &'a Arc<Server>, event: &'a mut PacketSentEvent) -> BoxFuture<'a, ()> {
-        let state = Arc::clone(&self.0);
-        Box::pin(async move {
-            packets::handle_outbound(&state, event);
-        })
-    }
-}
-
-struct JoinHandler(Arc<GrimState>);
-impl EventRoHandler<PlayerJoinEvent> for JoinHandler {
-    fn handle<'a>(&'a self, _server: &'a Arc<Server>, event: &'a PlayerJoinEvent) -> BoxFuture<'a, ()> {
-        let state = Arc::clone(&self.0);
-        Box::pin(async move {
-            let uuid = event.player.gameprofile.id;
-            let name = event.player.gameprofile.name.clone();
-            let entity_id = event.player.living_entity.entity.entity_id;
-            let gm = event.player.gamemode.load();
-            let cfg = state.config.load();
-            let gp = GrimPlayer::new(uuid, name, entity_id, gm, &cfg);
-            gp.send_transaction(&event.player);
-            state.players.insert(uuid, gp);
-        })
-    }
-}
-
-struct LeaveHandler(Arc<GrimState>);
-impl EventRoHandler<PlayerLeaveEvent> for LeaveHandler {
-    fn handle<'a>(&'a self, _server: &'a Arc<Server>, event: &'a PlayerLeaveEvent) -> BoxFuture<'a, ()> {
-        let state = Arc::clone(&self.0);
-        Box::pin(async move {
-            let uuid = event.player.gameprofile.id;
-            state.players.remove(&uuid);
-            state.alerts.handle_quit(uuid);
-            state.spectate.on_quit(uuid);
-        })
-    }
-}
-
-struct TickStartHandler(Arc<GrimState>);
-impl EventRoHandler<ServerTickStartEvent> for TickStartHandler {
-    fn handle<'a>(&'a self, server: &'a Arc<Server>, event: &'a ServerTickStartEvent) -> BoxFuture<'a, ()> {
-        let state = Arc::clone(&self.0);
-        Box::pin(async move {
-            state.server_stall.beat();
-            let cfg = state.config.load();
-            for mut entry in state.players.iter_mut() {
-                let uuid = *entry.key();
-                let gp = entry.value_mut();
-                gp.current_tick = event.tick;
-                gp.block_history.cleanup(event.tick - 2);
-                if let Some(p) = server.get_player_by_uuid(uuid) {
-                    gp.poll_data(&p, &cfg.messages.disconnect_timeout);
-                    if event.tick % 20 == 0 {
-                        gp.cancelled_packets.store(0, std::sync::atomic::Ordering::Relaxed);
+            SideEffect::BroadcastAlert {
+                targets,
+                log_console,
+                message,
+            }
+            | SideEffect::BroadcastVerbose {
+                targets,
+                log_console,
+                message,
+            }
+            | SideEffect::BroadcastBrand {
+                targets,
+                log_console,
+                message,
+            } => {
+                if log_console {
+                    tracing::info!("{message}");
+                }
+                let comp = TextComponent::text(&message);
+                for uuid in targets {
+                    if let Some(player) = server.get_player_by_uuid(to_wit_uuid(uuid)) {
+                        player.send_system_message(&comp, false);
                     }
                 }
             }
-        })
-    }
-}
-
-/// Main native plugin struct loaded by PumpkinMC.
-pub struct GrimPumpkinPlugin {
-    state: std::sync::Mutex<Option<Arc<GrimState>>>,
-}
-
-impl GrimPumpkinPlugin {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            state: std::sync::Mutex::new(None),
+            SideEffect::PunishmentCommand {
+                player_name,
+                command,
+            } => {
+                tracing::info!(
+                    player = %player_name,
+                    command = %command,
+                    "grim punishment command queued"
+                );
+            }
         }
     }
 }
 
-impl Default for GrimPumpkinPlugin {
-    fn default() -> Self {
-        Self::new()
+struct InboundPacketHandler;
+impl EventHandler<PacketReceivedEvent> for InboundPacketHandler {
+    async fn handle(&self, server: Server, event: EventRef<'_, PacketReceivedEvent>) {
+        let Ok(mut ev) = event.get() else {
+            return;
+        };
+        if ev.player.as_java().is_none() {
+            return;
+        }
+        let uuid = to_uuid(ev.player.get_id());
+        let Some(res) = with_state(|rt| packets::handle_inbound(rt, uuid, ev.packet_id, &ev.raw_payload))
+        else {
+            return;
+        };
+        if res.cancelled {
+            ev.cancelled = true;
+            let _ = event.set(ev);
+        }
+        apply_effects(&server, res.effects).await;
     }
 }
 
-impl Plugin for GrimPumpkinPlugin {
-    fn on_load(&self, context: Arc<Context>) -> PluginFuture<'_, Result<(), String>> {
-        Box::pin(async move {
-            context.init_log();
-            let config_path = context.get_data_folder().join("config.toml");
-            let cfg = GrimConfig::load_or_create(&config_path)?;
-            let state = Arc::new(GrimState::new(config_path, cfg));
-            if let Ok(mut slot) = self.state.lock() {
-                *slot = Some(Arc::clone(&state));
+struct OutboundPacketHandler;
+impl EventHandler<PacketSentEvent> for OutboundPacketHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PacketSentEvent>) {
+        let Ok(mut ev) = event.get() else {
+            return;
+        };
+        if ev.player.as_java().is_none() {
+            return;
+        }
+        let uuid = to_uuid(ev.player.get_id());
+        let Some(extras) =
+            with_state(|rt| packets::handle_outbound(rt, uuid, ev.packet_id, &ev.raw_payload))
+        else {
+            return;
+        };
+        if !extras.is_empty() {
+            ev.extra_packets
+                .extend(extras.into_iter().map(|(packet_id, payload)| RawPacket {
+                    packet_id,
+                    payload,
+                }));
+            let _ = event.set(ev);
+        }
+    }
+}
+
+struct JoinHandler;
+impl EventHandler<PlayerJoinEvent> for JoinHandler {
+    async fn handle(&self, server: Server, event: EventRef<'_, PlayerJoinEvent>) {
+        let Ok(ev) = event.get() else {
+            return;
+        };
+        let uuid = to_uuid(ev.player.get_id());
+        let name = ev.player.get_name();
+        let entity_id = ev.player.as_entity().get_id() as i32;
+        let gm = from_wit_gamemode(ev.player.get_gamemode());
+        let Some(effects) = with_state(|rt| rt.on_join(uuid, name, entity_id, gm)) else {
+            return;
+        };
+        apply_effects(&server, effects).await;
+    }
+}
+
+struct LeaveHandler;
+impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(ev) = event.get() else {
+            return;
+        };
+        let uuid = to_uuid(ev.player.get_id());
+        let _ = with_state(|rt| rt.on_leave(uuid));
+    }
+}
+
+struct TickStartHandler;
+impl EventHandler<ServerTickStartEvent> for TickStartHandler {
+    async fn handle(&self, server: Server, event: EventRef<'_, ServerTickStartEvent>) {
+        let Ok(ev) = event.get() else {
+            return;
+        };
+        let Some(effects) = with_state(|rt| rt.on_tick_start(ev.tick)) else {
+            return;
+        };
+        apply_effects(&server, effects).await;
+    }
+}
+
+pub struct GrimWasmPlugin;
+
+impl Plugin for GrimWasmPlugin {
+    fn new() -> Self {
+        Self
+    }
+
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            name: "grimac-pumpkin".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            authors: vec!["GrimAC-Pumpkin Port".to_owned()],
+            description:
+                "WASM port of GrimAC simulation anticheat engine for PumpkinMC (Java 26.4.1)"
+                    .to_owned(),
+            dependencies: Vec::new(),
+            permissions: vec!["fs.write.data".to_owned()],
+        }
+    }
+
+    async fn on_load(&self, context: Context) -> Result<()> {
+        let data_dir = PathBuf::from(context.get_data_folder());
+        let config_path = data_dir.join("config.toml");
+        let cfg = match GrimConfig::load_or_create(&config_path) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(
+                    "Could not read/create {} ({err}); using default config in memory",
+                    config_path.display()
+                );
+                GrimConfig::default()
             }
-            context.register_event_blocking(Arc::new(InboundPacketHandler(Arc::clone(&state))), EventPriority::Low);
-            context.register_event_blocking(Arc::new(OutboundPacketHandler(Arc::clone(&state))), EventPriority::Low);
-            context.register_event_nonblocking(Arc::new(JoinHandler(Arc::clone(&state))), EventPriority::Normal);
-            context.register_event_nonblocking(Arc::new(LeaveHandler(Arc::clone(&state))), EventPriority::Normal);
-            context.register_event_nonblocking(Arc::new(TickStartHandler(Arc::clone(&state))), EventPriority::Normal);
-            commands::register_all(&context, &state);
-            tracing::info!("GrimAC-Pumpkin loaded (native plugin, target MC 26.4.1)");
-            Ok(())
-        })
+        };
+        if let Ok(mut slot) = STATE.lock() {
+            *slot = Some(GrimRuntime::new(config_path, cfg));
+        }
+
+        context.register_event_handler::<PacketReceivedEvent, _>(
+            InboundPacketHandler,
+            EventPriority::Low,
+            true,
+        );
+        context.register_event_handler::<PacketSentEvent, _>(
+            OutboundPacketHandler,
+            EventPriority::Low,
+            true,
+        );
+        context.register_event_handler::<PlayerJoinEvent, _>(
+            JoinHandler,
+            EventPriority::Normal,
+            false,
+        );
+        context.register_event_handler::<PlayerLeaveEvent, _>(
+            LeaveHandler,
+            EventPriority::Normal,
+            false,
+        );
+        context.register_event_handler::<ServerTickStartEvent, _>(
+            TickStartHandler,
+            EventPriority::Normal,
+            false,
+        );
+
+        commands::register_all(&context).await;
+        tracing::info!("GrimAC-Pumpkin WASM loaded (WIT 0.2.1, target MC 26.4.1)");
+        Ok(())
     }
 
-    fn on_unload(&self, _context: Arc<Context>) -> PluginFuture<'_, Result<(), String>> {
-        Box::pin(async move {
-            if let Ok(mut slot) = self.state.lock()
-                && let Some(state) = slot.take()
-            {
-                state.server_stall.stop();
-                state.players.clear();
-            }
-            tracing::info!("GrimAC-Pumpkin unloaded");
-            Ok(())
-        })
+    async fn on_unload(&self, _context: Context) -> Result<()> {
+        if let Ok(mut slot) = STATE.lock()
+            && let Some(mut rt) = slot.take()
+        {
+            rt.server_stall.stop();
+            rt.players.clear();
+        }
+        tracing::info!("GrimAC-Pumpkin WASM unloaded");
+        Ok(())
     }
 }
 
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub static PUMPKIN_API_VERSION: u32 = PLUGIN_API_VERSION;
-
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub static METADATA: LazyLock<PluginMetadata> = LazyLock::new(|| PluginMetadata {
-    name: "grimac-pumpkin".to_owned(),
-    version: env!("CARGO_PKG_VERSION").to_owned(),
-    authors: vec!["GrimAC-Pumpkin Port".to_owned()],
-    description: "Port of GrimAC simulation anticheat engine to PumpkinMC (Java 26.4.1)".to_owned(),
-    dependencies: Vec::new(),
-    permissions: vec![
-        "grim.alerts".to_owned(),
-        "grim.verbose".to_owned(),
-        "grim.brand".to_owned(),
-        "grim.help".to_owned(),
-        "grim.list".to_owned(),
-        "grim.reload".to_owned(),
-        "grim.exempt".to_owned(),
-        "grim.nosetback".to_owned(),
-        "grim.nomodifypacket".to_owned(),
-        "grim.debug".to_owned(),
-        "grim.spectate".to_owned(),
-        "grim.profile".to_owned(),
-        "grim.perf".to_owned(),
-        "grim.log".to_owned(),
-        "grim.history".to_owned(),
-        "grim.dump".to_owned(),
-        "grim.sendalert".to_owned(),
-        "grim.testwebhook".to_owned(),
-    ],
-});
-
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub fn plugin() -> Box<dyn Plugin> {
-    Box::new(GrimPumpkinPlugin::new())
-}
+register_plugin!(GrimWasmPlugin);

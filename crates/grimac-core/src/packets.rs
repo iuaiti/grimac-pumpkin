@@ -1,10 +1,6 @@
 //! Inbound (`PacketReceivedEvent`) and outbound (`PacketSentEvent`) packet
 //! dispatchers mapping PumpkinMC Java 26.4.1 packets onto GrimAC processors & checks.
 
-use std::sync::Arc;
-
-use pumpkin_core::plugin::api::events::server::packet::{PacketReceivedEvent, PacketSentEvent};
-use pumpkin_core::server::Server;
 use pumpkin_data::packet::{clientbound, serverbound};
 use pumpkin_data::BlockDirection;
 use pumpkin_protocol::java::server::play::{
@@ -27,25 +23,31 @@ use crate::latency::{LatencyTask, now_millis};
 use crate::math::Vec3d;
 use crate::player::GrimPlayer;
 use crate::prediction::MovementCheckRunner;
-use crate::GrimState;
+use crate::{GrimRuntime, InboundResult, SideEffect};
+use uuid::Uuid;
 
 const VERSION: JavaMinecraftVersion = JavaMinecraftVersion::V_26_4_1;
 
-/// Handle inbound Java play packet synchronously on `PacketReceivedEvent`.
-pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut PacketReceivedEvent) {
-    let uuid = event.player.gameprofile.id;
-    let Some(mut gp_ref) = state.players.get_mut(&uuid) else {
-        return;
+/// Handle inbound Java play packet purely in memory, returning cancel flag + deferred host effects.
+pub fn handle_inbound(
+    state: &mut GrimRuntime,
+    uuid: Uuid,
+    packet_id: i32,
+    payload: &[u8],
+) -> InboundResult {
+    let mut out = InboundResult::default();
+    let Some(gp) = state.players.get_mut(&uuid) else {
+        return out;
     };
-    let gp = gp_ref.value_mut();
     if gp.disable_grim {
-        return;
+        return out;
     }
 
-    let pid = event.packet_id;
-    let mut slice = &event.payload[..];
-    let cfg = state.config.load();
+    let pid = packet_id;
+    let mut slice = payload;
+    let cfg = &state.config;
     let mut cancel = false;
+    let effects = &mut out.effects;
 
     match pid {
         id if id == serverbound::play::PONG.0 => {
@@ -134,12 +136,12 @@ pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut 
                         gp.physics.movement_threshold(),
                     );
                     for a in actions {
-                        gp.dispatch_setback_action(&event.player, a);
+                        gp.dispatch_setback_action(a, effects);
                     }
                     if accept.is_teleport {
                         gp.packet_state.last_packet_was_teleport = true;
                         gp.physics.server_opened_inventory_this_tick = false;
-                        run_flying(gp, &event.player, &cfg, Some(rx_pos), Some((pkt.yaw, pkt.pitch)), false, true, Some(accept));
+                        run_flying(gp, effects, cfg, Some(rx_pos), Some((pkt.yaw, pkt.pitch)), false, true, Some(accept));
                     }
                 }
             }
@@ -153,14 +155,14 @@ pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut 
                 );
                 if cr {
                     cancel = true;
-                    if sb { gp.execute_setback(&event.player, true, false); }
+                    if sb { gp.execute_setback(true, false, effects); }
                 } else {
                     let _ = gp.checks.badpackets.on_flying_flags(pkt.collision, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                     let (tc, tsb) = gp.checks.timer.on_tick_packet(true, false, false, gp.packet_state.last_packet_was_teleport, &state.server_stall, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm, gp.no_modify_perm);
                     cancel |= tc;
-                    if tsb { gp.execute_setback(&event.player, false, false); }
+                    if tsb { gp.execute_setback(false, false, effects); }
                     if !cancel {
-                        run_flying(gp, &event.player, &cfg, Some(pos), None, (pkt.collision & 1) != 0, false, None);
+                        run_flying(gp, effects, cfg, Some(pos), None, (pkt.collision & 1) != 0, false, None);
                     }
                 }
             }
@@ -175,14 +177,14 @@ pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut 
                 let dp = gp.checks.badpackets.on_pitch(pkt.pitch, gp.packet_state.last_packet_was_teleport, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                 if cr || dp {
                     cancel = true;
-                    if sb { gp.execute_setback(&event.player, true, false); }
+                    if sb { gp.execute_setback(true, false, effects); }
                 } else {
                     let _ = gp.checks.badpackets.on_flying_flags(pkt.collision, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                     let (tc, tsb) = gp.checks.timer.on_tick_packet(true, false, false, gp.packet_state.last_packet_was_teleport, &state.server_stall, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm, gp.no_modify_perm);
                     cancel |= tc;
-                    if tsb { gp.execute_setback(&event.player, false, false); }
+                    if tsb { gp.execute_setback(false, false, effects); }
                     if !cancel {
-                        run_flying(gp, &event.player, &cfg, Some(pos), Some((pkt.yaw, pkt.pitch)), (pkt.collision & 1) != 0, false, None);
+                        run_flying(gp, effects, cfg, Some(pos), Some((pkt.yaw, pkt.pitch)), (pkt.collision & 1) != 0, false, None);
                     }
                 }
             }
@@ -196,13 +198,13 @@ pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut 
                 let dp = gp.checks.badpackets.on_pitch(pkt.pitch, gp.packet_state.last_packet_was_teleport, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                 if cr || dp {
                     cancel = true;
-                    if sb { gp.execute_setback(&event.player, true, false); }
+                    if sb { gp.execute_setback(true, false, effects); }
                 } else {
                     let (tc, tsb) = gp.checks.timer.on_tick_packet(true, false, false, gp.packet_state.last_packet_was_teleport, &state.server_stall, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm, gp.no_modify_perm);
                     cancel |= tc;
-                    if tsb { gp.execute_setback(&event.player, false, false); }
+                    if tsb { gp.execute_setback(false, false, effects); }
                     if !cancel {
-                        run_flying(gp, &event.player, &cfg, None, Some((pkt.yaw, pkt.pitch)), pkt.ground, false, None);
+                        run_flying(gp, effects, cfg, None, Some((pkt.yaw, pkt.pitch)), pkt.ground, false, None);
                     }
                 }
             }
@@ -211,9 +213,9 @@ pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut 
             if let Ok(pkt) = SSetPlayerGround::read(&mut slice, &VERSION) {
                 let (tc, tsb) = gp.checks.timer.on_tick_packet(true, false, false, gp.packet_state.last_packet_was_teleport, &state.server_stall, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm, gp.no_modify_perm);
                 cancel |= tc;
-                if tsb { gp.execute_setback(&event.player, false, false); }
+                if tsb { gp.execute_setback(false, false, effects); }
                 if !cancel {
-                    run_flying(gp, &event.player, &cfg, None, None, pkt.on_ground, false, None);
+                    run_flying(gp, effects, cfg, None, None, pkt.on_ground, false, None);
                 }
             }
         }
@@ -232,14 +234,14 @@ pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut 
                 let (cr, sb) = gp.checks.crash.on_move_bounds(pkt.x, pkt.y, pkt.z, pkt.yaw, pkt.pitch, true, true, false, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm);
                 if cr {
                     cancel = true;
-                    if sb { gp.execute_setback(&event.player, true, false); }
+                    if sb { gp.execute_setback(true, false, effects); }
                 } else {
                     let is_tp = gp.setback.check_vehicle_teleport_queue(&mut gp.vehicle_data.vehicle_teleports, pkt.x, pkt.y, pkt.z, gp.tx.last_received_id());
                     gp.packet_state.last_packet_was_teleport = is_tp;
                     gp.checks.badpackets.on_vehicle_move();
                     let (tc, tsb) = gp.checks.timer.on_tick_packet(false, false, true, is_tp, &state.server_stall, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm, gp.no_modify_perm);
                     cancel |= tc;
-                    if tsb { gp.execute_setback(&event.player, false, false); }
+                    if tsb { gp.execute_setback(false, false, effects); }
                     if gp.entities.self_entity.riding.is_some() && !cancel {
                         let from = Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z);
                         let to = Vec3d::new(pkt.x, pkt.y, pkt.z).clamp_world();
@@ -253,7 +255,7 @@ pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut 
                         gp.physics.yaw = vu.yaw;
                         gp.physics.pitch = vu.pitch;
                         let mut pu = PositionUpdate { from, to, on_ground: false, setback: None, teleport_data: None, is_teleport: vu.is_teleport };
-                        run_prediction(gp, &event.player, &cfg, &mut pu);
+                        run_prediction(gp, effects, cfg, &mut pu);
                     }
                 }
             }
@@ -596,24 +598,29 @@ pub fn handle_inbound(state: &Arc<GrimState>, server: &Arc<Server>, event: &mut 
                     .replace("%prefix%", &cfg.messages.prefix)
                     .replace("%player%", &gp.name)
                     .replace("%brand%", &brand);
-                state.alerts.broadcast_brand(server, &msg);
+                let (targets, log_console) = state.alerts.collect_brand();
+                effects.push(SideEffect::BroadcastBrand {
+                    targets,
+                    log_console,
+                    message: msg,
+                });
             }
         }
         _ => {}
     }
 
     if cancel {
-        event.cancelled = true;
-        gp.on_packet_cancel(&event.player, &cfg.messages.disconnect_closed);
+        out.cancelled = true;
+        gp.on_packet_cancel(&cfg.messages.disconnect_closed, effects);
     }
     gp.flush_flags(
-        server,
-        &event.player,
         &state.alerts,
         &state.datastore,
         &state.discord,
         cfg.alerts.proxy_send,
+        effects,
     );
+    out
 }
 
 fn handle_attack(gp: &mut GrimPlayer, entity_id: i32, cancel: &mut bool) {
@@ -679,7 +686,7 @@ fn handle_attack(gp: &mut GrimPlayer, entity_id: i32, cancel: &mut bool) {
 #[allow(clippy::too_many_arguments)]
 fn run_flying(
     gp: &mut GrimPlayer,
-    player: &Arc<pumpkin_core::entity::player::Player>,
+    effects: &mut Vec<SideEffect>,
     cfg: &crate::config::GrimConfig,
     new_pos: Option<Vec3d>,
     new_rot: Option<(f32, f32)>,
@@ -788,7 +795,7 @@ fn run_flying(
             is_teleport,
         };
         if gp.entities.self_entity.riding.is_none() {
-            run_prediction(gp, player, cfg, &mut pu);
+            run_prediction(gp, effects, cfg, &mut pu);
         }
     }
 
@@ -822,7 +829,7 @@ fn run_flying(
 
 fn run_prediction(
     gp: &mut GrimPlayer,
-    player: &Arc<pumpkin_core::entity::player::Player>,
+    effects: &mut Vec<SideEffect>,
     cfg: &crate::config::GrimConfig,
     pu: &mut PositionUpdate,
 ) {
@@ -959,22 +966,26 @@ fn run_prediction(
         gp.physics.client_velocity,
     );
     if outcome.trigger_force_resync {
-        gp.execute_setback(player, true, true);
+        gp.execute_setback(true, true, effects);
     } else if outcome.trigger_non_sim_setback || sim_sb || vel_sb || elytra_sb {
-        gp.execute_setback(player, true, false);
+        gp.execute_setback(true, false, effects);
     }
 }
 
-/// Handle outbound Java play packet on `PacketSentEvent` (async writer turn).
-pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
+/// Handle outbound Java play packet purely in memory, returning extra packets to inject right after.
+pub fn handle_outbound(
+    state: &mut GrimRuntime,
+    uuid: Uuid,
+    packet_id: i32,
+    raw_payload: &[u8],
+) -> Vec<(i32, Vec<u8>)> {
     use pumpkin_protocol::ser::NetworkReadExt;
-    let uuid = event.player.gameprofile.id;
-    let Some(mut gp_ref) = state.players.get_mut(&uuid) else {
-        return;
+    let mut extra_packets = Vec::new();
+    let Some(gp) = state.players.get_mut(&uuid) else {
+        return extra_packets;
     };
-    let gp = gp_ref.value_mut();
-    let pid = event.packet_id;
-    let mut payload = &event.payload[..];
+    let pid = packet_id;
+    let mut payload = raw_payload;
 
     match pid {
         id if id == clientbound::play::PING.0 => {
@@ -988,7 +999,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                 gp.checks.badpackets.on_server_keepalive(ka_id);
                 gp.checks.packetorder.on_server_keepalive(ka_id);
                 if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                    event.extra_packets.push((ping_id, ping_payload.into()));
+                    extra_packets.push((ping_id, ping_payload));
                 }
             }
         }
@@ -1033,7 +1044,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                     tp_id.0,
                 );
                 if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                    event.extra_packets.push((ping_id, ping_payload.into()));
+                    extra_packets.push((ping_id, ping_payload));
                 }
             }
         }
@@ -1046,7 +1057,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                     let tx = gp.tx.last_sent_id();
                     gp.checks.velocity.add_knockback(ent_id.0, tx, gp.setback.is_sending_setback, Vec3d::from_pumpkin(lp.0));
                     if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                        event.extra_packets.push((ping_id, ping_payload.into()));
+                        extra_packets.push((ping_id, ping_payload));
                     }
                 }
             }
@@ -1082,7 +1093,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                     },
                 );
                 if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                    event.extra_packets.push((ping_id, ping_payload.into()));
+                    extra_packets.push((ping_id, ping_payload));
                 }
             }
         }
@@ -1092,7 +1103,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                 gp.schedule_or_apply(if food.0 == 20 { tx } else { tx + 1 }, LatencyTask::SetFood(food.0));
                 gp.schedule_or_apply(if health <= 0.0 { tx } else { tx + 1 }, LatencyTask::SetDead(health <= 0.0));
                 if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                    event.extra_packets.push((ping_id, ping_payload.into()));
+                    extra_packets.push((ping_id, ping_payload));
                 }
             }
         }
@@ -1229,7 +1240,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                     },
                 );
                 if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                    event.extra_packets.push((ping_id, ping_payload.into()));
+                    extra_packets.push((ping_id, ping_payload));
                 }
             }
         }
@@ -1243,7 +1254,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                     || gp.entities.server_player_vehicle == Some(entity_id)
                 {
                     if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                        event.extra_packets.push((ping_id, ping_payload.into()));
+                        extra_packets.push((ping_id, ping_payload));
                     }
                 }
             }
@@ -1264,7 +1275,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                 if entity_id == gp.entity_id
                     && let Some((ping_id, ping_payload)) = gp.build_ping_packet()
                 {
-                    event.extra_packets.push((ping_id, ping_payload.into()));
+                    extra_packets.push((ping_id, ping_payload));
                 }
             }
         }
@@ -1277,7 +1288,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                 if entity_id == gp.entity_id
                     && let Some((ping_id, ping_payload)) = gp.build_ping_packet()
                 {
-                    event.extra_packets.push((ping_id, ping_payload.into()));
+                    extra_packets.push((ping_id, ping_payload));
                 }
             }
         }
@@ -1292,7 +1303,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                         .velocity
                         .add_explosion(tx, gp.setback.is_sending_setback, impulse);
                     if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                        event.extra_packets.push((ping_id, ping_payload.into()));
+                        extra_packets.push((ping_id, ping_payload));
                     }
                 }
             }
@@ -1300,7 +1311,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
         id if id == clientbound::play::EXPLODE.0 => {
             let _ = crate::outbound::decode_explode(&mut payload);
             if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                event.extra_packets.push((ping_id, ping_payload.into()));
+                extra_packets.push((ping_id, ping_payload));
             }
         }
         id if id == clientbound::play::SET_ENTITY_DATA.0 => {
@@ -1330,7 +1341,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                     );
                 }
                 if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                    event.extra_packets.push((ping_id, ping_payload.into()));
+                    extra_packets.push((ping_id, ping_payload));
                 }
             }
         }
@@ -1375,7 +1386,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                     },
                 );
                 if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                    event.extra_packets.push((ping_id, ping_payload.into()));
+                    extra_packets.push((ping_id, ping_payload));
                 }
             }
         }
@@ -1384,7 +1395,7 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::SetCamera(cam_id));
                 if let Some((ping_id, ping_payload)) = gp.build_ping_packet() {
-                    event.extra_packets.push((ping_id, ping_payload.into()));
+                    extra_packets.push((ping_id, ping_payload));
                 }
             }
         }
@@ -1447,4 +1458,5 @@ pub fn handle_outbound(state: &Arc<GrimState>, event: &mut PacketSentEvent) {
         }
         _ => {}
     }
+    extra_packets
 }

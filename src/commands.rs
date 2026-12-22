@@ -1,30 +1,18 @@
-//! `/grim` command suite ported from `ac.grim.grimac.command.commands.*`.
+//! WIT v0.2.1 `/grim` command suite ported from `ac.grim.grimac.command.commands.*`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use pumpkin_core::command::argument_builder::{ArgumentBuilder, argument, command, literal};
-use pumpkin_core::command::argument_types::core::integer::IntegerArgumentType;
-use pumpkin_core::command::argument_types::core::string::StringArgumentType;
-use pumpkin_core::command::context::command_context::CommandContext;
-use pumpkin_core::command::node::{CommandExecutor, CommandExecutorResult};
-use pumpkin_core::plugin::api::context::Context;
-use pumpkin_protocol::VarInt;
-use pumpkin_protocol::java::client::play::CPlayerPosition;
-use pumpkin_util::GameMode;
-use pumpkin_util::math::vector3::Vector3;
-use pumpkin_util::text::TextComponent;
+use grimac_core::datastore::ViolationRecord;
+use grimac_core::latency::now_nanos;
+use grimac_core::punishment::AlertManager;
+use pumpkin_plugin_api::command::{
+    Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs, StringType,
+};
+use pumpkin_plugin_api::command_wit::Number;
+use pumpkin_plugin_api::common::GameMode as WitGameMode;
+use pumpkin_plugin_api::{Context, Server, TextComponent};
 
-use crate::GrimState;
-use crate::config::GrimConfig;
-use crate::datastore::ViolationRecord;
-use crate::latency::now_nanos;
-use crate::punishment::AlertManager;
-
-struct GrimSubcommand {
-    state: Arc<GrimState>,
-    kind: SubKind,
-}
+use crate::{from_wit_gamemode, to_uuid, to_wit_gamemode, with_state};
 
 #[derive(Clone, Copy)]
 enum SubKind {
@@ -49,9 +37,35 @@ enum SubKind {
     TestWebhook,
 }
 
-fn format_records(prefix: &str, header: &str, items: &[ViolationRecord], page: usize, total: usize, per_page: usize) -> String {
+struct GrimSub(SubKind);
+
+fn get_string(args: &ConsumedArgs, key: &str) -> Option<String> {
+    match args.get_value(key) {
+        Arg::Simple(s) | Arg::Msg(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
+fn get_page(args: &ConsumedArgs, key: &str) -> usize {
+    match args.get_value(key) {
+        Arg::Num(Ok(Number::Int32(n))) => usize::try_from(n.max(1)).unwrap_or(1),
+        Arg::Num(Ok(Number::Int64(n))) => usize::try_from(n.max(1)).unwrap_or(1),
+        _ => 1,
+    }
+}
+
+fn format_records(
+    prefix: &str,
+    header: &str,
+    items: &[ViolationRecord],
+    page: usize,
+    total: usize,
+    per_page: usize,
+) -> String {
     let total_pages = total.div_ceil(per_page).max(1);
-    let mut lines = vec![format!("{prefix} {header} (page {page}/{total_pages}, {total} total):")];
+    let mut lines = vec![format!(
+        "{prefix} {header} (page {page}/{total_pages}, {total} total):"
+    )];
     if items.is_empty() {
         lines.push("  (no records)".to_owned());
     } else {
@@ -65,449 +79,524 @@ fn format_records(prefix: &str, header: &str, items: &[ViolationRecord], page: u
     lines.join("\n")
 }
 
-fn resolve_data_file(state: &GrimState, raw_name: &str) -> Option<PathBuf> {
+fn resolve_data_file(config_path: &Path, raw_name: &str) -> Option<PathBuf> {
     let file_name = Path::new(raw_name).file_name()?;
-    let base = state.config_path.parent().unwrap_or_else(|| Path::new("."));
+    let base = config_path.parent().unwrap_or_else(|| Path::new("."));
     Some(base.join(file_name))
 }
 
-fn check_perm(ctx: &CommandContext, prefix: &str, node: &str) -> bool {
-    if ctx.source.has_permission(node) {
+fn send_reply(sender: &CommandSender, msg: &str) {
+    sender.send_message(&TextComponent::text(msg));
+}
+
+async fn check_perm(sender: &CommandSender, prefix: &str, node: &str) -> bool {
+    if sender.is_console() || sender.has_permission(node.to_owned()).await {
         true
     } else {
-        ctx.source.send_feedback(
-            TextComponent::text(format!("{prefix} Missing permission: {node}")),
-            false,
-        );
+        send_reply(sender, &format!("{prefix} Missing permission: {node}"));
         false
     }
 }
 
-fn find_player_entry_by_name(state: &GrimState, name: &str) -> Option<(uuid::Uuid, String)> {
-    let needle = name.to_ascii_lowercase();
-    state
-        .players
-        .iter()
-        .find(|e| e.value().name.to_ascii_lowercase() == needle)
-        .map(|e| (*e.key(), e.value().name.clone()))
-}
-
-impl CommandExecutor for GrimSubcommand {
-    #[allow(clippy::too_many_lines)]
-    fn execute(&self, ctx: &CommandContext) -> CommandExecutorResult {
-        let cfg = self.state.config.load();
-        let prefix = cfg.messages.prefix.as_str();
-        let reply = |msg: String| {
-            ctx.source.send_feedback(TextComponent::text(msg), false);
+impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
+    async fn handle(
+        &self,
+        sender: CommandSender,
+        server: Server,
+        args: ConsumedArgs,
+    ) -> Result<i32, CommandError> {
+        let Some(prefix) = with_state(|rt| rt.config.messages.prefix.clone()) else {
+            send_reply(&sender, "[Grim] Plugin state unavailable.");
+            return Ok(0);
         };
-        match self.kind {
+
+        match self.0 {
             SubKind::Alerts => {
-                if !check_perm(ctx, prefix, "grim.alerts") {
+                if !check_perm(&sender, &prefix, "grim.alerts").await {
                     return Ok(0);
                 }
-                if let Some(p) = ctx.source.player_or_none() {
-                    let on = self.state.alerts.toggle_alerts(p.gameprofile.id);
-                    let tpl = if on {
-                        &cfg.messages.alerts_enabled
-                    } else {
-                        &cfg.messages.alerts_disabled
-                    };
-                    reply(tpl.replace("%prefix%", prefix));
+                if let Some(p) = sender.as_player() {
+                    let id = to_uuid(p.get_id());
+                    if let Some(msg) = with_state(|rt| {
+                        let on = rt.alerts.toggle_alerts(id);
+                        let tpl = if on {
+                            &rt.config.messages.alerts_enabled
+                        } else {
+                            &rt.config.messages.alerts_disabled
+                        };
+                        tpl.replace("%prefix%", &rt.config.messages.prefix)
+                    }) {
+                        send_reply(&sender, &msg);
+                    }
                 }
             }
             SubKind::Verbose => {
-                if !check_perm(ctx, prefix, "grim.verbose") {
+                if !check_perm(&sender, &prefix, "grim.verbose").await {
                     return Ok(0);
                 }
-                if let Some(p) = ctx.source.player_or_none() {
-                    let on = self.state.alerts.toggle_verbose(p.gameprofile.id);
-                    let tpl = if on {
-                        &cfg.messages.verbose_enabled
-                    } else {
-                        &cfg.messages.verbose_disabled
-                    };
-                    reply(tpl.replace("%prefix%", prefix));
+                if let Some(p) = sender.as_player() {
+                    let id = to_uuid(p.get_id());
+                    if let Some(msg) = with_state(|rt| {
+                        let on = rt.alerts.toggle_verbose(id);
+                        let tpl = if on {
+                            &rt.config.messages.verbose_enabled
+                        } else {
+                            &rt.config.messages.verbose_disabled
+                        };
+                        tpl.replace("%prefix%", &rt.config.messages.prefix)
+                    }) {
+                        send_reply(&sender, &msg);
+                    }
                 }
             }
             SubKind::Brands => {
-                if !check_perm(ctx, prefix, "grim.brand") {
+                if !check_perm(&sender, &prefix, "grim.brand").await {
                     return Ok(0);
                 }
-                if let Some(p) = ctx.source.player_or_none() {
-                    let on = self.state.alerts.toggle_brands(p.gameprofile.id);
-                    let tpl = if on {
-                        &cfg.messages.brands_enabled
-                    } else {
-                        &cfg.messages.brands_disabled
-                    };
-                    reply(tpl.replace("%prefix%", prefix));
+                if let Some(p) = sender.as_player() {
+                    let id = to_uuid(p.get_id());
+                    if let Some(msg) = with_state(|rt| {
+                        let on = rt.alerts.toggle_brands(id);
+                        let tpl = if on {
+                            &rt.config.messages.brands_enabled
+                        } else {
+                            &rt.config.messages.brands_disabled
+                        };
+                        tpl.replace("%prefix%", &rt.config.messages.prefix)
+                    }) {
+                        send_reply(&sender, &msg);
+                    }
                 }
             }
             SubKind::List => {
-                if !check_perm(ctx, prefix, "grim.list") {
+                if !check_perm(&sender, &prefix, "grim.list").await {
                     return Ok(0);
                 }
-                let names: Vec<String> = self
-                    .state
-                    .players
-                    .iter()
-                    .map(|e| format!("{} ({}ms)", e.value().name, e.value().tx.transaction_ping_ms()))
-                    .collect();
-                reply(format!("{prefix} Tracked players ({}): {}", names.len(), names.join(", ")));
+                if let Some(msg) = with_state(|rt| {
+                    let names: Vec<String> = rt
+                        .players
+                        .values()
+                        .map(|gp| format!("{} ({}ms)", gp.name, gp.tx.transaction_ping_ms()))
+                        .collect();
+                    format!(
+                        "{prefix} Tracked players ({}): {}",
+                        names.len(),
+                        names.join(", ")
+                    )
+                }) {
+                    send_reply(&sender, &msg);
+                }
             }
             SubKind::Version => {
-                reply(format!("{prefix} GrimAC-Pumpkin v{} (target MC 26.4.1)", env!("CARGO_PKG_VERSION")));
+                send_reply(
+                    &sender,
+                    &format!(
+                        "{prefix} GrimAC-Pumpkin WASM v{} (WIT 0.2.1, target MC 26.4.1)",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                );
             }
             SubKind::Reload => {
-                if !check_perm(ctx, prefix, "grim.reload") {
+                if !check_perm(&sender, &prefix, "grim.reload").await {
                     return Ok(0);
                 }
-                match GrimConfig::load_or_create(&self.state.config_path) {
-                    Ok(new_cfg) => {
-                        let msg = new_cfg.messages.reloaded.replace("%prefix%", &new_cfg.messages.prefix);
-                        for mut entry in self.state.players.iter_mut() {
-                            entry.value_mut().reload(&new_cfg);
-                        }
-                        self.state.discord.reload(new_cfg.discord.clone());
-                        self.state.config.store(Arc::new(new_cfg));
-                        reply(msg);
-                    }
-                    Err(err) => {
-                        reply(format!("{prefix} Reload failed: {err}"));
-                    }
+                let res = with_state(grimac_core::GrimRuntime::reload);
+                match res {
+                    Some(Ok(msg)) => send_reply(&sender, &msg),
+                    Some(Err(err)) => send_reply(&sender, &format!("{prefix} Reload failed: {err}")),
+                    None => send_reply(&sender, &format!("{prefix} State unavailable.")),
                 }
             }
             SubKind::Debug => {
-                if !check_perm(ctx, prefix, "grim.debug") {
+                if !check_perm(&sender, &prefix, "grim.debug").await {
                     return Ok(0);
                 }
-                let target_uuid = match StringArgumentType::get(ctx, "player") {
-                    Ok(name) => find_player_entry_by_name(&self.state, name).map(|(u, _)| u),
-                    Err(_) => ctx.source.player_or_none().map(|p| p.gameprofile.id),
-                };
-                if let Some(uuid) = target_uuid
-                    && let Some(gp) = self.state.players.get(&uuid)
-                {
-                    reply(format!(
-                        "{prefix} Debug {}: pos=({:.3},{:.3},{:.3}) vel=({:.3},{:.3},{:.3}) ground={} ping={}ms tx={}/{} brand={} tick={} flags_pending={} checks={}",
-                        gp.name,
-                        gp.physics.x,
-                        gp.physics.y,
-                        gp.physics.z,
-                        gp.physics.client_velocity.x,
-                        gp.physics.client_velocity.y,
-                        gp.physics.client_velocity.z,
-                        gp.physics.on_ground,
-                        gp.tx.transaction_ping_ms(),
-                        gp.tx.last_received_id(),
-                        gp.tx.last_sent_id(),
-                        gp.brand,
-                        gp.current_tick,
-                        gp.pending_flags.len(),
-                        gp.checks.total_check_count(),
-                    ));
-                } else {
-                    reply(format!("{prefix} Player not found or not tracked."));
-                }
+                let target_name = get_string(&args, "player");
+                let self_id = sender.as_player().map(|p| to_uuid(p.get_id()));
+                let msg = with_state(|rt| {
+                    let gp = target_name
+                        .as_deref()
+                        .and_then(|n| rt.find_player_by_name(n))
+                        .or_else(|| self_id.and_then(|id| rt.players.get(&id)));
+                    if let Some(gp) = gp {
+                        format!(
+                            "{prefix} Debug {}: pos=({:.3},{:.3},{:.3}) vel=({:.3},{:.3},{:.3}) ground={} ping={}ms tx={}/{} brand={} tick={} flags_pending={} checks={}",
+                            gp.name,
+                            gp.physics.x,
+                            gp.physics.y,
+                            gp.physics.z,
+                            gp.physics.client_velocity.x,
+                            gp.physics.client_velocity.y,
+                            gp.physics.client_velocity.z,
+                            gp.physics.on_ground,
+                            gp.tx.transaction_ping_ms(),
+                            gp.tx.last_received_id(),
+                            gp.tx.last_sent_id(),
+                            gp.brand,
+                            gp.current_tick,
+                            gp.pending_flags.len(),
+                            gp.checks.total_check_count(),
+                        )
+                    } else {
+                        format!("{prefix} Player not found or not tracked.")
+                    }
+                })
+                .unwrap_or_else(|| format!("{prefix} State unavailable."));
+                send_reply(&sender, &msg);
             }
             SubKind::Spectate => {
-                if !check_perm(ctx, prefix, "grim.spectate") {
+                if !check_perm(&sender, &prefix, "grim.spectate").await {
                     return Ok(0);
                 }
-                let Some(viewer) = ctx.source.as_player() else {
-                    reply(format!("{prefix} Only players can spectate."));
+                let Some(viewer) = sender.as_player() else {
+                    send_reply(&sender, &format!("{prefix} Only players can spectate."));
                     return Ok(0);
                 };
-                let Ok(name) = StringArgumentType::get(ctx, "player") else {
-                    reply(format!("{prefix} Usage: /grim spectate <player>"));
+                let Some(name) = get_string(&args, "player") else {
+                    send_reply(&sender, &format!("{prefix} Usage: /grim spectate <player>"));
                     return Ok(0);
                 };
-                let Some(ref server) = ctx.source.server else {
-                    reply(format!("{prefix} Server context unavailable."));
-                    return Ok(0);
-                };
-                let Some(target) = server.get_player_by_name(name) else {
-                    reply(format!("{prefix} Player '{name}' is not online."));
-                    return Ok(0);
-                };
-                if !self.state.spectate.is_spectating(viewer.gameprofile.id) {
-                    let prev_pos = viewer.living_entity.entity.pos.load();
-                    self.state.spectate.enable(
-                        viewer.gameprofile.id,
-                        viewer.gamemode.load(),
-                        prev_pos.x,
-                        prev_pos.y,
-                        prev_pos.z,
+                let Some(target) = server.get_player_by_name(&name) else {
+                    send_reply(
+                        &sender,
+                        &format!("{prefix} Player '{name}' is not online."),
                     );
-                }
-                let _ = viewer.set_gamemode(GameMode::Spectator);
-                let tpos = target.living_entity.entity.pos.load();
-                let tyaw = target.living_entity.entity.yaw.load();
-                let tpitch = target.living_entity.entity.pitch.load();
-                let pkt = CPlayerPosition::new(
-                    VarInt(0),
-                    tpos,
-                    Vector3::new(0.0, 0.0, 0.0),
-                    tyaw,
-                    tpitch,
-                    Vec::new(),
+                    return Ok(0);
+                };
+                let viewer_id = to_uuid(viewer.get_id());
+                let (vx, vy, vz) = viewer.get_position();
+                let prev_gm = from_wit_gamemode(viewer.get_gamemode());
+                let _ = with_state(|rt| {
+                    if !rt.spectate.is_spectating(viewer_id) {
+                        rt.spectate.enable(viewer_id, prev_gm, vx, vy, vz);
+                    }
+                });
+                let _ = viewer.set_gamemode(WitGameMode::Spectator).await;
+                let tpos = target.get_position();
+                let tyaw = target.get_yaw();
+                let tpitch = target.get_pitch();
+                let tworld = target.get_world();
+                viewer.teleport(tpos, Some(tyaw), Some(tpitch), tworld).await;
+                send_reply(
+                    &sender,
+                    &format!("{prefix} Now spectating {}.", target.get_name()),
                 );
-                viewer.send_teleport_packet(&pkt);
-                reply(format!("{prefix} Now spectating {}.", target.gameprofile.name));
             }
             SubKind::StopSpectating => {
-                if !check_perm(ctx, prefix, "grim.spectate") {
+                if !check_perm(&sender, &prefix, "grim.spectate").await {
                     return Ok(0);
                 }
-                let Some(viewer) = ctx.source.as_player() else {
-                    reply(format!("{prefix} Only players can stop spectating."));
+                let Some(viewer) = sender.as_player() else {
+                    send_reply(&sender, &format!("{prefix} Only players can stop spectating."));
                     return Ok(0);
                 };
-                if let Some((prev_gm, x, y, z)) = self.state.spectate.disable(viewer.gameprofile.id) {
-                    let _ = viewer.set_gamemode(prev_gm);
-                    let pkt = CPlayerPosition::new(
-                        VarInt(0),
-                        Vector3::new(x, y, z),
-                        Vector3::new(0.0, 0.0, 0.0),
-                        viewer.living_entity.entity.yaw.load(),
-                        viewer.living_entity.entity.pitch.load(),
-                        Vec::new(),
+                let viewer_id = to_uuid(viewer.get_id());
+                let saved = with_state(|rt| rt.spectate.disable(viewer_id)).flatten();
+                if let Some((prev_gm, x, y, z)) = saved {
+                    let _ = viewer.set_gamemode(to_wit_gamemode(prev_gm)).await;
+                    let yaw = viewer.get_yaw();
+                    let pitch = viewer.get_pitch();
+                    let world = viewer.get_world();
+                    viewer
+                        .teleport((x, y, z), Some(yaw), Some(pitch), world)
+                        .await;
+                    send_reply(
+                        &sender,
+                        &format!("{prefix} Stopped spectating; restored position and gamemode."),
                     );
-                    viewer.send_teleport_packet(&pkt);
-                    reply(format!("{prefix} Stopped spectating; restored position and gamemode."));
                 } else {
-                    reply(format!("{prefix} You are not currently spectating."));
+                    send_reply(
+                        &sender,
+                        &format!("{prefix} You are not currently spectating."),
+                    );
                 }
             }
             SubKind::Profile => {
-                if !check_perm(ctx, prefix, "grim.profile") {
+                if !check_perm(&sender, &prefix, "grim.profile").await {
                     return Ok(0);
                 }
-                let Ok(name) = StringArgumentType::get(ctx, "player") else {
-                    reply(format!("{prefix} Usage: /grim profile <player>"));
+                let Some(name) = get_string(&args, "player") else {
+                    send_reply(&sender, &format!("{prefix} Usage: /grim profile <player>"));
                     return Ok(0);
                 };
-                let (_, total_vl) = self.state.datastore.history(name, 1, 1);
-                if let Some((uuid, _)) = find_player_entry_by_name(&self.state, name)
-                    && let Some(gp) = self.state.players.get(&uuid)
-                {
-                    reply(format!(
-                        "{prefix} Profile {} ({}): brand={} ping={}ms gm={:?} pos=({:.2},{:.2},{:.2}) entity_id={} logged_vl={}",
-                        gp.name,
-                        gp.uuid,
-                        gp.brand,
-                        gp.tx.transaction_ping_ms(),
-                        gp.gamemode,
-                        gp.physics.x,
-                        gp.physics.y,
-                        gp.physics.z,
-                        gp.entity_id,
-                        total_vl
-                    ));
-                } else {
-                    reply(format!("{prefix} Player '{name}' offline. Logged violations: {total_vl}"));
-                }
+                let msg = with_state(|rt| {
+                    let (_, total_vl) = rt.datastore.history(&name, 1, 1);
+                    if let Some(gp) = rt.find_player_by_name(&name) {
+                        format!(
+                            "{prefix} Profile {} ({}): brand={} ping={}ms gm={:?} pos=({:.2},{:.2},{:.2}) entity_id={} logged_vl={}",
+                            gp.name,
+                            gp.uuid,
+                            gp.brand,
+                            gp.tx.transaction_ping_ms(),
+                            gp.gamemode,
+                            gp.physics.x,
+                            gp.physics.y,
+                            gp.physics.z,
+                            gp.entity_id,
+                            total_vl
+                        )
+                    } else {
+                        format!("{prefix} Player '{name}' offline. Logged violations: {total_vl}")
+                    }
+                })
+                .unwrap_or_else(|| format!("{prefix} State unavailable."));
+                send_reply(&sender, &msg);
             }
             SubKind::Perf => {
-                if !check_perm(ctx, prefix, "grim.perf") {
+                if !check_perm(&sender, &prefix, "grim.perf").await {
                     return Ok(0);
                 }
-                let stalled = self.state.server_stall.has_stalled_since(now_nanos() - 5_000_000_000);
-                reply(format!(
-                    "{prefix} Perf: version={} players={} logged_violations={} stall_5s={} stall_running={}",
-                    env!("CARGO_PKG_VERSION"),
-                    self.state.players.len(),
-                    self.state.datastore.total_count(),
-                    stalled,
-                    self.state.server_stall.is_running(),
-                ));
+                if let Some(msg) = with_state(|rt| {
+                    let stalled = rt.server_stall.has_stalled_since(now_nanos() - 5_000_000_000);
+                    format!(
+                        "{prefix} Perf: version={} players={} logged_violations={} stall_5s={} stall_running={}",
+                        env!("CARGO_PKG_VERSION"),
+                        rt.players.len(),
+                        rt.datastore.total_count(),
+                        stalled,
+                        rt.server_stall.is_running(),
+                    )
+                }) {
+                    send_reply(&sender, &msg);
+                }
             }
             SubKind::Log => {
-                if !check_perm(ctx, prefix, "grim.log") {
+                if !check_perm(&sender, &prefix, "grim.log").await {
                     return Ok(0);
                 }
-                let page = IntegerArgumentType::get(ctx, "page")
-                    .ok()
-                    .and_then(|v| usize::try_from(v.max(1)).ok())
-                    .unwrap_or(1);
-                let (items, total) = self.state.datastore.recent_logs(page, 10);
-                reply(format_records(prefix, "Recent logs", &items, page, total, 10));
+                let page = get_page(&args, "page");
+                if let Some(msg) = with_state(|rt| {
+                    let (items, total) = rt.datastore.recent_logs(page, 10);
+                    format_records(&prefix, "Recent logs", &items, page, total, 10)
+                }) {
+                    send_reply(&sender, &msg);
+                }
             }
             SubKind::HistoryPlayer => {
-                if !check_perm(ctx, prefix, "grim.history") {
+                if !check_perm(&sender, &prefix, "grim.history").await {
                     return Ok(0);
                 }
-                let Ok(name) = StringArgumentType::get(ctx, "player") else {
-                    reply(format!("{prefix} Usage: /grim history <player> [page]"));
+                let Some(name) = get_string(&args, "player") else {
+                    send_reply(
+                        &sender,
+                        &format!("{prefix} Usage: /grim history <player> [page]"),
+                    );
                     return Ok(0);
                 };
-                let page = IntegerArgumentType::get(ctx, "page")
-                    .ok()
-                    .and_then(|v| usize::try_from(v.max(1)).ok())
-                    .unwrap_or(1);
-                let (items, total) = self.state.datastore.history(name, page, 10);
-                reply(format_records(prefix, &format!("History for {name}"), &items, page, total, 10));
+                let page = get_page(&args, "page");
+                if let Some(msg) = with_state(|rt| {
+                    let (items, total) = rt.datastore.history(&name, page, 10);
+                    format_records(
+                        &prefix,
+                        &format!("History for {name}"),
+                        &items,
+                        page,
+                        total,
+                        10,
+                    )
+                }) {
+                    send_reply(&sender, &msg);
+                }
             }
             SubKind::HistoryCopy => {
-                if !check_perm(ctx, prefix, "grim.history") {
+                if !check_perm(&sender, &prefix, "grim.history").await {
                     return Ok(0);
                 }
-                let Ok(file) = StringArgumentType::get(ctx, "file") else {
-                    reply(format!("{prefix} Usage: /grim history copy <filename>"));
+                let Some(file) = get_string(&args, "file") else {
+                    send_reply(
+                        &sender,
+                        &format!("{prefix} Usage: /grim history copy <filename>"),
+                    );
                     return Ok(0);
                 };
-                let Some(dest) = resolve_data_file(&self.state, file) else {
-                    reply(format!("{prefix} Invalid filename."));
-                    return Ok(0);
-                };
-                match self.state.datastore.copy_to(&dest) {
-                    Ok(n) => reply(format!("{prefix} Exported {n} records to {}", dest.display())),
-                    Err(err) => reply(format!("{prefix} Export failed: {err}")),
+                if let Some(msg) = with_state(|rt| {
+                    let Some(dest) = resolve_data_file(&rt.config_path, &file) else {
+                        return format!("{prefix} Invalid filename.");
+                    };
+                    match rt.datastore.copy_to(&dest) {
+                        Ok(n) => format!("{prefix} Exported {n} records to {}", dest.display()),
+                        Err(err) => format!("{prefix} Export failed: {err}"),
+                    }
+                }) {
+                    send_reply(&sender, &msg);
                 }
             }
             SubKind::HistoryMigrate => {
-                if !check_perm(ctx, prefix, "grim.history") {
+                if !check_perm(&sender, &prefix, "grim.history").await {
                     return Ok(0);
                 }
-                let Ok(file) = StringArgumentType::get(ctx, "file") else {
-                    reply(format!("{prefix} Usage: /grim history migrate <filename>"));
+                let Some(file) = get_string(&args, "file") else {
+                    send_reply(
+                        &sender,
+                        &format!("{prefix} Usage: /grim history migrate <filename>"),
+                    );
                     return Ok(0);
                 };
-                let Some(src) = resolve_data_file(&self.state, file) else {
-                    reply(format!("{prefix} Invalid filename."));
-                    return Ok(0);
-                };
-                match self.state.datastore.migrate_from(&src) {
-                    Ok(n) => reply(format!("{prefix} Imported {n} records from {}", src.display())),
-                    Err(err) => reply(format!("{prefix} Migrate failed: {err}")),
+                if let Some(msg) = with_state(|rt| {
+                    let Some(src) = resolve_data_file(&rt.config_path, &file) else {
+                        return format!("{prefix} Invalid filename.");
+                    };
+                    match rt.datastore.migrate_from(&src) {
+                        Ok(n) => format!("{prefix} Imported {n} records from {}", src.display()),
+                        Err(err) => format!("{prefix} Migrate failed: {err}"),
+                    }
+                }) {
+                    send_reply(&sender, &msg);
                 }
             }
             SubKind::Dump => {
-                if !check_perm(ctx, prefix, "grim.dump") {
+                if !check_perm(&sender, &prefix, "grim.dump").await {
                     return Ok(0);
                 }
-                let snapshot = serde_json::json!({
-                    "plugin": "grimac-pumpkin",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "target_mc": "26.4.1",
-                    "players": self.state.players.len(),
-                    "datastore_records": self.state.datastore.total_count(),
-                    "datastore_path": self.state.datastore.path().display().to_string(),
-                    "experimental_checks": cfg.experimental_checks,
-                    "proxy_send": cfg.alerts.proxy_send,
-                    "discord_enabled": cfg.discord.enabled,
-                });
-                reply(format!("{prefix} Dump: {snapshot}"));
+                if let Some(msg) = with_state(|rt| {
+                    let snapshot = serde_json::json!({
+                        "plugin": "grimac-pumpkin",
+                        "runtime": "wasm32-wasip3",
+                        "wit": "0.2.1",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "target_mc": "26.4.1",
+                        "players": rt.players.len(),
+                        "datastore_records": rt.datastore.total_count(),
+                        "datastore_path": rt.datastore.path().display().to_string(),
+                        "experimental_checks": rt.config.experimental_checks,
+                        "proxy_send": rt.config.alerts.proxy_send,
+                        "discord_enabled": rt.config.discord.enabled,
+                    });
+                    format!("{prefix} Dump: {snapshot}")
+                }) {
+                    send_reply(&sender, &msg);
+                }
             }
             SubKind::SendAlert => {
-                if !check_perm(ctx, prefix, "grim.sendalert") {
+                if !check_perm(&sender, &prefix, "grim.sendalert").await {
                     return Ok(0);
                 }
-                let Ok(raw) = StringArgumentType::get(ctx, "message") else {
-                    reply(format!("{prefix} Usage: /grim sendalert <message>"));
+                let Some(raw) = get_string(&args, "message") else {
+                    send_reply(&sender, &format!("{prefix} Usage: /grim sendalert <message>"));
                     return Ok(0);
                 };
                 let formatted = format!("{prefix} {raw}");
-                if let Some(ref server) = ctx.source.server {
-                    self.state.alerts.broadcast_alert(server, &formatted);
-                    if cfg.alerts.proxy_send
-                        && let Some(first) = server.get_all_players().first()
-                    {
-                        AlertManager::send_proxy_alert(first, &formatted);
+                let collected = with_state(|rt| (rt.alerts.collect_alert(), rt.config.alerts.proxy_send));
+                if let Some(((targets, log_console), proxy_send)) = collected {
+                    if log_console {
+                        tracing::info!("{formatted}");
                     }
-                    reply(format!("{prefix} Alert dispatched."));
-                } else {
-                    reply(format!("{prefix} Server context unavailable."));
+                    let comp = TextComponent::text(&formatted);
+                    for uuid in targets {
+                        if let Some(p) = server.get_player_by_uuid(crate::to_wit_uuid(uuid)) {
+                            p.send_system_message(&comp, false);
+                        }
+                    }
+                    if proxy_send
+                        && let Some((pid, payload)) =
+                            AlertManager::encode_proxy_alert_packet(&formatted)
+                        && let Some(first) = server.get_all_players().into_iter().next()
+                        && let Some(java) = first.as_java()
+                    {
+                        java.send_raw_packet(pid, &payload);
+                    }
+                    send_reply(&sender, &format!("{prefix} Alert dispatched."));
                 }
             }
             SubKind::TestWebhook => {
-                if !check_perm(ctx, prefix, "grim.testwebhook") {
+                if !check_perm(&sender, &prefix, "grim.testwebhook").await {
                     return Ok(0);
                 }
-                match self.state.discord.send_test() {
-                    Ok(()) => reply(format!("{prefix} Test webhook dispatched.")),
-                    Err(err) => reply(format!("{prefix} Test webhook error: {err}")),
+                match with_state(|rt| rt.discord.send_test()) {
+                    Some(Ok(msg)) => send_reply(&sender, &format!("{prefix} {msg}")),
+                    Some(Err(err)) => send_reply(&sender, &format!("{prefix} Test webhook error: {err}")),
+                    None => send_reply(&sender, &format!("{prefix} State unavailable.")),
                 }
             }
             SubKind::Help => {
-                reply(format!(
-                    "{prefix} /grim <alerts|verbose|brands|list|debug [player]|spectate <player>|stopspectating|profile <player>|perf|log [page]|history <player> [page]|history copy <file>|history migrate <file>|dump|sendalert <msg>|testwebhook|reload|version|help>"
-                ));
+                send_reply(
+                    &sender,
+                    &format!(
+                        "{prefix} /grim <alerts|verbose|brands|list|debug [player]|spectate <player>|stopspectating|profile <player>|perf|log [page]|history <player> [page]|history copy <file>|history migrate <file>|dump|sendalert <msg>|testwebhook|reload|version|help>"
+                    ),
+                );
             }
         }
         Ok(1)
     }
 }
 
-pub fn register_all(context: &Context, state: &Arc<GrimState>) {
-    let exec = |kind: SubKind| GrimSubcommand {
-        state: Arc::clone(state),
-        kind,
-    };
-    let sub = |name: &'static str, kind: SubKind| literal(name).executes(exec(kind));
+pub async fn register_all(context: &Context) {
+    let sub = |name: &str, kind: SubKind| CommandNode::literal(name).execute(GrimSub(kind));
 
-    let root = command("grim", "GrimAC anticheat administration")
-        .then(sub("alerts", SubKind::Alerts))
-        .then(sub("verbose", SubKind::Verbose))
-        .then(sub("brands", SubKind::Brands))
-        .then(sub("list", SubKind::List))
-        .then(sub("version", SubKind::Version))
-        .then(sub("reload", SubKind::Reload))
-        .then(sub("help", SubKind::Help))
-        .then(sub("perf", SubKind::Perf))
-        .then(sub("dump", SubKind::Dump))
-        .then(sub("stopspectating", SubKind::StopSpectating))
-        .then(sub("testwebhook", SubKind::TestWebhook))
-        .then(
-            literal("debug")
-                .then(argument("player", StringArgumentType::SingleWord).executes(exec(SubKind::Debug)))
-                .executes(exec(SubKind::Debug)),
-        )
-        .then(
-            literal("spectate").then(
-                argument("player", StringArgumentType::SingleWord).executes(exec(SubKind::Spectate)),
-            ),
-        )
-        .then(
-            literal("profile").then(
-                argument("player", StringArgumentType::SingleWord).executes(exec(SubKind::Profile)),
-            ),
-        )
-        .then(
-            literal("log")
-                .then(argument("page", IntegerArgumentType::with_min(1)).executes(exec(SubKind::Log)))
-                .executes(exec(SubKind::Log)),
-        )
-        .then(
-            literal("history")
-                .then(
-                    literal("copy").then(
-                        argument("file", StringArgumentType::SingleWord)
-                            .executes(exec(SubKind::HistoryCopy)),
-                    ),
-                )
-                .then(
-                    literal("migrate").then(
-                        argument("file", StringArgumentType::SingleWord)
-                            .executes(exec(SubKind::HistoryMigrate)),
-                    ),
-                )
-                .then(
-                    argument("player", StringArgumentType::SingleWord)
-                        .then(
-                            argument("page", IntegerArgumentType::with_min(1))
-                                .executes(exec(SubKind::HistoryPlayer)),
-                        )
-                        .executes(exec(SubKind::HistoryPlayer)),
+    let root = Command::new(
+        &["grim".to_owned(), "grimac".to_owned()],
+        "GrimAC anticheat administration",
+    )
+    .then(sub("alerts", SubKind::Alerts))
+    .then(sub("verbose", SubKind::Verbose))
+    .then(sub("brands", SubKind::Brands))
+    .then(sub("list", SubKind::List))
+    .then(sub("version", SubKind::Version))
+    .then(sub("reload", SubKind::Reload))
+    .then(sub("help", SubKind::Help))
+    .then(sub("perf", SubKind::Perf))
+    .then(sub("dump", SubKind::Dump))
+    .then(sub("stopspectating", SubKind::StopSpectating))
+    .then(sub("testwebhook", SubKind::TestWebhook))
+    .then(
+        CommandNode::literal("debug")
+            .then(
+                CommandNode::argument("player", ArgumentType::String(StringType::SingleWord))
+                    .execute(GrimSub(SubKind::Debug)),
+            )
+            .execute(GrimSub(SubKind::Debug)),
+    )
+    .then(
+        CommandNode::literal("spectate").then(
+            CommandNode::argument("player", ArgumentType::String(StringType::SingleWord))
+                .execute(GrimSub(SubKind::Spectate)),
+        ),
+    )
+    .then(
+        CommandNode::literal("profile").then(
+            CommandNode::argument("player", ArgumentType::String(StringType::SingleWord))
+                .execute(GrimSub(SubKind::Profile)),
+        ),
+    )
+    .then(
+        CommandNode::literal("log")
+            .then(
+                CommandNode::argument("page", ArgumentType::Integer((Some(1), None)))
+                    .execute(GrimSub(SubKind::Log)),
+            )
+            .execute(GrimSub(SubKind::Log)),
+    )
+    .then(
+        CommandNode::literal("history")
+            .then(
+                CommandNode::literal("copy").then(
+                    CommandNode::argument("file", ArgumentType::String(StringType::SingleWord))
+                        .execute(GrimSub(SubKind::HistoryCopy)),
                 ),
-        )
-        .then(
-            literal("sendalert").then(
-                argument("message", StringArgumentType::GreedyPhrase)
-                    .executes(exec(SubKind::SendAlert)),
+            )
+            .then(
+                CommandNode::literal("migrate").then(
+                    CommandNode::argument("file", ArgumentType::String(StringType::SingleWord))
+                        .execute(GrimSub(SubKind::HistoryMigrate)),
+                ),
+            )
+            .then(
+                CommandNode::argument("player", ArgumentType::String(StringType::SingleWord))
+                    .then(
+                        CommandNode::argument("page", ArgumentType::Integer((Some(1), None)))
+                            .execute(GrimSub(SubKind::HistoryPlayer)),
+                    )
+                    .execute(GrimSub(SubKind::HistoryPlayer)),
             ),
-        )
-        .executes(exec(SubKind::Help));
+    )
+    .then(
+        CommandNode::literal("sendalert").then(
+            CommandNode::argument("message", ArgumentType::String(StringType::Greedy))
+                .execute(GrimSub(SubKind::SendAlert)),
+        ),
+    )
+    .execute(GrimSub(SubKind::Help));
 
-    context.register_command_with_aliases(root, &["grimac".to_owned()], "grim.help");
+    context.register_command(root, "grim.help".to_owned()).await;
 }

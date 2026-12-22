@@ -1,4 +1,6 @@
-//! Discord webhook dispatcher matching `ac.grim.grimac.manager.DiscordManager`.
+//! Discord webhook payload builder & validator matching `ac.grim.grimac.manager.DiscordManager`.
+//!
+//! HTTP transport is deferred on `wasm32-wasip3` (kept pure Rust here without `reqwest`/`rustls`/`tokio`).
 
 use std::sync::RwLock;
 
@@ -7,19 +9,15 @@ use serde_json::json;
 use crate::config::DiscordConfig;
 use crate::latency::now_millis;
 
-/// Thread-safe Discord webhook client backed by `reqwest` + `rustls` (AWS-LC).
+/// Thread-safe Discord webhook configuration & embed builder.
 pub struct DiscordWebhook {
-    client: reqwest::Client,
     cfg: RwLock<DiscordConfig>,
 }
 
 impl DiscordWebhook {
     #[must_use]
     pub fn new(cfg: DiscordConfig) -> Self {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let client = reqwest::Client::builder().build().unwrap_or_default();
         Self {
-            client,
             cfg: RwLock::new(cfg),
         }
     }
@@ -91,12 +89,16 @@ impl DiscordWebhook {
             && let Some(obj) = embed.as_object_mut()
         {
             let secs = now_millis() / 1000;
-            obj.insert("footer".to_owned(), json!({ "text": format!("epoch:{secs}") }));
+            obj.insert(
+                "footer".to_owned(),
+                json!({ "text": format!("epoch:{secs}") }),
+            );
         }
         json!({ "embeds": [embed] })
     }
 
-    /// Spawn a non-blocking webhook HTTP POST if enabled and URL validates.
+    /// Format a violation webhook payload when enabled and URL validates.
+    /// Logs payload readiness; direct HTTP POST is not yet wired in the WASM build.
     pub fn send_violation(
         &self,
         player: String,
@@ -114,15 +116,15 @@ impl DiscordWebhook {
             return;
         }
         let body = Self::build_payload(&cfg, &player, &check_name, vl, &verbose, ping_ms, &brand);
-        let client = self.client.clone();
-        let url = cfg.webhook;
-        let _ = tokio::spawn(async move {
-            let _ = client.post(url).json(&body).send().await;
-        });
+        tracing::info!(
+            webhook = %cfg.webhook,
+            payload = %body,
+            "Discord webhook queued (HTTP transport not enabled in WASM build)"
+        );
     }
 
-    /// Dispatch a test webhook synchronously inside an async task for `/grim testwebhook`.
-    pub fn send_test(&self) -> Result<(), String> {
+    /// Validate webhook settings and build a test payload for `/grim testwebhook`.
+    pub fn send_test(&self) -> Result<String, String> {
         let cfg = self
             .cfg
             .read()
@@ -143,14 +145,13 @@ impl DiscordWebhook {
             42,
             "vanilla",
         );
-        let client = self.client.clone();
-        let url = cfg.webhook;
-        tokio::spawn(async move {
-            match client.post(url).json(&body).send().await {
-                Ok(resp) => tracing::info!("GrimAC test webhook HTTP {}", resp.status()),
-                Err(err) => tracing::warn!("GrimAC test webhook failed: {err}"),
-            }
-        });
-        Ok(())
+        tracing::info!(
+            webhook = %cfg.webhook,
+            payload = %body,
+            "Discord test webhook built (HTTP transport not enabled in WASM build)"
+        );
+        Ok(format!(
+            "Webhook payload validated (HTTP POST not yet enabled in WASM build): {body}"
+        ))
     }
 }
