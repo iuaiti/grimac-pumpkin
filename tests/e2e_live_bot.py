@@ -676,19 +676,31 @@ def run_e2e():
                 cheater.send_pos(cheater.x, cheat_state["y"], cheater.z, False)
                 cheater.send_tick_end()
 
-                # Once Fly alert + setback + warn are confirmed (or after tick 45),
+                # Once Fly alert + setback + warn are confirmed (or after tick 35),
                 # also send BadPacketsD (pitch=120) + BadPacketsI (fly ability spoof) to verify rapid kick!
                 if (
                     cheat_state["saw_setback"]
                     and cheat_state["saw_warn"]
                     and cheat_state["saw_alert"]
-                ) or tick >= 45:
+                ) or tick >= 35:
                     cheater.send_pos_rot(cheater.x, cheat_state["y"], cheater.z, 0.0, 120.0, False)
                     cheater.send_abilities(0x02)
                 return True
 
             pace_ticks([legit, cheater], 80, 0.05, cheat_tick)
-            pace_ticks([legit, cheater], 10, 0.05, lambda _i: legit.send_tick_end())
+            # Drain pending server/WASM responses (up to 10s on slow debug CI runners;
+            # exits immediately as soon as the kick disconnect packet arrives).
+            drain_deadline = time.monotonic() + 10.0
+            while cheater.disconnected_reason is None and time.monotonic() < drain_deadline:
+                legit.send_tick_end()
+                for _ in range(5):
+                    legit.poll(0.01)
+                    cheater.poll(0.01)
+                    if cheater.disconnected_reason is not None:
+                        break
+            # One final poll for OP alert messages
+            for _ in range(5):
+                legit.poll(0.02)
 
             # Final state check after drain
             if len(cheater.teleports) > cheat_state["tp_idx"]:
@@ -722,6 +734,7 @@ def run_e2e():
                 cheater.close()
             if legit:
                 legit.close()
+            flush_log()
 
         time.sleep(0.5)
         rc = shutdown()
