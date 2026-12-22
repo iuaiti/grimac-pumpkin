@@ -322,6 +322,9 @@ impl SessionHarness {
             let _ = h.send_pos_ground(8.5, 64.0, 8.5, true);
             let _ = h.send_tick_end();
         }
+        if let Some(gp) = h.rt.players.get_mut(&uuid) {
+            gp.checks.timer.reset_for_teleport();
+        }
         h
     }
 
@@ -448,6 +451,10 @@ impl SessionHarness {
                 self.send_inbound_raw(serverbound::play::ACCEPT_TELEPORTATION.0, &enc(&pkt, ver));
             fx
         }
+    }
+
+    fn sleep_tick() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
     fn send_pos_ground(&mut self, x: f64, y: f64, z: f64, ground: bool) -> (bool, Vec<SideEffect>) {
@@ -586,21 +593,24 @@ fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
     assert!(gp.is_some_and(|p| p.world.is_chunk_loaded(0, 0)));
     assert!(gp.is_some_and(|p| p.tx.last_received_id() >= 1));
 
-    let mut x = 8.5_f64;
+    let x = 8.5_f64;
     let mut y = 64.0_f64;
     let mut z = 8.5_f64;
-    let mut vx = 0.0_f64;
-    let mut vy = 0.0_f64;
     let mut vz = 0.0_f64;
     let mut all_fx = Vec::new();
 
-    // Phase A: Walk forward (+Z, yaw=0) on stone for 15 ticks using exact vanilla physics
+    // Phase A: Walk forward (+Z, yaw=0) on stone for 10 ticks at real 20 TPS (50ms/tick).
+    // Like vanilla MC, send POS_ROT only when rotation changes, and POS when moving straight.
     h.send_input(true, false, false);
-    for _ in 0..15 {
-        // Friction on stone: 0.6 * 0.91 = 0.546; accel = 0.1 * (0.216 / 0.6^3) = 0.1
+    for tick in 0..10 {
+        SessionHarness::sleep_tick();
         vz += 0.1_f64 * 0.98_f32 as f64;
         z += vz;
-        let (_, fx) = h.send_pos_rot(x, y, z, 0.0, 0.0, true);
+        let (_, fx) = if tick == 0 {
+            h.send_pos_rot(x, y, z, 0.0, 0.0, true)
+        } else {
+            h.send_pos_ground(x, y, z, true)
+        };
         all_fx.extend(fx);
         let _ = h.send_tick_end();
         vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
@@ -609,10 +619,11 @@ fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
         }
     }
 
-    // Phase B: Sprint forward for 12 ticks
+    // Phase B: Sprint forward for 8 ticks at real 20 TPS
     h.set_sprinting(true);
     h.send_input(true, false, true);
-    for _ in 0..12 {
+    for _ in 0..8 {
+        SessionHarness::sleep_tick();
         vz += (0.1_f64 * 1.3_f64) * 0.98_f32 as f64;
         z += vz;
         let (_, fx) = h.send_pos_ground(x, y, z, true);
@@ -624,10 +635,10 @@ fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
     // Phase C: Full vanilla jump arc (vy = 0.42) landing cleanly back at y = 64.0
     h.set_sprinting(false);
     h.send_input(false, true, false);
-    vy = 0.42_f32 as f64;
-    vx = 0.0;
+    let mut vy = 0.42_f32 as f64;
     vz = 0.0;
     for tick in 0..14 {
+        SessionHarness::sleep_tick();
         let next_y = y + vy;
         let landed = next_y <= 64.0;
         y = if landed { 64.0 } else { next_y };
@@ -638,7 +649,6 @@ fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
             h.send_input(false, false, false);
         }
         if landed {
-            vy = 0.0;
             break;
         }
         vy = (vy - 0.08) * (0.98_f32 as f64);
@@ -647,8 +657,9 @@ fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
         }
     }
 
-    // Phase D: Stand idle for 20 ticks (1.21.2+ sends only CLIENT_TICK_END), then right-click non-food item
-    for _ in 0..20 {
+    // Phase D: Stand idle for 10 ticks (1.21.2+ sends only CLIENT_TICK_END), then right-click empty hand
+    for _ in 0..10 {
+        SessionHarness::sleep_tick();
         let (_, fx) = h.send_tick_end();
         all_fx.extend(fx);
     }
@@ -665,7 +676,8 @@ fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
 
     // Phase E: Resume walking cleanly after idle pause
     h.send_input(true, false, false);
-    for _ in 0..8 {
+    for _ in 0..6 {
+        SessionHarness::sleep_tick();
         vz += 0.1_f64 * 0.98_f32 as f64;
         z += vz;
         let (_, fx) = h.send_pos_ground(x, y, z, true);
@@ -673,7 +685,6 @@ fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
         let _ = h.send_tick_end();
         vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
     }
-    let _ = (vx, x);
 
     assert_eq!(
         h.rt.datastore.total_count(),
@@ -722,9 +733,10 @@ fn legit_high_ping_1_21_11_both_via_orders_zero_false_flags() {
         let mut vz = 0.0_f64;
         let mut all_fx = Vec::new();
 
-        // Walk cleanly before lag spike
+        // Walk cleanly at real 20 TPS before lag spike
         h.send_input(true, false, false);
-        for _ in 0..8 {
+        for _ in 0..6 {
+            SessionHarness::sleep_tick();
             vz += 0.1_f64 * 0.98_f32 as f64;
             z += vz;
             let (_, fx) = h.send_pos_ground(8.5, 64.0, z, true);
@@ -803,8 +815,9 @@ fn cheat_fly_detected_on_26_4_1_and_1_21_11_both_via_orders_with_real_setback() 
         let mut saw_kick = false;
         let mut setback_target_y: Option<f64> = None;
 
-        // Blatant Survival Fly: climb +0.5 blocks every tick with no fly permission!
-        for _ in 0..25 {
+        // Blatant Survival Fly at normal 20 TPS: climb +0.5 blocks every tick with no fly permission!
+        for _ in 0..20 {
+            SessionHarness::sleep_tick();
             y += 0.5;
             let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
             let _ = h.send_tick_end();

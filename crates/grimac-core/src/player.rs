@@ -158,6 +158,10 @@ pub struct GrimPlayer {
     pub via_order: crate::protocol_compat::ViaOrder,
     pub pending_via_teleport_id: Option<i32>,
     pub outbound_packets_seen: u64,
+    /// Deferred setback requested by `run_prediction` (`Some(force_resync)`), executed AFTER
+    /// `flush_flags` so the newly sent setback teleport never causes `flush_flags` to drop the
+    /// very flag that triggered it!
+    pub pending_sim_setback: Option<bool>,
     pub flag_tracker: RollingVlTracker,
 
     pub tx: TransactionTracker,
@@ -216,6 +220,7 @@ impl GrimPlayer {
             via_order: crate::protocol_compat::ViaOrder::Native,
             pending_via_teleport_id: None,
             outbound_packets_seen: 0,
+            pending_sim_setback: None,
             flag_tracker: RollingVlTracker::default(),
             tx: TransactionTracker::new(),
             latency: LatencyQueue::default(),

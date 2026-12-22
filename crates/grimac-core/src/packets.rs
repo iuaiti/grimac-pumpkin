@@ -968,6 +968,11 @@ pub fn handle_inbound_for_version(
         flag_cfg,
         effects,
     );
+    if let Some(force_resync) = gp.pending_sim_setback.take()
+        && !gp.enforcement_punished
+    {
+        gp.execute_setback(!force_resync, force_resync, base_cd, effects);
+    }
     out
 }
 
@@ -1429,9 +1434,9 @@ fn run_prediction(
     );
     if !in_settle {
         if outcome.trigger_force_resync {
-            gp.execute_setback(true, true, po.setback_cooldown_ms, effects);
+            gp.pending_sim_setback = Some(true);
         } else if outcome.trigger_non_sim_setback || sim_sb || vel_sb || elytra_sb {
-            gp.execute_setback(true, false, po.setback_cooldown_ms, effects);
+            gp.pending_sim_setback = Some(gp.pending_sim_setback.unwrap_or(false));
         }
     }
 }
