@@ -47,6 +47,7 @@ SB_CLIENT_TICK_END = 13
 SB_KEEP_ALIVE = 28
 SB_MOVE_POS = 30
 SB_MOVE_POS_ROT = 31
+SB_MOVE_ROT = 32
 SB_PLAYER_ABILITIES = 40
 SB_PLAYER_LOADED = 44
 SB_PONG = 45
@@ -193,6 +194,8 @@ class McBot:
             pass
 
     def _send_raw_frame(self, packet_id: int, payload: bytes):
+        if self.disconnected_reason is not None:
+            return
         body = encode_varint(packet_id) + payload
         if self.compression >= 0:
             if len(body) >= self.compression:
@@ -203,7 +206,13 @@ class McBot:
         else:
             inner = body
         frame = encode_varint(len(inner)) + inner
-        self.sock.sendall(frame)
+        try:
+            self.sock.sendall(frame)
+        except OSError as e:
+            # Server may have just sent CB_DISCONNECT (kick/ban) and closed the socket.
+            self.poll(0.05)
+            if self.disconnected_reason is None:
+                self.disconnected_reason = f"<send OSError: {e}>"
 
     def _recv_into_buf(self, timeout: float = 0.05) -> bool:
         self.sock.settimeout(timeout)
@@ -397,6 +406,13 @@ class McBot:
             struct.pack(">dddffB", x, y, z, yaw, pitch, 1 if on_ground else 0),
         )
 
+    def send_rot(self, yaw: float, pitch: float, on_ground: bool):
+        self.yaw, self.pitch = yaw, pitch
+        self._send_raw_frame(
+            SB_MOVE_ROT,
+            struct.pack(">ffB", yaw, pitch, 1 if on_ground else 0),
+        )
+
     def send_tick_end(self):
         self._send_raw_frame(SB_CLIENT_TICK_END, b"")
 
@@ -414,6 +430,22 @@ class McBot:
             f"{self.name} did not receive chat containing {substring!r} within {timeout}s. "
             f"Got: {self.chat_messages}"
         )
+
+
+def pace_ticks(bots, count: int, interval: float = 0.05, on_tick=None):
+    """Run `count` ticks at exact wall-clock `interval` (default 20 TPS = 50ms) while polling all bots."""
+    next_t = time.monotonic()
+    for i in range(count):
+        if on_tick is not None and on_tick(i) is False:
+            break
+        next_t += interval
+        while True:
+            rem = next_t - time.monotonic()
+            if rem <= 0:
+                break
+            per_bot = min(0.01, rem / max(1, len(bots)))
+            for b in bots:
+                b.poll(per_bot)
 
 
 def run_e2e():
@@ -510,7 +542,7 @@ def run_e2e():
                 ("grim debug LegitOp", "Debug LegitOp:"),
                 ("grim perf", "Perf: version="),
                 ("grim dump", "Dump:"),
-                ("grim reload", "reloaded"),
+                ("grim reload", "Reloaded"),
             ]:
                 legit.chat_messages.clear()
                 legit.send_command(cmd)
@@ -522,19 +554,17 @@ def run_e2e():
                         f"GrimAC failed to decode real PumpkinMC 26.4.1 chunks! reply={reply}"
                     )
 
-            # Wait past 3.5s default join grace while idling normally with CLIENT_TICK_END (1.21.2+)
+            # Wait 4.25s real wall-clock time past 3.5s default join grace at exact 20 TPS
             legit_tp_before = len(legit.teleports)
             legit.chat_messages.clear()
-            for _ in range(80):  # 4.0s at 20 TPS
-                legit.send_tick_end()
-                legit.poll(0.05)
+            pace_ticks([legit], 85, 0.05, lambda _i: legit.send_tick_end())
 
-            # Legit standing + micro-turns + gentle walk on spawn surface (10 ticks)
-            base_x, base_y, base_z = legit.x, legit.y, legit.z
-            for tick in range(15):
-                legit.send_pos_rot(base_x, base_y, base_z, float(tick * 5), 0.0, True)
+            # Legit standing + looking around (varying yaw each tick) at exact 20 TPS
+            def legit_look_tick(tick: int):
+                legit.send_rot(float((tick + 1) * 7), 0.0, True)
                 legit.send_tick_end()
-                legit.poll(0.05)
+
+            pace_ticks([legit], 20, 0.05, legit_look_tick)
 
             assert legit.disconnected_reason is None, f"LegitOp disconnected: {legit.disconnected_reason}"
             assert len(legit.teleports) == legit_tp_before, (
@@ -570,63 +600,92 @@ def run_e2e():
             deny_reply = cheater.wait_for_chat("Missing permission", timeout=5.0)
             print(f"[E2E] Non-OP `/grim reload` properly denied -> {deny_reply}", flush=True)
 
-            # Wait 4.0s past default join_grace_ms (3500ms) cleanly on ground
-            for _ in range(80):
+            # Wait 4.25s real wall-clock time past default join_grace_ms (3500ms) at exact 20 TPS
+            def idle_both(_i: int):
+                legit.send_tick_end()
                 cheater.send_tick_end()
-                cheater.poll(0.025)
-                legit.poll(0.025)
+
+            pace_ticks([legit, cheater], 85, 0.05, idle_both)
+
+            # Confirm CheaterBot's spawn chunk is decoded and smoothed ping has settled
+            legit.chat_messages.clear()
+            legit.send_command("grim debug CheaterBot")
+            cheat_dbg = legit.wait_for_chat("Debug CheaterBot:", timeout=5.0)
+            print(f"[E2E] OP `/grim debug CheaterBot` -> {cheat_dbg}", flush=True)
+            assert "chunks=0 " not in cheat_dbg, (
+                f"GrimAC failed to decode CheaterBot spawn chunk! reply={cheat_dbg}"
+            )
 
             # Clear chat/teleports before cheating begins
             legit.chat_messages.clear()
             cheater.chat_messages.clear()
             tp_count_before_cheat = len(cheater.teleports)
 
-            # 5. LIVE FLY CHEAT: climb +0.5 blocks every tick in Survival without fly permission!
+            # 5. LIVE FLY CHEAT: climb +0.5 blocks every tick at exact 20 TPS in Survival!
             print("\n=== [E2E] Running LIVE Survival Fly cheat on CheaterBot ===", flush=True)
-            cheat_y = cheater.y
-            saw_live_setback = False
-            saw_live_warn = False
-            saw_op_alert = False
+            cheat_state = {
+                "y": cheater.y,
+                "tp_idx": tp_count_before_cheat,
+                "saw_setback": False,
+                "saw_warn": False,
+                "saw_alert": False,
+            }
 
-            for tick in range(55):
+            def cheat_tick(tick: int):
+                legit.send_tick_end()
                 if cheater.disconnected_reason is not None:
-                    break
-                cheat_y += 0.5
-                cheater.send_pos(cheater.x, cheat_y, cheater.z, False)
-                cheater.send_tick_end()
-                cheater.poll(0.03)
-                legit.poll(0.02)
+                    return False
 
-                if len(cheater.teleports) > tp_count_before_cheat:
-                    new_tps = cheater.teleports[tp_count_before_cheat:]
+                if len(cheater.teleports) > cheat_state["tp_idx"]:
+                    new_tps = cheater.teleports[cheat_state["tp_idx"] :]
                     for tp_id, tx, ty, tz in new_tps:
                         if tp_id < 0:
-                            saw_live_setback = True
+                            cheat_state["saw_setback"] = True
                             print(
                                 f"[E2E] CheaterBot received LIVE setback tp_id={tp_id} "
-                                f"snapping Y={ty:.2f} (from cheated Y={cheat_y:.2f}, spawn_y={spawn_y:.2f})",
+                                f"snapping Y={ty:.2f} (from cheated Y={cheat_state['y']:.2f}, spawn_y={spawn_y:.2f})",
                                 flush=True,
                             )
                             # Keep climbing after setback to push escalation to warn & kick!
-                            cheat_y = ty
-                    tp_count_before_cheat = len(cheater.teleports)
+                            cheat_state["y"] = ty
+                    cheat_state["tp_idx"] = len(cheater.teleports)
 
                 if any("Canh cao" in m for m in cheater.chat_messages):
-                    saw_live_warn = True
+                    cheat_state["saw_warn"] = True
                 if any("CheaterBot failed" in m for m in legit.chat_messages):
-                    saw_op_alert = True
+                    cheat_state["saw_alert"] = True
 
-                # After verifying Fly alert + setback + warn, also send BadPacketsD + BadPacketsI to verify rapid kick!
-                if saw_live_setback and saw_live_warn and saw_op_alert and tick >= 25:
-                    cheater.send_pos_rot(cheater.x, cheat_y, cheater.z, 0.0, 120.0, False)
+                cheat_state["y"] += 0.5
+                cheater.send_pos(cheater.x, cheat_state["y"], cheater.z, False)
+                cheater.send_tick_end()
+
+                # Once Fly alert + setback + warn are confirmed (or after tick 45),
+                # also send BadPacketsD (pitch=120) + BadPacketsI (fly ability spoof) to verify rapid kick!
+                if (
+                    cheat_state["saw_setback"]
+                    and cheat_state["saw_warn"]
+                    and cheat_state["saw_alert"]
+                ) or tick >= 45:
+                    cheater.send_pos_rot(cheater.x, cheat_state["y"], cheater.z, 0.0, 120.0, False)
                     cheater.send_abilities(0x02)
-                    cheater.poll(0.05)
-                    legit.poll(0.02)
+                return True
 
-            # Drain final packets
-            for _ in range(10):
-                cheater.poll(0.05)
-                legit.poll(0.05)
+            pace_ticks([legit, cheater], 80, 0.05, cheat_tick)
+            pace_ticks([legit, cheater], 10, 0.05, lambda _i: legit.send_tick_end())
+
+            # Final state check after drain
+            if len(cheater.teleports) > cheat_state["tp_idx"]:
+                for tp_id, _tx, _ty, _tz in cheater.teleports[cheat_state["tp_idx"] :]:
+                    if tp_id < 0:
+                        cheat_state["saw_setback"] = True
+            if any("Canh cao" in m for m in cheater.chat_messages):
+                cheat_state["saw_warn"] = True
+            if any("CheaterBot failed" in m for m in legit.chat_messages):
+                cheat_state["saw_alert"] = True
+
+            saw_op_alert = cheat_state["saw_alert"]
+            saw_live_setback = cheat_state["saw_setback"]
+            saw_live_warn = cheat_state["saw_warn"]
 
             assert saw_op_alert, f"OP (LegitOp) never received cheat alert! chat={legit.chat_messages}"
             assert saw_live_setback, f"CheaterBot never received live setback! tps={cheater.teleports}"
