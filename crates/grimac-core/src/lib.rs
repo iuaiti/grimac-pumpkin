@@ -20,6 +20,7 @@ pub mod packets;
 pub mod player;
 pub mod prediction;
 pub mod protocol_compat;
+pub mod protocol_tables;
 pub mod punishment;
 pub mod setback;
 pub mod world;

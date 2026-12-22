@@ -1,6 +1,7 @@
 //! Comprehensive dual-scenario (Legit vs Cheat) packet-level E2E test suite
-//! covering native Java `26.4.1` AND `1.21.11` via PumpkinVia (in BOTH load orders:
-//! `GrimBeforeVia` and `ViaBeforeGrim`).
+//! covering native Java `26.4` / `26.4.1` AND **all 9 PumpkinVia versions**
+//! (`1.21.4`, `1.21.5`, `1.21.6`, `1.21.7`, `1.21.9`, `1.21.11`, `26.1`, `26.2`, `26.3`)
+//! in BOTH plugin load orders (`GrimBeforeVia` and `ViaBeforeGrim`).
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -8,14 +9,23 @@ use std::sync::atomic::Ordering;
 use grimac_core::config::GrimConfig;
 use grimac_core::flag_config::FlagConfig;
 use grimac_core::math::Vec3d;
-use grimac_core::outbound::{decode_chunk_column, decode_chunk_column_versioned};
+use grimac_core::outbound::{
+    decode_chunk_column, decode_chunk_column_versioned, decode_entity_metadata_flags_versioned,
+    decode_entity_pos_delta_versioned, decode_entity_position_sync_versioned,
+    decode_explode_versioned,
+};
 use grimac_core::packets::{
     handle_inbound_for_version, handle_outbound_for_version,
     is_watched_inbound_packet_for_version, is_watched_outbound_packet_for_version,
 };
-use grimac_core::protocol_compat::{ViaOrder, remap_cb_from_host, remap_sb_to_host};
+use grimac_core::protocol_compat::{
+    ALL_VIA_VERSIONS, ViaOrder, detect_outbound_via_order, remap_attribute_to_host,
+    remap_block_state_to_host, remap_cb_from_host, remap_entity_type_to_host,
+    remap_sb_from_host, remap_sb_to_host,
+};
 use grimac_core::{GrimRuntime, SideEffect};
 use pumpkin_data::Block;
+use pumpkin_data::attributes::Attributes;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
@@ -26,12 +36,13 @@ use pumpkin_protocol::java::client::play::{
 };
 use pumpkin_protocol::java::server::play::{
     Action as PlayerCmdAction, SAttack, SConfirmTeleport, SInteract, SPlayPong, SPlayerAbilities,
-    SPlayerCommand, SPlayerInput, SPlayerPosition, SPlayerPositionRotation, SSetPlayerGround,
-    SUseItem,
+    SPlayerAction, SPlayerCommand, SPlayerInput, SPlayerPosition, SPlayerPositionRotation,
+    SSetPlayerGround, SSwingArm, SUseItem,
 };
 use pumpkin_protocol::ser::{NetworkReadExt, NetworkWriteExt};
 use pumpkin_protocol::{ClientPacket, VarInt};
 use pumpkin_util::GameMode;
+use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::version::JavaMinecraftVersion;
 use uuid::Uuid;
@@ -1186,4 +1197,465 @@ fn idle_pause_with_tick_end_does_not_bypass_fly_detection() {
         "Idle pause with CLIENT_TICK_END must not activate lag_spike_grace_ticks"
     );
     assert!(saw_sim, "Fly right after standing idle must be caught immediately");
+}
+
+// ============================================================================
+// TEST 8: ALL 9 PumpkinVia versions (1.21.4..=26.3) packet + registry tables
+// ============================================================================
+#[test]
+fn all_pumpkinvia_versions_registry_and_packet_remaps_1_21_4_to_26_3() {
+    // Exact PumpkinVia downgraded IDs across 1.21.4..=26.3 for real 26.4.1 constants.
+    let slime_host = Block::SLIME_BLOCK.default_state.id.as_u16();
+    let slime_client: [u16; 9] = [11243, 11253, 11253, 11253, 12330, 12330, 12532, 12532, 14379];
+    let player_host = i32::from(EntityType::PLAYER.id);
+    let player_client: [i32; 9] = [147, 148, 149, 149, 151, 155, 155, 156, 159];
+    let move_speed_host = i32::from(Attributes::MOVEMENT_SPEED.id);
+    let move_speed_client: [i32; 9] = [21, 21, 22, 22, 22, 22, 22, 26, 26];
+
+    for (idx, ver) in ALL_VIA_VERSIONS.into_iter().enumerate() {
+        // 1. Registry o2n remaps (ViaBeforeGrim fidelity)
+        assert_eq!(
+            remap_block_state_to_host(ver, slime_client[idx]),
+            slime_host,
+            "slime_block o2n mismatch on {ver:?}"
+        );
+        assert_eq!(
+            remap_entity_type_to_host(ver, player_client[idx]),
+            player_host,
+            "player entity o2n mismatch on {ver:?}"
+        );
+        assert_eq!(
+            remap_attribute_to_host(ver, move_speed_client[idx]),
+            move_speed_host,
+            "movement_speed attr o2n mismatch on {ver:?}"
+        );
+
+        // 2. Outbound ViaOrder auto-detection works for EVERY version (incl. 26.3!)
+        //    both on first LOGIN packet AND via fixed-size PING (4B) / ABILITIES (9B) fallback.
+        let login_cli = remap_cb_from_host(ver, clientbound::play::LOGIN.0);
+        assert!(login_cli.is_some(), "LOGIN missing on {ver:?}");
+        let login_cli = login_cli.unwrap_or(-1);
+        assert_eq!(
+            detect_outbound_via_order(ver, clientbound::play::LOGIN.0, 64, true),
+            ViaOrder::GrimBeforeVia,
+            "LOGIN GrimBeforeVia detection failed on {ver:?}"
+        );
+        assert_eq!(
+            detect_outbound_via_order(ver, login_cli, 64, true),
+            ViaOrder::ViaBeforeGrim,
+            "LOGIN ViaBeforeGrim detection failed on {ver:?}"
+        );
+        let ping_cli = remap_cb_from_host(ver, clientbound::play::PING.0).unwrap_or(-1);
+        assert_eq!(
+            detect_outbound_via_order(ver, clientbound::play::PING.0, 4, false),
+            ViaOrder::GrimBeforeVia,
+            "PING fallback GrimBeforeVia failed on {ver:?}"
+        );
+        assert_eq!(
+            detect_outbound_via_order(ver, ping_cli, 4, false),
+            ViaOrder::ViaBeforeGrim,
+            "PING fallback ViaBeforeGrim failed on {ver:?}"
+        );
+
+        // 3. Every critical watched SB/CB packet maps cleanly on all 9 versions.
+        for host_cb in [
+            clientbound::play::LOGIN.0,
+            clientbound::play::PING.0,
+            clientbound::play::PLAYER_POSITION.0,
+            clientbound::play::PLAYER_ABILITIES.0,
+            clientbound::play::LEVEL_CHUNK_WITH_LIGHT.0,
+            clientbound::play::BLOCK_UPDATE.0,
+            clientbound::play::EXPLODE.0,
+            clientbound::play::ADD_ENTITY.0,
+            clientbound::play::SET_ENTITY_MOTION.0,
+        ] {
+            let cli = remap_cb_from_host(ver, host_cb);
+            assert!(cli.is_some(), "host CB {host_cb} unmapped on {ver:?}");
+            assert!(
+                is_watched_outbound_packet_for_version(ver, cli.unwrap_or(-1)),
+                "client CB for host {host_cb} not watched on {ver:?}"
+            );
+        }
+        for host_sb in [
+            serverbound::play::ACCEPT_TELEPORTATION.0,
+            serverbound::play::MOVE_PLAYER_POS.0,
+            serverbound::play::MOVE_PLAYER_POS_ROT.0,
+            serverbound::play::MOVE_PLAYER_ROT.0,
+            serverbound::play::CLIENT_TICK_END.0,
+            serverbound::play::PONG.0,
+            serverbound::play::INTERACT.0,
+            serverbound::play::PLAYER_ACTION.0,
+            serverbound::play::PLAYER_COMMAND.0,
+            serverbound::play::SWING.0,
+        ] {
+            let cli = remap_sb_from_host(ver, host_sb);
+            assert!(cli.is_some(), "host SB {host_sb} unmapped on {ver:?}");
+            assert!(
+                is_watched_inbound_packet_for_version(ver, cli.unwrap_or(-1)),
+                "client SB for host {host_sb} not watched on {ver:?}"
+            );
+        }
+    }
+}
+
+// ============================================================================
+// TEST 9: ALL 9 PumpkinVia versions (1.21.4..=26.3) x BOTH load orders + 26.4:
+//         Chunk + block-state o2n remap + Legit (0 flags) + Fly cheat (caught!)
+// ============================================================================
+#[test]
+fn all_9_pumpkinvia_versions_x_both_load_orders_legit_and_fly_cheat() {
+    let slime_client: [u16; 9] = [11243, 11253, 11253, 11253, 12330, 12330, 12532, 12532, 14379];
+    let slime_host = Block::SLIME_BLOCK.default_state.id.as_u16();
+
+    let mut cases: Vec<(JavaMinecraftVersion, ViaOrder, u16)> = Vec::new();
+    for (idx, ver) in ALL_VIA_VERSIONS.into_iter().enumerate() {
+        cases.push((ver, ViaOrder::GrimBeforeVia, slime_host));
+        cases.push((ver, ViaOrder::ViaBeforeGrim, slime_client[idx]));
+    }
+    cases.push((JavaMinecraftVersion::V_26_4, ViaOrder::Native, slime_host));
+
+    for (ver, order, wire_slime_id) in cases {
+        let mut h = SessionHarness::new(
+            &format!("matrix_{ver:?}_{order:?}"),
+            "MatrixPlayer",
+            ver,
+            order,
+            false,
+            None,
+            |_| {},
+        );
+
+        // 1. Verify ViaOrder locked accurately on EVERY version (1.21.4..=26.4)
+        assert_eq!(
+            h.rt.players.get(&h.uuid).map(|p| p.via_order),
+            Some(order),
+            "ViaOrder auto-detection mismatch on ({ver:?}, {order:?})"
+        );
+
+        // 2. Verify BLOCK_UPDATE remaps client-version slime_block back to exact 26.4.1 slime_block!
+        let mut bu = Vec::new();
+        assert!(bu.write_block_pos(&BlockPos::new(12, 64, 8), &h.outbound_wire_version()).is_ok());
+        assert!(bu.write_var_int(&VarInt(i32::from(wire_slime_id))).is_ok());
+        h.send_outbound(clientbound::play::BLOCK_UPDATE.0, &bu);
+        h.ack_all_pings();
+        assert_eq!(
+            h.rt.players.get(&h.uuid).map(|p| p.world.get_block(8, 63, 8).name),
+            Some("stone"),
+            "chunk floor must decode to stone on ({ver:?}, {order:?})"
+        );
+        assert_eq!(
+            h.rt.players.get(&h.uuid).map(|p| p.world.get_block(12, 64, 8).name),
+            Some("slime_block"),
+            "BLOCK_UPDATE must o2n-remap to slime_block on ({ver:?}, {order:?})"
+        );
+
+        // 3. Legit high-ping (210ms) walking on stone -> 0 flags, 0 setbacks!
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.tx.smoothed_ping_nanos.store(210_000_000, Ordering::Relaxed);
+            gp.tx.ping_jitter_nanos.store(25_000_000, Ordering::Relaxed);
+            gp.checks.timer.reset_for_teleport();
+        }
+        let mut z = 8.5_f64;
+        let mut vz = 0.0_f64;
+        h.send_input(true, false, false);
+        for tick in 0..6 {
+            vz += 0.1_f64 * 0.98_f32 as f64;
+            z += vz;
+            let (_, fx) = if tick == 0 {
+                h.send_pos_rot(8.5, 64.0, z, 0.0, 0.0, true)
+            } else {
+                h.send_pos_ground(8.5, 64.0, z, true)
+            };
+            let _ = h.send_tick_end();
+            assert!(
+                !fx.iter().any(|e| matches!(e, SideEffect::BroadcastAlert { .. } | SideEffect::WarnPlayer { .. })),
+                "Legit walk falsely flagged on ({ver:?}, {order:?}): {fx:?}"
+            );
+            vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
+        }
+        h.send_input(false, false, false);
+        assert_eq!(
+            h.rt.players.get(&h.uuid).map_or(999, |p| p.flag_tracker.global_vl()),
+            0,
+            "Legit walk left non-zero VL on ({ver:?}, {order:?})"
+        );
+
+        // 4. Survival Fly cheat (y += 0.5/tick) -> caught with alert + ground-snapping setback!
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.tx.smoothed_ping_nanos.store(40_000_000, Ordering::Relaxed);
+            gp.tx.ping_jitter_nanos.store(5_000_000, Ordering::Relaxed);
+            gp.checks.timer.reset_for_teleport();
+        }
+        let mut y = 64.0_f64;
+        let mut saw_alert = false;
+        let mut saw_setback = false;
+        for _ in 0..10 {
+            y += 0.5;
+            let (_, fx) = h.send_pos_ground(8.5, y, z, false);
+            let _ = h.send_tick_end();
+            for e in &fx {
+                if let SideEffect::BroadcastAlert { message, .. } = e
+                    && message.contains("Simulation")
+                {
+                    saw_alert = true;
+                }
+                if let SideEffect::SendRawPacket { packet_id, payload, .. } = e
+                    && *packet_id == clientbound::play::PLAYER_POSITION.0
+                    && let Some((tp_id, sp)) = decode_setback_pos(payload)
+                    && tp_id < 0
+                    && sp.y < y - 0.5
+                {
+                    saw_setback = true;
+                }
+            }
+            if saw_alert && saw_setback {
+                break;
+            }
+        }
+        assert!(saw_alert, "Fly alert missed on ({ver:?}, {order:?})");
+        assert!(saw_setback, "Fly ground setback missed on ({ver:?}, {order:?})");
+    }
+}
+
+// ============================================================================
+// TEST 10: ALL 9 PumpkinVia versions combat (ADD_ENTITY + SYNC + Reach),
+//          EXPLODE knockback (<=26.3), and 1.21.4..26.3 legacy inbound packets
+// ============================================================================
+#[test]
+fn all_9_pumpkinvia_versions_combat_explode_and_legacy_packets() {
+    let player_client: [i32; 9] = [147, 148, 149, 149, 151, 155, 155, 156, 159];
+
+    for (idx, ver) in ALL_VIA_VERSIONS.into_iter().enumerate() {
+        // --- Part A: ViaBeforeGrim outbound ADD_ENTITY (o2n entity ID + legacy i16 vs LpVec3),
+        //     ENTITY_POSITION_SYNC, MOVE_ENTITY_POS, EXPLODE knockback, SET_ENTITY_DATA ---
+        let mut h = SessionHarness::new(
+            &format!("vbg_proto_{ver:?}"),
+            "ProtoBot",
+            ver,
+            ViaOrder::ViaBeforeGrim,
+            false,
+            None,
+            |_| {},
+        );
+
+        // Encode version-accurate ADD_ENTITY for a remote Player (entity 200) at (8.5, 64.0, 14.5)
+        let mut add_buf = Vec::new();
+        assert!(add_buf.write_var_int(&VarInt(200)).is_ok());
+        assert!(add_buf.write_uuid(&Uuid::from_u128(200)).is_ok());
+        assert!(add_buf.write_var_int(&VarInt(player_client[idx])).is_ok());
+        assert!(add_buf.write_f64_be(8.5).is_ok());
+        assert!(add_buf.write_f64_be(64.0).is_ok());
+        assert!(add_buf.write_f64_be(14.5).is_ok());
+        if ver >= JavaMinecraftVersion::V_1_21_9 {
+            assert!(add_buf.write_u8(0).is_ok()); // LpVector3d zero
+            assert!(add_buf.write_u8(0).is_ok()); // pitch
+            assert!(add_buf.write_u8(0).is_ok()); // yaw
+            assert!(add_buf.write_u8(0).is_ok()); // head_yaw
+            assert!(add_buf.write_var_int(&VarInt(0)).is_ok()); // data
+        } else {
+            assert!(add_buf.write_u8(0).is_ok()); // pitch
+            assert!(add_buf.write_u8(0).is_ok()); // yaw
+            assert!(add_buf.write_u8(0).is_ok()); // head_yaw
+            assert!(add_buf.write_var_int(&VarInt(0)).is_ok()); // data
+            assert!(add_buf.write_i16_be(0).is_ok()); // vx
+            assert!(add_buf.write_i16_be(0).is_ok()); // vy
+            assert!(add_buf.write_i16_be(0).is_ok()); // vz
+        }
+        h.send_outbound(clientbound::play::ADD_ENTITY.0, &add_buf);
+        h.ack_all_pings();
+
+        // Confirm entity 200 was remapped to real 26.4.1 EntityKind::Player (width=0.6, height=1.8)!
+        assert!(
+            h.rt.players
+                .get(&h.uuid)
+                .and_then(|p| p.entities.entity_map.get(&200))
+                .is_some_and(|e| e.kind == grimac_core::entities::EntityKind::Player),
+            "ADD_ENTITY player o2n classification failed on {ver:?}"
+        );
+
+        // Version-accurate ENTITY_POSITION_SYNC decoding
+        let mut sync_buf = Vec::new();
+        assert!(sync_buf.write_var_int(&VarInt(200)).is_ok());
+        if ver <= JavaMinecraftVersion::V_26_2 {
+            assert!(sync_buf.write_f64_be(8.5).is_ok());
+            assert!(sync_buf.write_f64_be(64.0).is_ok());
+            assert!(sync_buf.write_f64_be(14.5).is_ok());
+            assert!(sync_buf.write_f64_be(0.0).is_ok());
+            assert!(sync_buf.write_f64_be(0.0).is_ok());
+            assert!(sync_buf.write_f64_be(0.0).is_ok());
+            assert!(sync_buf.write_f32_be(0.0).is_ok());
+            assert!(sync_buf.write_f32_be(0.0).is_ok());
+            assert!(sync_buf.write_bool(true).is_ok());
+        } else {
+            // 26.3: path_type=0, x, y, z, yaw, pitch, on_ground (no head_yaw!)
+            assert!(sync_buf.write_var_int(&VarInt(0)).is_ok());
+            assert!(sync_buf.write_f64_be(8.5).is_ok());
+            assert!(sync_buf.write_f64_be(64.0).is_ok());
+            assert!(sync_buf.write_f64_be(14.5).is_ok());
+            assert!(sync_buf.write_f32_be(0.0).is_ok());
+            assert!(sync_buf.write_f32_be(0.0).is_ok());
+            assert!(sync_buf.write_bool(true).is_ok());
+        }
+        assert!(
+            decode_entity_position_sync_versioned(&mut sync_buf.as_slice(), ver)
+                .is_some_and(|s| s.entity_id == 200 && (s.pos.z - 14.5).abs() < 1e-6),
+            "ENTITY_POSITION_SYNC decode failed on {ver:?}"
+        );
+
+        // Version-accurate MOVE_ENTITY_POS (including 26.3 stepped path with 1 step!)
+        let mut mv_buf = Vec::new();
+        assert!(mv_buf.write_var_int(&VarInt(200)).is_ok());
+        if ver >= JavaMinecraftVersion::V_26_3 {
+            // props: on_ground=1 | (steps=1 << 1) = 3; no start_imm on 26.3; delay=1, dx=4096, dy=0, dz=0
+            assert!(mv_buf.write_var_int(&VarInt(3)).is_ok());
+            assert!(mv_buf.write_var_int(&VarInt(1)).is_ok());
+            assert!(mv_buf.write_i16_be(4096).is_ok());
+            assert!(mv_buf.write_i16_be(0).is_ok());
+            assert!(mv_buf.write_i16_be(0).is_ok());
+        } else {
+            assert!(mv_buf.write_i16_be(4096).is_ok());
+            assert!(mv_buf.write_i16_be(0).is_ok());
+            assert!(mv_buf.write_i16_be(0).is_ok());
+            assert!(mv_buf.write_bool(true).is_ok());
+        }
+        assert!(
+            decode_entity_pos_delta_versioned(&mut mv_buf.as_slice(), false, ver)
+                .is_some_and(|m| m.entity_id == 200 && (m.dx - 1.0).abs() < 1e-6 && m.on_ground),
+            "MOVE_ENTITY_POS decode failed on {ver:?}"
+        );
+
+        // Version-accurate EXPLODE knockback (<= 26.3 carries optional knockback inside EXPLODE!)
+        let mut exp_buf = Vec::new();
+        assert!(exp_buf.write_f64_be(8.5).is_ok());
+        assert!(exp_buf.write_f64_be(64.0).is_ok());
+        assert!(exp_buf.write_f64_be(8.5).is_ok());
+        if ver >= JavaMinecraftVersion::V_1_21_9 {
+            assert!(exp_buf.write_f32_be(4.0).is_ok());
+            assert!(exp_buf.write_i32_be(12).is_ok());
+        }
+        assert!(exp_buf.write_bool(true).is_ok());
+        assert!(exp_buf.write_f64_be(0.5).is_ok());
+        assert!(exp_buf.write_f64_be(0.8).is_ok());
+        assert!(exp_buf.write_f64_be(-0.3).is_ok());
+        let decoded_exp = decode_explode_versioned(&mut exp_buf.as_slice(), ver);
+        assert!(
+            decoded_exp.is_some_and(|e| e.knockback.is_some_and(|k| (k.y - 0.8).abs() < 1e-6)),
+            "EXPLODE knockback decode failed on {ver:?}"
+        );
+        h.send_outbound(clientbound::play::EXPLODE.0, &exp_buf);
+        assert!(
+            h.rt.players.get(&h.uuid).is_some_and(|p| !p.checks.velocity.exp_first_bread_map.is_empty()),
+            "EXPLODE knockback was not queued into velocity tracker on {ver:?}"
+        );
+
+        // --- Part B: GrimBeforeVia raw inbound combat + action + swing + container click ---
+        let mut g = SessionHarness::new(
+            &format!("gbv_proto_{ver:?}"),
+            "GbvBot",
+            ver,
+            ViaOrder::GrimBeforeVia,
+            false,
+            None,
+            |_| {},
+        );
+        let spawn = CSpawnEntity::new(
+            VarInt(200),
+            Uuid::from_u128(200),
+            VarInt(i32::from(EntityType::PLAYER.id)),
+            Vector3::new(8.5, 64.0, 14.5),
+            0.0,
+            0.0,
+            0.0,
+            VarInt(0),
+            Vector3::new(0.0, 0.0, 0.0),
+        );
+        g.send_outbound(clientbound::play::ADD_ENTITY.0, &enc(&spawn, V2641));
+        g.ack_all_pings();
+        let _ = g.send_pos_rot(8.5, 64.0, 8.5, 0.0, 0.0, true);
+        let _ = g.send_tick_end();
+
+        // 1. 6.0-block Reach must be caught on ALL 9 versions (SInteract <=1.21.11, SAttack 26.1..26.3)!
+        let mut saw_reach = false;
+        for _ in 0..3 {
+            let (cancelled, fx) = if ver >= JavaMinecraftVersion::V_26_1 {
+                let atk = SAttack { entity_id: VarInt(200) };
+                g.send_inbound_raw(serverbound::play::ATTACK.0, &enc(&atk, ver))
+            } else {
+                let atk = SInteract {
+                    entity_id: VarInt(200),
+                    r#type: VarInt(1),
+                    target_position: None,
+                    hand: None,
+                    sneaking: false,
+                };
+                g.send_inbound_raw(serverbound::play::INTERACT.0, &enc(&atk, ver))
+            };
+            let (_, fx2) = g.send_pos_rot(8.5, 64.0, 8.5, 0.0, 0.0, true);
+            let _ = g.send_tick_end();
+            if cancelled
+                || fx.iter().chain(&fx2).any(|e| {
+                    matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Reach"))
+                })
+            {
+                saw_reach = true;
+            }
+        }
+        assert!(saw_reach, "6.0-block Reach must be detected in GrimBeforeVia on {ver:?}");
+
+        // 2. PLAYER_ACTION ReleaseItemInUse clears item slow across 1.21.4..26.2 (wire 5) & 26.3 (wire 6)!
+        if let Some(gp) = g.rt.players.get_mut(&g.uuid) {
+            gp.packet_state.set_slowed_by_using_item(true);
+        }
+        let rel_pkt = SPlayerAction {
+            status: VarInt(5), // Pumpkin internal Status::ReleaseItemInUse = 5 -> write_packet_data maps to wire 5 (<=26.2) or 6 (26.3)!
+            position: BlockPos::new(0, 0, 0),
+            face: 0,
+            sequence: VarInt(0),
+        };
+        let _ = g.send_inbound_raw(serverbound::play::PLAYER_ACTION.0, &enc(&rel_pkt, ver));
+        assert!(
+            g.rt.players.get(&g.uuid).is_some_and(|p| !p.packet_state.is_slowed_by_using_item()),
+            "PLAYER_ACTION ReleaseItemInUse failed to clear item slow on {ver:?}"
+        );
+
+        // 3. SWING (<=26.2 VarInt hand) / PUNCH (26.3 empty) decodes cleanly without false flag
+        let swing_pkt = SSwingArm { hand: VarInt(0) };
+        let (swing_cancel, _) =
+            g.send_inbound_raw(serverbound::play::SWING.0, &enc(&swing_pkt, ver));
+        assert!(!swing_cancel, "Legit SWING/PUNCH cancelled on {ver:?}");
+
+        // 4. CONTAINER_CLICK header decodes cleanly even with 1.21.4 non-hashed trailing bytes!
+        let mut click_buf = Vec::new();
+        assert!(click_buf.write_var_int(&VarInt(0)).is_ok()); // sync_id
+        assert!(click_buf.write_var_int(&VarInt(1)).is_ok()); // revision
+        assert!(click_buf.write_i16_be(9).is_ok()); // slot
+        assert!(click_buf.write_i8(0).is_ok()); // button
+        assert!(click_buf.write_var_int(&VarInt(0)).is_ok()); // mode = Pickup
+        assert!(click_buf.write_var_int(&VarInt(0)).is_ok()); // 0 changed slots
+        assert!(click_buf.write_var_int(&VarInt(0)).is_ok()); // empty 1.21.4 Slot (VarInt count=0)
+        let (click_cancel, _) =
+            g.send_inbound_raw(serverbound::play::CONTAINER_CLICK.0, &click_buf);
+        assert!(!click_cancel, "Legit CONTAINER_CLICK cancelled on {ver:?}");
+
+        // 5. SET_ENTITY_DATA with 1.21.4..1.21.7 legacy CompoundTag (type 16) followed by health (idx 9, float)
+        if ver <= JavaMinecraftVersion::V_1_21_7 {
+            let mut md = Vec::new();
+            assert!(md.write_var_int(&VarInt(100)).is_ok());
+            // idx 19: legacy shoulder parrot CompoundTag (type 16, empty nameless compound: 10, 0)
+            assert!(md.write_u8(19).is_ok());
+            assert!(md.write_var_int(&VarInt(16)).is_ok());
+            assert!(md.write_u8(10).is_ok());
+            assert!(md.write_u8(0).is_ok());
+            // idx 9: health float (type 3) = 15.0 -> proves decoder skipped CompoundTag 16 cleanly!
+            assert!(md.write_u8(9).is_ok());
+            assert!(md.write_var_int(&VarInt(3)).is_ok());
+            assert!(md.write_f32_be(15.0).is_ok());
+            assert!(md.write_u8(0xFF).is_ok());
+            let decoded_md = decode_entity_metadata_flags_versioned(&mut md.as_slice(), ver);
+            assert!(
+                decoded_md.is_some_and(|(eid, p)| eid == 100 && p.health == Some(15.0)),
+                "SET_ENTITY_DATA legacy CompoundTag(16) skip failed on {ver:?}"
+            );
+        }
+    }
 }

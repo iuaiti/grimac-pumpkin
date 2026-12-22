@@ -90,12 +90,13 @@ pub struct DecodedAttribute {
     pub modifiers: Vec<AttributeModifier>,
 }
 
-/// Decoded `EXPLODE` metadata (`26.4.1`; impulse arrives via `ADD_ENTITY_MOTION`).
+/// Decoded `EXPLODE` metadata (`1.21.4`..=`26.4.1`; `<= 26.3` also carries optional knockback impulse).
 #[derive(Debug, Clone, Copy)]
 pub struct DecodedExplode {
     pub center: Vec3d,
     pub radius: f32,
     pub block_count: i32,
+    pub knockback: Option<Vec3d>,
 }
 
 /// Decoded `INITIALIZE_BORDER` payload.
@@ -278,18 +279,26 @@ fn skip_unnamed_nbt(buf: &mut &[u8]) -> Option<()> {
     skip_nbt_payload(buf, tag_id, 0)
 }
 
-/// Decode a block `PalettedContainer` (4096 entries) for `1.21.4`..=`26.4.1`.
+/// Decode a block `PalettedContainer` (4096 entries) for `1.21.4`..=`26.4.1`,
+/// remapping pre-26.4 block state IDs back up to `26.4.1` host IDs.
 fn decode_block_section_palette_versioned(
     buf: &mut &[u8],
-    is_1_21_4: bool,
+    wire_version: JavaMinecraftVersion,
 ) -> Option<Box<[u16; 4096]>> {
+    let is_1_21_4 = wire_version <= JavaMinecraftVersion::V_1_21_4;
+    let needs_remap = !crate::protocol_compat::is_native_host_version(wire_version);
     let bits = buf.get_u8().ok()?;
     let mut blocks = Box::new([0_u16; 4096]);
     if bits == 0 {
-        let single = buf.get_var_int().ok()?.0 as u16;
+        let raw_single = buf.get_var_int().ok()?.0 as u16;
         if is_1_21_4 {
             let _long_len = buf.get_var_int().ok()?;
         }
+        let single = if needs_remap {
+            crate::protocol_compat::remap_block_state_to_host(wire_version, raw_single)
+        } else {
+            raw_single
+        };
         if single != 0 {
             blocks.fill(single);
         }
@@ -307,7 +316,13 @@ fn decode_block_section_palette_versioned(
         }
         let mut p = Vec::with_capacity(len as usize);
         for _ in 0..len {
-            p.push(buf.get_var_int().ok()?.0 as u16);
+            let raw_id = buf.get_var_int().ok()?.0 as u16;
+            let mapped = if needs_remap {
+                crate::protocol_compat::remap_block_state_to_host(wire_version, raw_id)
+            } else {
+                raw_id
+            };
+            p.push(mapped);
         }
         Some(p)
     } else {
@@ -344,6 +359,8 @@ fn decode_block_section_palette_versioned(
             let raw = (word >> (slot * bpe)) & mask;
             let state_id = if let Some(ref pal) = palette {
                 pal.get(raw as usize).copied().unwrap_or(0)
+            } else if needs_remap {
+                crate::protocol_compat::remap_block_state_to_host(wire_version, raw as u16)
             } else {
                 raw as u16
             };
@@ -454,7 +471,7 @@ pub fn decode_chunk_column_versioned(
         if has_liquid_count {
             let _liquid_count = section_buf.get_i16_be().ok()?;
         }
-        let blocks = decode_block_section_palette_versioned(&mut section_buf, is_1_21_4)?;
+        let blocks = decode_block_section_palette_versioned(&mut section_buf, wire_version)?;
         skip_biome_palette_versioned(&mut section_buf, biome_is_4096, is_1_21_4)?;
         if non_air_count <= 0 {
             sections.push(None);
@@ -477,7 +494,11 @@ pub fn decode_chunk_column(
 }
 
 /// Decode `SECTION_BLOCKS_UPDATE` (`26.4.1`) into world-space `(x, y, z, state_id)` updates.
-pub fn decode_section_blocks_update(buf: &mut &[u8]) -> Option<Vec<(i32, i32, i32, u16)>> {
+/// Decode `SECTION_BLOCKS_UPDATE` for `1.21.4`..=`26.4.1`, remapping pre-26.4 block states to host IDs.
+pub fn decode_section_blocks_update_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<Vec<(i32, i32, i32, u16)>> {
     let packed = buf.get_i64_be().ok()?;
     let sx = (packed >> 42) as i32;
     let sz = ((packed << 22) >> 42) as i32;
@@ -490,11 +511,17 @@ pub fn decode_section_blocks_update(buf: &mut &[u8]) -> Option<Vec<(i32, i32, i3
     let base_x = sx << 4;
     let base_y = sy << 4;
     let base_z = sz << 4;
+    let needs_remap = !crate::protocol_compat::is_native_host_version(wire_version);
 
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let entry = buf.get_var_long().ok()?.0 as u64;
-        let state_id = (entry >> 12) as u16;
+        let raw_state = (entry >> 12) as u16;
+        let state_id = if needs_remap {
+            crate::protocol_compat::remap_block_state_to_host(wire_version, raw_state)
+        } else {
+            raw_state
+        };
         let local = (entry & 0xFFF) as i32;
         let lx = (local >> 8) & 0xF;
         let lz = (local >> 4) & 0xF;
@@ -504,14 +531,21 @@ pub fn decode_section_blocks_update(buf: &mut &[u8]) -> Option<Vec<(i32, i32, i3
     Some(out)
 }
 
-/// Decode `ADD_ENTITY` for `1.21.4`..=`26.4.1`.
+/// Decode `SECTION_BLOCKS_UPDATE` (`26.4.1`) into world-space `(x, y, z, state_id)` updates.
+pub fn decode_section_blocks_update(buf: &mut &[u8]) -> Option<Vec<(i32, i32, i32, u16)>> {
+    decode_section_blocks_update_versioned(buf, VERSION)
+}
+
+/// Decode `ADD_ENTITY` for `1.21.4`..=`26.4.1`, remapping pre-26.4 entity type IDs to `26.4.1`.
 pub fn decode_spawn_entity_versioned(
     buf: &mut &[u8],
     wire_version: JavaMinecraftVersion,
 ) -> Option<DecodedSpawnEntity> {
     let entity_id = buf.get_var_int().ok()?.0;
     let uuid = buf.get_uuid().ok()?;
-    let entity_type_id = buf.get_var_int().ok()?.0;
+    let raw_entity_type_id = buf.get_var_int().ok()?.0;
+    let entity_type_id =
+        crate::protocol_compat::remap_entity_type_to_host(wire_version, raw_entity_type_id);
     let x = buf.get_f64_be().ok()?;
     let y = buf.get_f64_be().ok()?;
     let z = buf.get_f64_be().ok()?;
@@ -553,7 +587,7 @@ pub fn decode_spawn_entity(buf: &mut &[u8]) -> Option<DecodedSpawnEntity> {
     decode_spawn_entity_versioned(buf, VERSION)
 }
 
-/// Decode `MOVE_ENTITY_POS` / `MOVE_ENTITY_POS_ROT` across `1.21.4`..=`26.4.1`.
+/// Decode `MOVE_ENTITY_POS` / `MOVE_ENTITY_POS_ROT` across `1.21.4`..=`26.4.1` (including `26.3+` stepped paths).
 pub fn decode_entity_pos_delta_versioned(
     buf: &mut &[u8],
     has_rot: bool,
@@ -563,10 +597,33 @@ pub fn decode_entity_pos_delta_versioned(
     if wire_version >= JavaMinecraftVersion::V_26_3 {
         let props = buf.get_var_int().ok()?.0;
         let on_ground = (props & 1) != 0;
-        let steps = props >> 1;
-        let dx = f64::from(buf.get_i16_be().ok()?) / 4096.0;
-        let dy = f64::from(buf.get_i16_be().ok()?) / 4096.0;
-        let dz = f64::from(buf.get_i16_be().ok()?) / 4096.0;
+        let steps = ((props as u32) >> 1) as i32;
+        let (dx, dy, dz) = if steps > 0 {
+            if steps > 128 {
+                return None;
+            }
+            if wire_version >= JavaMinecraftVersion::V_26_4 {
+                let _start_imm = buf.get_bool().ok()?;
+            }
+            let (mut ax, mut ay, mut az) = (0_i32, 0_i32, 0_i32);
+            for _ in 0..steps {
+                let _delay = buf.get_var_int().ok()?;
+                ax += i32::from(buf.get_i16_be().ok()?);
+                ay += i32::from(buf.get_i16_be().ok()?);
+                az += i32::from(buf.get_i16_be().ok()?);
+            }
+            (
+                f64::from(ax) / 4096.0,
+                f64::from(ay) / 4096.0,
+                f64::from(az) / 4096.0,
+            )
+        } else {
+            (
+                f64::from(buf.get_i16_be().ok()?) / 4096.0,
+                f64::from(buf.get_i16_be().ok()?) / 4096.0,
+                f64::from(buf.get_i16_be().ok()?) / 4096.0,
+            )
+        };
         let (yaw, pitch) = if has_rot {
             (
                 Some(byte_angle_to_deg(buf.get_u8().ok()?)),
@@ -670,16 +727,65 @@ pub fn decode_teleport_entity(buf: &mut &[u8]) -> Option<DecodedEntityTeleport> 
     })
 }
 
-/// Decode `ENTITY_POSITION_SYNC` (`26.4.1`: `path_steps`, no delta `f64`s, includes `head_yaw`).
-pub fn decode_entity_position_sync(buf: &mut &[u8]) -> Option<DecodedEntityPosSync> {
+/// Decode `ENTITY_POSITION_SYNC` across `1.21.4`..=`26.4.1`.
+pub fn decode_entity_position_sync_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<DecodedEntityPosSync> {
     let entity_id = buf.get_var_int().ok()?.0;
-    let path_steps = buf.get_var_int().ok()?.0;
-    let x = buf.get_f64_be().ok()?;
-    let y = buf.get_f64_be().ok()?;
-    let z = buf.get_f64_be().ok()?;
+    if wire_version <= JavaMinecraftVersion::V_26_2 {
+        let x = buf.get_f64_be().ok()?;
+        let y = buf.get_f64_be().ok()?;
+        let z = buf.get_f64_be().ok()?;
+        let _dx = buf.get_f64_be().ok()?;
+        let _dy = buf.get_f64_be().ok()?;
+        let _dz = buf.get_f64_be().ok()?;
+        let yaw = buf.get_f32_be().ok()?;
+        let pitch = buf.get_f32_be().ok()?;
+        let on_ground = buf.get_bool().ok()?;
+        return Some(DecodedEntityPosSync {
+            entity_id,
+            path_steps: 0,
+            pos: Vec3d::new(x, y, z),
+            yaw,
+            pitch,
+            head_yaw: yaw,
+            on_ground,
+        });
+    }
+
+    let path_type = buf.get_var_int().ok()?.0;
+    let (x, y, z, path_steps) = if path_type == 1 {
+        let steps = buf.get_var_int().ok()?.0;
+        if !(0..=128).contains(&steps) {
+            return None;
+        }
+        let (mut lx, mut ly, mut lz) = (0.0, 0.0, 0.0);
+        for _ in 0..steps {
+            lx = buf.get_f64_be().ok()?;
+            ly = buf.get_f64_be().ok()?;
+            lz = buf.get_f64_be().ok()?;
+            let _tick_offset = buf.get_var_int().ok()?;
+        }
+        if wire_version >= JavaMinecraftVersion::V_26_4 {
+            let _start_imm = buf.get_bool().ok()?;
+        }
+        (lx, ly, lz, steps)
+    } else {
+        (
+            buf.get_f64_be().ok()?,
+            buf.get_f64_be().ok()?,
+            buf.get_f64_be().ok()?,
+            0,
+        )
+    };
     let yaw = buf.get_f32_be().ok()?;
     let pitch = buf.get_f32_be().ok()?;
-    let head_yaw = buf.get_f32_be().ok()?;
+    let head_yaw = if wire_version >= JavaMinecraftVersion::V_26_4 {
+        buf.get_f32_be().ok()?
+    } else {
+        yaw
+    };
     let on_ground = buf.get_bool().ok()?;
     Some(DecodedEntityPosSync {
         entity_id,
@@ -690,6 +796,11 @@ pub fn decode_entity_position_sync(buf: &mut &[u8]) -> Option<DecodedEntityPosSy
         head_yaw,
         on_ground,
     })
+}
+
+/// Decode `ENTITY_POSITION_SYNC` (`26.4.1`: `path_steps`, no delta `f64`s, includes `head_yaw`).
+pub fn decode_entity_position_sync(buf: &mut &[u8]) -> Option<DecodedEntityPosSync> {
+    decode_entity_position_sync_versioned(buf, VERSION)
 }
 
 /// Decode `REMOVE_ENTITIES`.
@@ -719,8 +830,11 @@ pub fn decode_set_passengers(buf: &mut &[u8]) -> Option<(i32, Vec<i32>)> {
     Some((vehicle_id, passengers))
 }
 
-/// Decode `UPDATE_ATTRIBUTES` (`26.4.1`).
-pub fn decode_update_attributes(buf: &mut &[u8]) -> Option<(i32, Vec<DecodedAttribute>)> {
+/// Decode `UPDATE_ATTRIBUTES` across `1.21.4`..=`26.4.1`, remapping pre-26.4 attribute IDs.
+pub fn decode_update_attributes_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, Vec<DecodedAttribute>)> {
     let entity_id = buf.get_var_int().ok()?.0;
     let count = buf.get_var_int().ok()?.0;
     if !(0..=MAX_ATTRIBUTES_PER_PACKET).contains(&count) {
@@ -728,7 +842,8 @@ pub fn decode_update_attributes(buf: &mut &[u8]) -> Option<(i32, Vec<DecodedAttr
     }
     let mut attrs = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let attr_id = buf.get_var_int().ok()?.0;
+        let raw_attr_id = buf.get_var_int().ok()?.0;
+        let attr_id = crate::protocol_compat::remap_attribute_to_host(wire_version, raw_attr_id);
         let base = buf.get_f64_be().ok()?;
         let mod_count = buf.get_var_int().ok()?.0;
         if !(0..=MAX_MODIFIERS_PER_ATTR).contains(&mod_count) {
@@ -752,21 +867,44 @@ pub fn decode_update_attributes(buf: &mut &[u8]) -> Option<(i32, Vec<DecodedAttr
     Some((entity_id, attrs))
 }
 
-/// Decode `UPDATE_MOB_EFFECT` (`26.4.1`).
-pub fn decode_update_mob_effect(buf: &mut &[u8]) -> Option<(i32, i32, i32, i32, i8)> {
+/// Decode `UPDATE_ATTRIBUTES` (`26.4.1`).
+pub fn decode_update_attributes(buf: &mut &[u8]) -> Option<(i32, Vec<DecodedAttribute>)> {
+    decode_update_attributes_versioned(buf, VERSION)
+}
+
+/// Decode `UPDATE_MOB_EFFECT` across `1.21.4`..=`26.4.1`.
+pub fn decode_update_mob_effect_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, i32, i32, i32, i8)> {
     let entity_id = buf.get_var_int().ok()?.0;
-    let effect_id = buf.get_var_int().ok()?.0;
+    let raw_effect_id = buf.get_var_int().ok()?.0;
+    let effect_id = crate::protocol_compat::remap_mob_effect_to_host(wire_version, raw_effect_id);
     let amplifier = buf.get_var_int().ok()?.0;
     let duration = buf.get_var_int().ok()?.0;
     let flags = buf.get_i8().ok()?;
     Some((entity_id, effect_id, amplifier, duration, flags))
 }
 
+/// Decode `UPDATE_MOB_EFFECT` (`26.4.1`).
+pub fn decode_update_mob_effect(buf: &mut &[u8]) -> Option<(i32, i32, i32, i32, i8)> {
+    decode_update_mob_effect_versioned(buf, VERSION)
+}
+
+/// Decode `REMOVE_MOB_EFFECT` across `1.21.4`..=`26.4.1`.
+pub fn decode_remove_mob_effect_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, i32)> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let raw_effect_id = buf.get_var_int().ok()?.0;
+    let effect_id = crate::protocol_compat::remap_mob_effect_to_host(wire_version, raw_effect_id);
+    Some((entity_id, effect_id))
+}
+
 /// Decode `REMOVE_MOB_EFFECT` (`26.4.1`).
 pub fn decode_remove_mob_effect(buf: &mut &[u8]) -> Option<(i32, i32)> {
-    let entity_id = buf.get_var_int().ok()?.0;
-    let effect_id = buf.get_var_int().ok()?.0;
-    Some((entity_id, effect_id))
+    decode_remove_mob_effect_versioned(buf, VERSION)
 }
 
 /// Decode `ADD_ENTITY_MOTION` (`26.4.1` explosion knockback impulse).
@@ -776,32 +914,72 @@ pub fn decode_add_entity_motion(buf: &mut &[u8]) -> Option<(i32, Vec3d)> {
     Some((entity_id, impulse))
 }
 
-/// Decode `EXPLODE` header (`26.4.1`).
-pub fn decode_explode(buf: &mut &[u8]) -> Option<DecodedExplode> {
+/// Decode `EXPLODE` across `1.21.4`..=`26.4.1`, extracting optional knockback on `<= 26.3`.
+pub fn decode_explode_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<DecodedExplode> {
     let x = buf.get_f64_be().ok()?;
     let y = buf.get_f64_be().ok()?;
     let z = buf.get_f64_be().ok()?;
-    let radius = buf.get_f32_be().ok()?;
-    let block_count = buf.get_i32_be().ok()?;
+    let (radius, block_count) = if wire_version >= JavaMinecraftVersion::V_1_21_9 {
+        (buf.get_f32_be().ok()?, buf.get_i32_be().ok()?)
+    } else {
+        (0.0, 0)
+    };
+    let knockback = if wire_version <= JavaMinecraftVersion::V_26_3 {
+        if buf.get_bool().ok()? {
+            let kx = buf.get_f64_be().ok()?;
+            let ky = buf.get_f64_be().ok()?;
+            let kz = buf.get_f64_be().ok()?;
+            Some(Vec3d::new(kx, ky, kz))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     Some(DecodedExplode {
         center: Vec3d::new(x, y, z),
         radius,
         block_count,
+        knockback,
     })
 }
 
-/// Decode `SET_ENTITY_DATA` (`26.4.1`) extracting movement-relevant tracked metadata fields.
+/// Decode `EXPLODE` header (`26.4.1`).
+pub fn decode_explode(buf: &mut &[u8]) -> Option<DecodedExplode> {
+    decode_explode_versioned(buf, VERSION)
+}
+
+/// Decode `SET_ENTITY_DATA` across `1.21.4`..=`26.4.1`, extracting movement-relevant tracked metadata fields.
 /// Stops cleanly on terminator `0xFF` or complex unsupported value types.
-pub fn decode_entity_metadata_flags(buf: &mut &[u8]) -> Option<(i32, MetadataPatch)> {
+pub fn decode_entity_metadata_flags_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, MetadataPatch)> {
     let entity_id = buf.get_var_int().ok()?.0;
     let mut patch = MetadataPatch::default();
+    let has_legacy_compound_16 = wire_version <= JavaMinecraftVersion::V_1_21_7;
 
     while !buf.is_empty() {
         let index = buf.get_u8().ok()?;
         if index == 0xFF {
             break;
         }
-        let type_id = buf.get_var_int().ok()?.0;
+        let raw_type_id = buf.get_var_int().ok()?.0;
+        if has_legacy_compound_16 && raw_type_id == 16 {
+            if skip_unnamed_nbt(buf).is_none() {
+                break;
+            }
+            continue;
+        }
+        // Normalize `1.21.4`..=`1.21.7` shifted IDs (`17..=22` -> `16..=21`) back to 26.4.1 IDs
+        let type_id = if has_legacy_compound_16 && (17..=22).contains(&raw_type_id) {
+            raw_type_id - 1
+        } else {
+            raw_type_id
+        };
         match type_id {
             t if t == MetaDataType::BYTE.id => {
                 let val = buf.get_u8().ok()?;
@@ -845,7 +1023,7 @@ pub fn decode_entity_metadata_flags(buf: &mut &[u8]) -> Option<(i32, MetadataPat
                 }
             }
             t if t == MetaDataType::ITEM_STACK.id => {
-                if ItemStackSerializer::read_with_version(buf, &VERSION).is_err() {
+                if ItemStackSerializer::read_with_version(buf, &wire_version).is_err() {
                     break;
                 }
             }
@@ -912,7 +1090,6 @@ pub fn decode_entity_metadata_flags(buf: &mut &[u8]) -> Option<(i32, MetadataPat
                 skip_bytes(buf, 16)?;
             }
             _ => {
-                // Unknown or NBT-backed metadata (COMPONENT, PARTICLE, etc.); keep parsed prefix.
                 break;
             }
         }
@@ -920,13 +1097,26 @@ pub fn decode_entity_metadata_flags(buf: &mut &[u8]) -> Option<(i32, MetadataPat
     Some((entity_id, patch))
 }
 
-/// Decode `INITIALIZE_BORDER`.
-pub fn decode_initialize_border(buf: &mut &[u8]) -> Option<DecodedInitBorder> {
+/// Decode `SET_ENTITY_DATA` (`26.4.1`) extracting movement-relevant tracked metadata fields.
+pub fn decode_entity_metadata_flags(buf: &mut &[u8]) -> Option<(i32, MetadataPatch)> {
+    decode_entity_metadata_flags_versioned(buf, VERSION)
+}
+
+/// Decode `INITIALIZE_BORDER` across `1.21.4`..=`26.4.1` (converts ms -> ticks for `<= 1.21.9`).
+pub fn decode_initialize_border_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<DecodedInitBorder> {
     let center_x = buf.get_f64_be().ok()?;
     let center_z = buf.get_f64_be().ok()?;
     let old_diameter = buf.get_f64_be().ok()?;
     let new_diameter = buf.get_f64_be().ok()?;
-    let speed_ticks = buf.get_var_long().ok()?.0;
+    let raw_speed = buf.get_var_long().ok()?.0;
+    let speed_ticks = if wire_version <= JavaMinecraftVersion::V_1_21_9 {
+        raw_speed / 50
+    } else {
+        raw_speed
+    };
     Some(DecodedInitBorder {
         center_x,
         center_z,
@@ -934,6 +1124,11 @@ pub fn decode_initialize_border(buf: &mut &[u8]) -> Option<DecodedInitBorder> {
         new_diameter,
         speed_ticks,
     })
+}
+
+/// Decode `INITIALIZE_BORDER` (`26.4.1`).
+pub fn decode_initialize_border(buf: &mut &[u8]) -> Option<DecodedInitBorder> {
+    decode_initialize_border_versioned(buf, VERSION)
 }
 
 /// Decode `SET_ENTITY_MOTION` across `1.21.4`..=`26.4.1`.
@@ -1092,25 +1287,44 @@ pub fn tracked_from_item_stack(inner: &pumpkin_data::item_stack::ItemStack) -> T
     }
 }
 
+/// Decode `SET_PLAYER_INVENTORY` across `1.21.4`..=`26.4.1` (zero `Box::leak`).
+pub fn decode_set_player_inventory_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, TrackedItem)> {
+    let slot = buf.get_var_int().ok()?.0;
+    let stack = ItemStackSerializer::read_with_version(buf, &wire_version).ok()?;
+    Some((slot, tracked_from_serializer(&stack)))
+}
+
 /// Decode `SET_PLAYER_INVENTORY` (`26.4.1`, zero `Box::leak`).
 pub fn decode_set_player_inventory(buf: &mut &[u8]) -> Option<(i32, TrackedItem)> {
-    let slot = buf.get_var_int().ok()?.0;
-    let stack = ItemStackSerializer::read_with_version(buf, &VERSION).ok()?;
-    Some((slot, tracked_from_serializer(&stack)))
+    decode_set_player_inventory_versioned(buf, VERSION)
+}
+
+/// Decode `CONTAINER_SET_SLOT` across `1.21.4`..=`26.4.1` (zero `Box::leak`).
+pub fn decode_set_container_slot_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, i32, i16, TrackedItem)> {
+    let window_id = buf.get_container_id(&wire_version).ok()?.0;
+    let state_id = buf.get_var_int().ok()?.0;
+    let slot = buf.get_i16_be().ok()?;
+    let stack = ItemStackSerializer::read_with_version(buf, &wire_version).ok()?;
+    Some((window_id, state_id, slot, tracked_from_serializer(&stack)))
 }
 
 /// Decode `CONTAINER_SET_SLOT` (`26.4.1`, zero `Box::leak`).
 pub fn decode_set_container_slot(buf: &mut &[u8]) -> Option<(i32, i32, i16, TrackedItem)> {
-    let window_id = buf.get_container_id(&VERSION).ok()?.0;
-    let state_id = buf.get_var_int().ok()?.0;
-    let slot = buf.get_i16_be().ok()?;
-    let stack = ItemStackSerializer::read_with_version(buf, &VERSION).ok()?;
-    Some((window_id, state_id, slot, tracked_from_serializer(&stack)))
+    decode_set_container_slot_versioned(buf, VERSION)
 }
 
-/// Decode `CONTAINER_SET_CONTENT` (`26.4.1`, zero `Box::leak`).
-pub fn decode_set_container_content(buf: &mut &[u8]) -> Option<(i32, i32, Vec<TrackedItem>)> {
-    let window_id = buf.get_container_id(&VERSION).ok()?.0;
+/// Decode `CONTAINER_SET_CONTENT` across `1.21.4`..=`26.4.1` (zero `Box::leak`).
+pub fn decode_set_container_content_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, i32, Vec<TrackedItem>)> {
+    let window_id = buf.get_container_id(&wire_version).ok()?.0;
     let state_id = buf.get_var_int().ok()?.0;
     let count = buf.get_var_int().ok()?.0;
     if !(0..=MAX_CONTAINER_SLOTS).contains(&count) {
@@ -1118,9 +1332,14 @@ pub fn decode_set_container_content(buf: &mut &[u8]) -> Option<(i32, i32, Vec<Tr
     }
     let mut items = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let stack = ItemStackSerializer::read_with_version(buf, &VERSION).ok()?;
+        let stack = ItemStackSerializer::read_with_version(buf, &wire_version).ok()?;
         items.push(tracked_from_serializer(&stack));
     }
-    let _carried = ItemStackSerializer::read_with_version(buf, &VERSION).ok()?;
+    let _carried = ItemStackSerializer::read_with_version(buf, &wire_version).ok()?;
     Some((window_id, state_id, items))
+}
+
+/// Decode `CONTAINER_SET_CONTENT` (`26.4.1`, zero `Box::leak`).
+pub fn decode_set_container_content(buf: &mut &[u8]) -> Option<(i32, i32, Vec<TrackedItem>)> {
+    decode_set_container_content_versioned(buf, VERSION)
 }

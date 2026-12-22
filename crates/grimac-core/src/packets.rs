@@ -4,13 +4,14 @@
 use pumpkin_data::packet::{clientbound, serverbound};
 use pumpkin_data::BlockDirection;
 use pumpkin_protocol::java::server::play::{
-    SAttack, SBundleItemSelected, SChatCommand, SChatCommandSigned, SChatMessage, SClickSlot,
-    SClientCommand, SClientInformationPlay, SCloseContainer, SCommandSuggestion, SConfirmTeleport,
-    SCustomPayload, SEditBook, SInteract, SKeepAlive, SMoveVehicle, SPaddleBoat, SPlayPong,
-    SPlayerAbilities, SPlayerAction, SPlayerCommand, SPlayerInput, SPlayerPosition,
-    SPlayerPositionRotation, SPlayerRotation, SRenameItem, SSetCreativeSlot, SSetHeldItem,
-    SSetPlayerGround, SSpectateEntity, SSwingArm, SUseItem, SUseItemOn,
+    SAttack, SBundleItemSelected, SChatCommand, SChatCommandSigned, SChatMessage, SClientCommand,
+    SClientInformationPlay, SCloseContainer, SCommandSuggestion, SConfirmTeleport, SCustomPayload,
+    SEditBook, SInteract, SKeepAlive, SMoveVehicle, SPaddleBoat, SPlayPong, SPlayerAbilities,
+    SPlayerAction, SPlayerCommand, SPlayerInput, SPlayerPosition, SPlayerPositionRotation,
+    SPlayerRotation, SRenameItem, SSetHeldItem, SSetPlayerGround, SSpectateEntity, SSwingArm,
+    SUseItem, SUseItemOn,
 };
+use pumpkin_protocol::ser::NetworkReadExt;
 use pumpkin_protocol::{PositionFlag, ServerPacket};
 use pumpkin_util::GameMode;
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -226,7 +227,13 @@ pub fn handle_inbound_for_version(
         (raw_packet_id, VERSION)
     } else {
         // Fallback PONG auto-detection if plugin reloaded mid-session (never saw LOGIN).
-        if gp.via_order == crate::protocol_compat::ViaOrder::Unknown && payload.len() == 4 {
+        // Only lock when client PONG ID differs from 26.4.1 (1.21.4..=1.21.11); for 26.1..=26.3
+        // PONG shares ID 45 so outbound LOGIN/PING/PLAYER_ABILITIES lock ViaOrder unambiguously.
+        if gp.via_order == crate::protocol_compat::ViaOrder::Unknown
+            && payload.len() == 4
+            && crate::protocol_compat::remap_sb_from_host(client_version, serverbound::play::PONG.0)
+                != Some(serverbound::play::PONG.0)
+        {
             let pong_id = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
             if gp.tx.has_pending_ping(pong_id) {
                 if raw_packet_id == serverbound::play::PONG.0 {
@@ -848,10 +855,16 @@ pub fn handle_inbound_for_version(
             }
         }
         id if id == serverbound::play::CONTAINER_CLICK.0 => {
-            if let Ok(pkt) = SClickSlot::read(&mut slice, &read_ver) {
-                let mode = pkt.mode as i32;
-                cancel |= gp.checks.crash.on_click_window(pkt.sync_id.0, mode, pkt.button, i32::from(pkt.slot), &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
-                cancel |= gp.checks.badpackets.on_window_click(mode, pkt.button, pkt.sync_id.0, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
+            // Read header fields directly so both 1.21.4 (full Slot) and 1.21.5..=26.4.1 (HashedSlot) decode cleanly.
+            if let (Ok(sync_id), Ok(_revision), Ok(slot), Ok(button), Ok(mode)) = (
+                slice.get_container_id(&read_ver),
+                slice.get_var_int(),
+                slice.get_i16_be(),
+                slice.get_i8(),
+                slice.get_var_int(),
+            ) {
+                cancel |= gp.checks.crash.on_click_window(sync_id.0, mode.0, button, i32::from(slot), &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
+                cancel |= gp.checks.badpackets.on_window_click(mode.0, button, sync_id.0, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                 cancel |= gp.checks.multiactions.on_inventory_click(&gp.physics, &gp.packet_state, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
             }
         }
@@ -862,7 +875,7 @@ pub fn handle_inbound_for_version(
             }
         }
         id if id == serverbound::play::SET_CREATIVE_MODE_SLOT.0 => {
-            if let Ok(_pkt) = SSetCreativeSlot::read(&mut slice, &read_ver) {
+            if slice.get_i16_be().is_ok() {
                 cancel |= gp.checks.crash.on_creative_slot(gp.gamemode == GameMode::Creative, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
             }
         }
@@ -923,7 +936,12 @@ pub fn handle_inbound_for_version(
         id if id == serverbound::play::SPECTATOR_ACTION.0 => {
             if let Ok(pkt) = SSpectateEntity::read(&mut slice, &read_ver) {
                 cancel |= gp.checks.badpackets.on_spectate(true, gp.gamemode == GameMode::Spectator, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
-                if gp.gamemode == GameMode::Spectator && let Some(tid) = pkt.target_entity_id() {
+                let target_id = if read_ver <= JavaMinecraftVersion::V_26_1 {
+                    Some(pkt.target.0)
+                } else {
+                    pkt.target_entity_id()
+                };
+                if gp.gamemode == GameMode::Spectator && let Some(tid) = target_id {
                     handle_attack(gp, cfg, flag_cfg, tid, &mut cancel);
                 }
             }
@@ -1479,7 +1497,6 @@ pub fn handle_outbound_for_version(
     client_version: JavaMinecraftVersion,
     client_supports_ping: bool,
 ) -> Vec<(i32, Vec<u8>)> {
-    use pumpkin_protocol::ser::NetworkReadExt;
     let mut extra_packets = Vec::new();
     let Some(gp) = state.players.get_mut(&uuid) else {
         return extra_packets;
@@ -1493,6 +1510,7 @@ pub fn handle_outbound_for_version(
         let detected = crate::protocol_compat::detect_outbound_via_order(
             client_version,
             raw_packet_id,
+            raw_payload.len(),
             is_first,
         );
         if detected != crate::protocol_compat::ViaOrder::Unknown {
@@ -1602,13 +1620,17 @@ pub fn handle_outbound_for_version(
         id if id == clientbound::play::BLOCK_UPDATE.0 => {
             if let (Ok(pos), Ok(state_var)) = (payload.get_block_pos(&wire_ver), payload.get_var_int()) {
                 let tx = gp.tx.last_sent_id();
+                let state_id = crate::protocol_compat::remap_block_state_to_host(
+                    wire_ver,
+                    state_var.0 as u16,
+                );
                 gp.schedule_or_apply(
                     tx,
                     LatencyTask::WorldBlock {
                         x: pos.0.x,
                         y: pos.0.y,
                         z: pos.0.z,
-                        state_id: state_var.0 as u16,
+                        state_id,
                     },
                 );
             }
@@ -1657,7 +1679,12 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::SET_BORDER_LERP_SIZE.0 => {
             if let (Ok(old_d), Ok(new_d), Ok(speed)) = (payload.get_f64_be(), payload.get_f64_be(), payload.get_var_long()) {
-                gp.world.border.set_lerp_ticks(old_d, new_d, speed.0);
+                let speed_ticks = if wire_ver <= JavaMinecraftVersion::V_1_21_9 {
+                    speed.0 / 50
+                } else {
+                    speed.0
+                };
+                gp.world.border.set_lerp_ticks(old_d, new_d, speed_ticks);
             }
         }
         id if id == clientbound::play::GAME_EVENT.0 => {
@@ -1709,7 +1736,7 @@ pub fn handle_outbound_for_version(
             }
         }
         id if id == clientbound::play::SECTION_BLOCKS_UPDATE.0 => {
-            if let Some(updates) = crate::outbound::decode_section_blocks_update(&mut payload) {
+            if let Some(updates) = crate::outbound::decode_section_blocks_update_versioned(&mut payload, wire_ver) {
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::MultiBlockUpdate(updates));
             }
@@ -1754,7 +1781,7 @@ pub fn handle_outbound_for_version(
             }
         }
         id if id == clientbound::play::ENTITY_POSITION_SYNC.0 => {
-            if let Some(sync) = crate::outbound::decode_entity_position_sync(&mut payload) {
+            if let Some(sync) = crate::outbound::decode_entity_position_sync_versioned(&mut payload, wire_ver) {
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::SyncEntityPos(sync));
             }
@@ -1782,7 +1809,7 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::UPDATE_ATTRIBUTES.0 => {
             if let Some((entity_id, attrs)) =
-                crate::outbound::decode_update_attributes(&mut payload)
+                crate::outbound::decode_update_attributes_versioned(&mut payload, wire_ver)
             {
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::UpdateAttributes { entity_id, attrs });
@@ -1795,7 +1822,7 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::UPDATE_MOB_EFFECT.0 => {
             if let Some((entity_id, effect_id, amplifier, _duration, _flags)) =
-                crate::outbound::decode_update_mob_effect(&mut payload)
+                crate::outbound::decode_update_mob_effect_versioned(&mut payload, wire_ver)
             {
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(
@@ -1813,7 +1840,7 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::REMOVE_MOB_EFFECT.0 => {
             if let Some((entity_id, effect_id)) =
-                crate::outbound::decode_remove_mob_effect(&mut payload)
+                crate::outbound::decode_remove_mob_effect_versioned(&mut payload, wire_ver)
             {
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::RemoveMobEffect { entity_id, effect_id });
@@ -1837,12 +1864,21 @@ pub fn handle_outbound_for_version(
             }
         }
         id if id == clientbound::play::EXPLODE.0 => {
-            let _ = crate::outbound::decode_explode(&mut payload);
-            push_coalesced_ping(gp, &mut extra_packets);
+            if let Some(exp) = crate::outbound::decode_explode_versioned(&mut payload, wire_ver)
+                && let Some(impulse) = exp.knockback
+            {
+                let tx = gp.tx.last_sent_id();
+                gp.checks
+                    .velocity
+                    .add_explosion(tx, gp.setback.is_sending_setback, impulse);
+                push_critical_ping(gp, &mut extra_packets);
+            } else {
+                push_coalesced_ping(gp, &mut extra_packets);
+            }
         }
         id if id == clientbound::play::SET_ENTITY_DATA.0 => {
             if let Some((entity_id, patch)) =
-                crate::outbound::decode_entity_metadata_flags(&mut payload)
+                crate::outbound::decode_entity_metadata_flags_versioned(&mut payload, wire_ver)
                 && entity_id == gp.entity_id
                 && patch.has_any()
             {
@@ -1870,7 +1906,7 @@ pub fn handle_outbound_for_version(
             }
         }
         id if id == clientbound::play::INITIALIZE_BORDER.0 => {
-            if let Some(border) = crate::outbound::decode_initialize_border(&mut payload) {
+            if let Some(border) = crate::outbound::decode_initialize_border_versioned(&mut payload, wire_ver) {
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::InitBorder(border));
             }
@@ -1921,7 +1957,7 @@ pub fn handle_outbound_for_version(
             }
         }
         id if id == clientbound::play::SET_PLAYER_INVENTORY.0 => {
-            if let Some((slot, item)) = crate::outbound::decode_set_player_inventory(&mut payload) {
+            if let Some((slot, item)) = crate::outbound::decode_set_player_inventory_versioned(&mut payload, wire_ver) {
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(
                     tx,
@@ -1937,7 +1973,7 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::CONTAINER_SET_SLOT.0 => {
             if let Some((window_id, state_id, slot, item)) =
-                crate::outbound::decode_set_container_slot(&mut payload)
+                crate::outbound::decode_set_container_slot_versioned(&mut payload, wire_ver)
             {
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(
@@ -1954,7 +1990,7 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::CONTAINER_SET_CONTENT.0 => {
             if let Some((window_id, state_id, items)) =
-                crate::outbound::decode_set_container_content(&mut payload)
+                crate::outbound::decode_set_container_content_versioned(&mut payload, wire_ver)
             {
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(
