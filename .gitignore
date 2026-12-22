@@ -8,3 +8,6 @@
 *.p12
 *.pfx
 config.toml
+
+__pycache__/
+*.pyc

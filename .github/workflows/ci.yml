@@ -56,7 +56,7 @@ jobs:
       - name: Cargo clippy (grimac-core)
         run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --all-targets
 
-      - name: Cargo test (grimac-core: unit + outbound + dual legit/cheat E2E)
+      - name: "Cargo test (grimac-core: unit + outbound + dual legit/cheat E2E)"
         run: cargo test --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --no-fail-fast -- --nocapture
 
   build-wasm:
