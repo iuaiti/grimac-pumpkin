@@ -259,6 +259,7 @@ pub struct DiscordConfig {
 #[serde(default)]
 pub struct EnforcementConfig {
     pub op_auto_alerts: bool,
+    pub join_grace_ms: u64,
     pub setback_on_log: bool,
     pub setback_cooldown_ms: u64,
     pub kick_vl_threshold: usize,
@@ -271,8 +272,9 @@ impl Default for EnforcementConfig {
     fn default() -> Self {
         Self {
             op_auto_alerts: true,
+            join_grace_ms: 5_000,
             setback_on_log: true,
-            setback_cooldown_ms: 400,
+            setback_cooldown_ms: 500,
             kick_vl_threshold: 25,
             repeat_ban_vl_threshold: 10,
             kick_message: "[Grim] Bạn bị kick do quá nhiều vi phạm (%check% x%vl%). Tái phạm sẽ bị ban!".to_owned(),

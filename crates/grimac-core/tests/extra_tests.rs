@@ -451,13 +451,52 @@ fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
             .iter()
             .any(|fx| matches!(fx, SideEffect::BroadcastAlert { targets, .. } if targets.contains(&op_uuid)))
     );
-    // OP must still be checked & flagged (not exempt)
-    if let Some(gp) = rt.players.get(&op_uuid) {
+    // Direct ping sent on join must be tracked so returning SPlayPong(0) succeeds!
+    assert_eq!(rt.players.get(&op_uuid).map(|gp| gp.tx.last_sent_id()), Some(1));
+    // During join grace (before first pong & < join_grace_ms), zero flags/setbacks/kicks/bans fire.
+    let mut grace_fx = Vec::new();
+    if let Some(gp) = rt.players.get_mut(&op_uuid) {
         assert!(!gp.disable_grim);
         assert!(!gp.no_setback_perm);
-    } else {
-        assert!(rt.players.contains_key(&op_uuid));
+        let _ = gp.checks.prediction.simulation.flag(
+            &mut gp.pending_flags,
+            "offset=0.5",
+            false,
+            false,
+            false,
+            false,
+        );
+        gp.flush_flags(
+            &rt.alerts,
+            &rt.datastore,
+            &rt.discord,
+            false,
+            &rt.config.enforcement,
+            &mut grace_fx,
+        );
     }
+    assert!(grace_fx.is_empty(), "Expected no enforcement during join grace, got {grace_fx:?}");
+
+    // Acknowledge initial direct ping (id 0) and disable join grace to test active enforcement.
+    rt.config.enforcement.join_grace_ms = 0;
+    assert_eq!(
+        rt.players
+            .get(&op_uuid)
+            .and_then(|gp| gp.tx.on_receive_transaction(0)),
+        Some(0)
+    );
+    assert_eq!(rt.players.get(&op_uuid).map(|gp| gp.tx.last_received_id()), Some(1));
+
+    // BadPacketsN must never escalate into kick/ban.
+    let mut n_fx = Vec::new();
+    if let Some(gp) = rt.players.get_mut(&op_uuid) {
+        for _ in 0..5 {
+            let _ = gp.checks.badpackets.n.flag(&mut gp.pending_flags, "", false, false, false, false);
+        }
+        gp.flush_flags(&rt.alerts, &rt.datastore, &rt.discord, false, &rt.config.enforcement, &mut n_fx);
+        assert_eq!(gp.session_logged_vl, 0);
+    }
+    assert!(n_fx.is_empty());
 
     // First logged Simulation flag triggers alert (1:5) + hard snap-back PLAYER_POSITION (74)
     let mut fx = Vec::new();
@@ -515,7 +554,8 @@ fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
     assert!(fx.iter().any(|e| matches!(e, SideEffect::Kick { uuid, .. } if *uuid == op_uuid)));
     assert!(rt.datastore.was_kicked(op_uuid));
 
-    // Rejoin in fresh GrimRuntime (reloaded from offenders.json) => 2 flags => BAN
+    // Rejoin in fresh GrimRuntime (reloaded from offenders.json) => ack ping => 2 flags => BAN
+    cfg.enforcement.join_grace_ms = 0;
     let mut rt2 = GrimRuntime::new(cfg_path, cfg);
     assert!(rt2.datastore.was_kicked(op_uuid));
     let _ = rt2.on_join(
@@ -525,6 +565,12 @@ fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
         GameMode::Survival,
         Vec3d::new(0.0, 64.0, 0.0),
         true,
+    );
+    assert_eq!(
+        rt2.players
+            .get(&op_uuid)
+            .and_then(|gp| gp.tx.on_receive_transaction(0)),
+        Some(0)
     );
     let mut fx2 = Vec::new();
     if let Some(gp) = rt2.players.get_mut(&op_uuid) {

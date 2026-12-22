@@ -95,13 +95,15 @@ pub fn handle_inbound(
         }
         id if id == serverbound::play::KEEP_ALIVE.0 => {
             if let Ok(pkt) = SKeepAlive::read(&mut slice, &VERSION) {
-                if gp.checks.badpackets.on_client_keepalive(
-                    pkt.keep_alive_id,
-                    &mut gp.pending_flags,
-                    gp.disable_grim,
-                    gp.experimental_checks,
-                    gp.no_modify_perm,
-                ) {
+                if now_millis().saturating_sub(gp.tx.join_time_ms) >= cfg.enforcement.join_grace_ms
+                    && gp.checks.badpackets.on_client_keepalive(
+                        pkt.keep_alive_id,
+                        &mut gp.pending_flags,
+                        gp.disable_grim,
+                        gp.experimental_checks,
+                        gp.no_modify_perm,
+                    )
+                {
                     cancel = true;
                 }
                 gp.checks.packetorder.on_client_keepalive(pkt.keep_alive_id);
@@ -609,9 +611,14 @@ pub fn handle_inbound(
         _ => {}
     }
 
-    if cancel {
+    let in_grace = now_millis().saturating_sub(gp.tx.join_time_ms) < cfg.enforcement.join_grace_ms
+        || gp.tx.last_received_id() < 1;
+    let is_pong = pid == serverbound::play::PONG.0;
+    if cancel && (is_pong || !in_grace) {
         out.cancelled = true;
-        gp.on_packet_cancel(&cfg.messages.disconnect_closed, effects);
+        if !is_pong {
+            gp.on_packet_cancel(&cfg.messages.disconnect_closed, effects);
+        }
     }
     gp.flush_flags(
         &state.alerts,

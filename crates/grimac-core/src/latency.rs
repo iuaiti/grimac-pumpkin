@@ -216,6 +216,12 @@ impl TransactionTracker {
         id
     }
 
+    /// Record a ping generated and enqueued directly via unobserved `send_raw_packet` / `extra_packets`
+    /// so returning `SPlayPong` packets match `sent_queue` instead of flagging `TransactionOrder`/`PacketOrder`.
+    pub fn mark_sent_direct(&self, short_id: i16) {
+        let _ = self.on_send_transaction(i32::from(short_id));
+    }
+
     /// Called when an outbound `CPlayPing` actually leaves the writer.
     /// Returns `true` if the ID originated from us.
     #[must_use]

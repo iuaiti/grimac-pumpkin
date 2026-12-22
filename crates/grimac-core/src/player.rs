@@ -122,10 +122,13 @@ impl GrimPlayer {
         self.max_transaction_time_secs = cfg.max_transaction_time;
     }
 
-    /// Encode a raw Java `CPlayPing` packet with the next negative `i16` transaction ID.
+    /// Encode a raw Java `CPlayPing` packet with the next negative `i16` transaction ID
+    /// and immediately record it in `sent_queue` because WASM raw/extra packets bypass `PacketSentEvent`.
     #[must_use]
     pub fn build_ping_packet(&self) -> Option<(i32, Vec<u8>)> {
-        let id = i32::from(self.tx.next_transaction_id());
+        let short_id = self.tx.next_transaction_id();
+        self.tx.mark_sent_direct(short_id);
+        let id = i32::from(short_id);
         let pkt = CPlayPing::new(id);
         let mut payload = Vec::with_capacity(4);
         pkt.write_packet_data(&mut payload, &JavaMinecraftVersion::V_26_4_1)
@@ -604,11 +607,24 @@ impl GrimPlayer {
         effects: &mut Vec<SideEffect>,
     ) {
         let flags = std::mem::take(&mut self.pending_flags);
+        if flags.is_empty() {
+            return;
+        }
+        // Join/spawn grace: ignore false flags while chunks, teleports, and first pong settle.
+        if now_millis().saturating_sub(self.tx.join_time_ms) < enforcement.join_grace_ms
+            || self.tx.last_received_id() < 1
+        {
+            return;
+        }
         let mut need_setback = false;
         let mut need_snap_back = false;
         let mut last_logged: Option<(String, usize)> = None;
         let ping_ms = self.tx.transaction_ping_ms();
         for f in flags {
+            // Never let teleport-echo desync feedback loops escalate into kick/ban.
+            if f.check_name == "BadPacketsN" {
+                continue;
+            }
             if f.request_setback {
                 need_setback = true;
             }
