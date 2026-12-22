@@ -638,21 +638,19 @@ def run_e2e():
             cheater.chat_messages.clear()
             tp_count_before_cheat = len(cheater.teleports)
 
-            # 5. LIVE FLY CHEAT: climb +0.5 blocks every tick at exact 20 TPS in Survival!
+            # 5. LIVE FLY CHEAT (Phase A: pure Survival Fly until Simulation alert + setback + warn;
+            #    Phase B: add BadPacketsD/I to trigger rapid kick without racing Phase A!)
             print("\n=== [E2E] Running LIVE Survival Fly cheat on CheaterBot ===", flush=True)
             cheat_state = {
                 "y": cheater.y,
                 "tp_idx": tp_count_before_cheat,
                 "saw_setback": False,
                 "saw_warn": False,
+                "saw_sim_alert": False,
                 "saw_alert": False,
             }
 
-            def cheat_tick(tick: int):
-                legit.send_tick_end()
-                if cheater.disconnected_reason is not None:
-                    return False
-
+            def sync_cheat_observations():
                 if len(cheater.teleports) > cheat_state["tp_idx"]:
                     new_tps = cheater.teleports[cheat_state["tp_idx"] :]
                     for tp_id, tx, ty, tz in new_tps:
@@ -669,25 +667,48 @@ def run_e2e():
 
                 if any("Canh cao" in m for m in cheater.chat_messages):
                     cheat_state["saw_warn"] = True
-                if any("CheaterBot failed" in m for m in legit.chat_messages):
+                if any("CheaterBot failed Simulation" in m for m in legit.chat_messages):
+                    cheat_state["saw_sim_alert"] = True
+                    cheat_state["saw_alert"] = True
+                elif any("CheaterBot failed" in m for m in legit.chat_messages):
                     cheat_state["saw_alert"] = True
 
+            # Phase A: Pure Survival Fly (+0.5 Y/tick) until Simulation alert + setback + warn arrive
+            def fly_only_tick(_tick: int):
+                legit.send_tick_end()
+                sync_cheat_observations()
+                if cheater.disconnected_reason is not None:
+                    return False
+                if (
+                    cheat_state["saw_sim_alert"]
+                    and cheat_state["saw_setback"]
+                    and cheat_state["saw_warn"]
+                ):
+                    return False
                 cheat_state["y"] += 0.5
                 cheater.send_pos(cheater.x, cheat_state["y"], cheater.z, False)
                 cheater.send_tick_end()
-
-                # Once Fly alert + setback + warn are confirmed (or after tick 35),
-                # also send BadPacketsD (pitch=120) + BadPacketsI (fly ability spoof) to verify rapid kick!
-                if (
-                    cheat_state["saw_setback"]
-                    and cheat_state["saw_warn"]
-                    and cheat_state["saw_alert"]
-                ) or tick >= 35:
-                    cheater.send_pos_rot(cheater.x, cheat_state["y"], cheater.z, 0.0, 120.0, False)
-                    cheater.send_abilities(0x02)
                 return True
 
-            pace_ticks([legit, cheater], 80, 0.05, cheat_tick)
+            pace_ticks([legit, cheater], 120, 0.05, fly_only_tick)
+            sync_cheat_observations()
+
+            # Phase B: Escalate with BadPacketsD (pitch=120) + BadPacketsI (fly spoof) until kicked
+            def kick_escalate_tick(_tick: int):
+                legit.send_tick_end()
+                sync_cheat_observations()
+                if cheater.disconnected_reason is not None:
+                    return False
+                cheat_state["y"] += 0.5
+                cheater.send_pos(cheater.x, cheat_state["y"], cheater.z, False)
+                cheater.send_pos_rot(cheater.x, cheat_state["y"], cheater.z, 0.0, 120.0, False)
+                cheater.send_abilities(0x02)
+                cheater.send_tick_end()
+                return True
+
+            if cheater.disconnected_reason is None:
+                pace_ticks([legit, cheater], 30, 0.05, kick_escalate_tick)
+
             # Drain pending server/WASM responses (up to 10s on slow debug CI runners;
             # exits immediately as soon as the kick disconnect packet arrives).
             drain_deadline = time.monotonic() + 10.0
@@ -701,16 +722,7 @@ def run_e2e():
             # One final poll for OP alert messages
             for _ in range(5):
                 legit.poll(0.02)
-
-            # Final state check after drain
-            if len(cheater.teleports) > cheat_state["tp_idx"]:
-                for tp_id, _tx, _ty, _tz in cheater.teleports[cheat_state["tp_idx"] :]:
-                    if tp_id < 0:
-                        cheat_state["saw_setback"] = True
-            if any("Canh cao" in m for m in cheater.chat_messages):
-                cheat_state["saw_warn"] = True
-            if any("CheaterBot failed" in m for m in legit.chat_messages):
-                cheat_state["saw_alert"] = True
+            sync_cheat_observations()
 
             saw_op_alert = cheat_state["saw_alert"]
             saw_live_setback = cheat_state["saw_setback"]
