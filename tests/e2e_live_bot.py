@@ -10,7 +10,7 @@ Verifies BOTH sides of the anticheat in real TCP gameplay:
   5. Real cheat detection (`CheaterBot` running Survival Fly + BadPacketsI/BadPacketsD):
      - OP player & server console receive real `[Grim] CheaterBot failed ...` alerts.
      - `CheaterBot` receives a REAL `CPlayerPosition` setback (negative teleport_id, pulling Y back down!).
-     - `CheaterBot` receives a REAL `[Grim] Canh cao!` warning message in chat.
+     - `CheaterBot` receives a REAL `[Grim] Warning!` warning message in chat.
      - Continued cheating triggers a REAL kick (`DISCONNECT`), and repeat offense triggers a REAL ban!
 """
 
@@ -590,7 +590,7 @@ def run_e2e():
             assert not any("LegitOp failed" in m for m in legit.chat_messages), (
                 f"LegitOp falsely flagged! chat={legit.chat_messages}"
             )
-            assert not any("Canh cao" in m for m in legit.chat_messages), (
+            assert not any("Warning!" in m for m in legit.chat_messages), (
                 f"LegitOp falsely warned! chat={legit.chat_messages}"
             )
             print("[E2E] LegitOp passed with 0 false flags, 0 warnings, 0 setbacks!", flush=True)
@@ -665,7 +665,7 @@ def run_e2e():
                             cheat_state["y"] = ty
                     cheat_state["tp_idx"] = len(cheater.teleports)
 
-                if any("Canh cao" in m for m in cheater.chat_messages):
+                if any("Warning!" in m for m in cheater.chat_messages):
                     cheat_state["saw_warn"] = True
                 if any("CheaterBot failed Simulation" in m for m in legit.chat_messages):
                     cheat_state["saw_sim_alert"] = True

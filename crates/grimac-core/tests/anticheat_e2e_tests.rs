@@ -857,7 +857,7 @@ fn cheat_fly_detected_on_26_4_1_and_1_21_11_both_via_orders_with_real_setback() 
                     SideEffect::BroadcastAlert { message, .. } if message.contains("Simulation") => {
                         saw_alert = true;
                     }
-                    SideEffect::WarnPlayer { message, .. } if message.contains("Canh cao") => {
+                    SideEffect::WarnPlayer { message, .. } if message.contains("Warning!") => {
                         saw_warn = true;
                     }
                     SideEffect::Kick { .. } => {

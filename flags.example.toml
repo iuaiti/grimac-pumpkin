@@ -1,117 +1,117 @@
 # ==============================================================================
-# GrimAC-Pumpkin - File cau hinh Flag, Canh cao, Giat khung & Lenh Kick/Ban
-# Duong dan khi chay server: plugins/data/grimac-pumpkin/flags.toml
-# Sau khi chinh sua, dung lenh trong game/console: /grim reload
+# GrimAC-Pumpkin - Flag, Warning, Setback & Kick/Ban Configuration
+# Runtime path: plugins/data/grimac-pumpkin/flags.toml
+# After editing, reload in-game or from console with: /grim reload
 # ==============================================================================
 #
-# Cac bien (placeholder) ho tro trong tin nhan va lenh:
-#   %prefix%       -> Tien to [Grim]
-#   %player%       -> Ten nguoi choi
-#   %uuid%         -> UUID nguoi choi
-#   %check%        -> Ten flag vi pham (vd: Simulation, Reach, Timer, CrashA)
-#   %vl%           -> So lan vi pham hien tai (trong cua so vl_expire_seconds)
-#   %max_vl%       -> Moc VL toi da cua flag do (ban_vl hoac kick_vl)
-#   %ping%         -> Ping trung binh cua nguoi choi (ms)
-#   %verbose%      -> Chi tiet ky thuat (offset, khoang cach...)
-#   %experimental% -> Dau * neu la check thu nghiem
+# Supported placeholders in messages and commands:
+#   %prefix%       -> Alert prefix ([Grim])
+#   %player%       -> Player username
+#   %uuid%         -> Player UUID
+#   %check%        -> Check/flag name (e.g. Simulation, Reach, Timer, CrashA)
+#   %vl%           -> Current violation level (within the vl_expire_seconds window)
+#   %max_vl%       -> Maximum VL threshold for this flag (ban_vl or kick_vl)
+#   %ping%         -> Player's smoothed transaction ping (ms)
+#   %verbose%      -> Technical details (offset, reach distance, etc.)
+#   %experimental% -> "*" marker if the check is experimental
 #
-# Luu y ve lenh kick_command / ban_command:
-#   - Dat "[kick]" -> dung kick mac dinh cua PumpkinMC (kem kick_message)
-#   - Dat "[ban]"  -> dung ban mac dinh cua PumpkinMC (kem ban_message)
-#   - Hoac dien bat ky lenh console nao ban muon (KHONG can dau /):
-#       Vi du: ban_command = "ban %player% [Grim] Gian lan (%check% x%vl%)"
-#       Vi du: ban_command = "tempban %player% 7d Hack %check% (VL %vl%)"
-#       Vi du: kick_command = "kick %player% [Grim] Nghi van hack (%check%)"
+# Notes on kick_command / ban_command:
+#   - Set "[kick]" -> uses PumpkinMC's built-in kick (with kick_message)
+#   - Set "[ban]"  -> uses PumpkinMC's built-in ban manager (with ban_message)
+#   - Or specify any console command (WITHOUT a leading /):
+#       Example: ban_command = "ban %player% [Grim] Cheating (%check% x%vl%)"
+#       Example: ban_command = "tempban %player% 7d Cheating %check% (VL %vl%)"
+#       Example: kick_command = "kick %player% [Grim] Suspected cheating (%check%)"
 
 [commands]
 alert_format = "%prefix% %player% failed %check%%experimental% (x%vl%/%max_vl%) [%ping%ms] %verbose%"
-# Tin nhan canh cao gui thang vao chat nguoi choi khi dat warn_vl (de trong "" de tat)
-warn_message = "[Grim] Canh cao! Phat hien bat thuong (%check% - %vl%/%max_vl%). Vui long tat hack!"
-# Lenh console chay them khi canh cao (de trong "" neu chi muon gui warn_message)
+# Warning message sent directly to the player's chat at warn_vl (set "" to disable)
+warn_message = "[Grim] Warning! Suspicious activity detected (%check% - %vl%/%max_vl%). Please disable any cheats!"
+# Optional extra console command executed on warning (leave "" to only send warn_message)
 warn_command = ""
-# Lenh kick khi dat kick_vl ("[kick]" hoac lenh console tuy chinh)
+# Kick command executed at kick_vl ("[kick]" or a custom console command)
 kick_command = "[kick]"
-kick_message = "[Grim] Ban bi kick do vi pham qua nhieu (%check% x%vl%). Tai pham se bi ban!"
-# Lenh ban khi dat ban_vl toi da ("[ban]" hoac lenh console tuy chinh)
+kick_message = "[Grim] You have been kicked for excessive violations (%check% x%vl%). Repeat offenses will result in a ban!"
+# Ban command executed at ban_vl ("[ban]" or a custom console command)
 ban_command = "[ban]"
-ban_message = "[Grim] Ban da bi ban do gian lan (%check% x%vl%)."
-# Neu nguoi choi da tung bi kick truoc do (offenders.json) ma vao lai tai pham -> ban ngay
+ban_message = "[Grim] You have been banned for cheating (%check% x%vl%)."
+# Immediately ban repeat offenders (tracked in offenders.json) who rejoin and reach repeat_ban_vl
 repeat_offender_ban = true
 repeat_ban_vl = 15
 
 # ==============================================================================
-# Toi uu cho PING CAO lan PING THAP & giam toi da False Ban / Giat khung nham
+# High-Ping & Low-Ping Optimization (minimizes false bans & false rubberbanding)
 # ==============================================================================
 [ping_optimization]
-# Mien flag nhay ping trong 3.5 giay dau khi moi vao server (cho chunk & ping on dinh)
+# Exempt ping-sensitive flags for 3.5s after joining while chunks & ping settle
 join_grace_ms = 3500
-# Mien flag nhay ping trong 3 giay sau khi hoi sinh / doi chieu
+# Exempt ping-sensitive flags for 3s after respawn or dimension change
 respawn_grace_ms = 3000
-# Mien flag 5 tick sau moi lan teleport / giat khung (tranh vong lap giat lien tuc)
+# Exempt movement/timer for 5 ticks after each teleport/setback to prevent snap loops
 post_teleport_grace_ticks = 5
-# Moc ping (ms) duoc coi la ping cao de bat che do bu do tre
+# Smoothed ping (ms) above which high-ping compensation activates
 high_ping_threshold_ms = 150
-# Bu drift toi da (ms) cho Timer khi mang ping cao hoac giat cuc bo
+# Maximum extra Timer drift allowance (ms) for high-ping or jittery connections
 max_ping_timer_compensation_ms = 800
-# Neu ca movement lan CLIENT_TICK_END deu im lang >= 350ms -> xem la lag spike that
+# Silence threshold (ms) across BOTH movement and CLIENT_TICK_END treated as a real lag spike
 lag_spike_gap_ms = 350
-# So tick ha nhiet sau lag spike de goi ton dong khong bi flag Timer/Simulation
+# Cooldown ticks after a lag spike so queued catch-up packets do not false-flag Timer/Simulation
 lag_spike_grace_ticks = 8
-# Noi hitbox toi da (block) khi PvP o ping cao de tranh false flag Reach/Hitboxes
+# Maximum extra PvP hitbox margin (blocks) at high ping to avoid false Reach/Hitboxes flags
 high_ping_reach_lenience = 0.15
-# Bao ve chong False Ban khi lag: neu ping >= 350ms, cac flag nhay ping (ping_sensitive=true)
-# chi canh cao/kick chu KHONG auto-ban. Cac hack chac chan (Crash/BadPacketsI/D) van ban!
-# Dat 0 de tat bao ve nay.
+# Anti-false-ban safeguard: when ping >= 350ms, ping-sensitive flags (ping_sensitive=true)
+# will only alert/warn/kick and will NOT auto-ban. Unambiguous cheats (Crash/BadPacketsI/D) still ban!
+# Set to 0 to disable this safeguard.
 max_ping_for_auto_ban_ms = 350
-# Khi ping > high_ping_threshold_ms, nhan nguong warn/kick/ban len 1.5x cho flag nhay ping
+# Multiplier applied to warn/kick/ban VL thresholds on ping-sensitive flags during high ping
 high_ping_vl_multiplier = 1.5
-# Gop cac goi ping khong khan cap (toi thieu 50ms moi gui 1 lan) de giam tai packet
+# Coalesce non-critical outbound pings (at least 50ms apart) to reduce wire overhead
 min_ping_interval_ms = 50
-# Chu ky ping kiem tra do tre khi ranh (250ms = 4 goi/giay thay vi spam)
+# Idle latency heartbeat ping interval (250ms = 4 packets/sec instead of spamming)
 ping_heartbeat_ms = 250
-# Thoi gian nghi toi thieu giua 2 lan giat khung (tu dong tang theo ping*2 + 300ms)
+# Minimum cooldown (ms) between movement setbacks (auto-scales to max(this, ping*2 + 300ms))
 setback_cooldown_ms = 500
-# Khong flag Simulation/GroundSpoof/NoFall/Phase khi chunk duoi chan chua load xong
+# Do not flag Simulation/GroundSpoof/NoFall/Phase while the chunk beneath the player is unloaded
 exempt_unloaded_chunks = true
 
 # ==============================================================================
-# Gioi han tong (ap dung khi nguoi choi bat nhieu loai hack cung luc)
-# Dat 0 de tat moc do.
+# Global Limits (triggered when a player combines multiple cheats simultaneously)
+# Set any threshold to 0 to disable it.
 # ==============================================================================
 [global]
-# Tu dong xoa bot VL cu sau 300 giay (5 phut) -> tranh tich luy false ban lau dai
+# Rolling window in seconds before old violations automatically expire (prevents long-session false bans)
 vl_expire_seconds = 300
 global_warn_vl = 12
 global_kick_vl = 35
 global_ban_vl = 65
-# OP vao game tu dong bat log/alert
+# Automatically enable alerts for operators upon joining or being opped
 op_auto_alerts = true
-# true = OP van bi check va flag binh thuong; false = mien check cho OP
+# true = operators are still checked and flagged normally; false = exempt operators
 check_ops = true
 
 # ==============================================================================
-# Cau hinh CHI TIET tung loai Flag
-# Ban co the them bat ky ten check cu the nao, vi du [flags.TimerA], [flags.Reach],
-# [flags.BadPacketsE], [flags.WallSprint]... de ghi de nhom mac dinh.
+# Per-Flag Rules
+# You can add any specific check name (e.g. [flags.TimerA], [flags.Reach],
+# [flags.BadPacketsE], [flags.WallSprint]) to override its category defaults.
 #
-# Y nghia tung truong:
-#   enabled        : true/false - bat hay tat han flag nay
-#   alert          : true/false - gui thong bao cho OP & console
-#   alert_vl       : VL dau tien bat dau gui alert
-#   alert_interval : lap lai alert moi N VL (0 = chi gui 1 lan)
-#   warn_vl        : VL bat dau canh cao nguoi choi (0 = khong canh cao)
-#   warn_interval  : lap lai canh cao moi N VL (0 = chi canh cao 1 lan)
-#   setback        : true/false - co giat khung lai khi vi pham khong
-#   setback_vl     : dat bao nhieu VL moi bat dau giat khung (tranh giat nham o VL 1)
-#   kick_vl        : VL bi kick (0 = khong kick)
-#   ban_vl         : VL toi da bi ban (0 = khong ban)
-#   kick_command   : ghi de lenh kick rieng cho flag nay ("" = dung [commands])
-#   ban_command    : ghi de lenh ban rieng cho flag nay ("" = dung [commands])
-#   ping_sensitive : true = duoc bao ve chong false ban khi ping cao
-#   vl_weight      : trong so cong vao tong global_*_vl (0 = chi theo doi, khong cong)
+# Field reference:
+#   enabled        : true/false - enable or completely disable this flag
+#   alert          : true/false - send alerts to OPs and console
+#   alert_vl       : VL threshold to start sending alerts
+#   alert_interval : repeat alerts every N VL (0 = alert once)
+#   warn_vl        : VL threshold to warn the player (0 = disabled)
+#   warn_interval  : repeat warnings every N VL (0 = warn once)
+#   setback        : true/false - rubberband/setback the player on violation
+#   setback_vl     : VL threshold before setback activates (avoids rubberbanding on VL 1)
+#   kick_vl        : VL threshold to kick the player (0 = no kick)
+#   ban_vl         : maximum VL threshold to ban the player (0 = no ban)
+#   kick_command   : per-flag kick command override ("" = inherit [commands])
+#   ban_command    : per-flag ban command override ("" = inherit [commands])
+#   ping_sensitive : true = protected against high-ping false bans
+#   vl_weight      : weight added to global_*_vl totals (0 = monitor-only, never contributes)
 # ==============================================================================
 
-# --- Di chuyen / Vat ly (cho phep giat khung khi vi pham ro rang) ---
+# --- Movement / Physics (setback enabled on clear violations) ---
 [flags.Simulation]
 enabled = true
 alert = true
@@ -208,7 +208,7 @@ ban_command = ""
 ping_sensitive = true
 vl_weight = 1
 
-# TickTimer: chi ghi log/alert, KHONG giat khung & KHONG ban nham do PumpkinVia/lag
+# TickTimer: alert/log only; never setbacks or false-bans from PumpkinVia/lag jitter
 [flags.TickTimer]
 enabled = true
 alert = true
@@ -305,7 +305,7 @@ ban_command = ""
 ping_sensitive = true
 vl_weight = 1
 
-# --- Combat (KHONG giat khung di chuyen de khong pha PvP) ---
+# --- Combat (no movement setbacks to avoid disrupting PvP) ---
 [flags.Reach]
 enabled = true
 alert = true
@@ -370,7 +370,7 @@ ban_command = ""
 ping_sensitive = false
 vl_weight = 1
 
-# --- Hack packet nang / Crash (KHONG phu thuoc ping -> ban nhanh) ---
+# --- Severe Packet Exploits / Crash (ping-independent -> rapid enforcement) ---
 [flags.Crash]
 enabled = true
 alert = true
@@ -387,7 +387,7 @@ ban_command = ""
 ping_sensitive = false
 vl_weight = 3
 
-# BadPacketsI = gui goi bay khi khong co quyen fly (100% hack)
+# BadPacketsI = claiming flight without fly permission (unambiguous cheat)
 [flags.BadPacketsI]
 enabled = true
 alert = true
@@ -404,7 +404,7 @@ ban_command = ""
 ping_sensitive = false
 vl_weight = 2
 
-# BadPacketsD = goc nhin pitch vuot -90..90 (100% hack)
+# BadPacketsD = impossible pitch outside -90..90 degrees (unambiguous cheat)
 [flags.BadPacketsD]
 enabled = true
 alert = true
@@ -421,7 +421,7 @@ ban_command = ""
 ping_sensitive = false
 vl_weight = 2
 
-# BadPacketsN = tat de tranh vong lap echo teleport
+# BadPacketsN = disabled to prevent teleport-echo feedback loops
 [flags.BadPacketsN]
 enabled = false
 alert = false
@@ -454,7 +454,7 @@ ban_command = ""
 ping_sensitive = true
 vl_weight = 1
 
-# Cac check thu tu goi tin (nhay mang lag): chi alert/log, khong giat khung, khong ban
+# Packet ordering checks (sensitive to lag): alert/log only, no setback or ban
 [flags.PacketOrder]
 enabled = true
 alert = true
@@ -503,7 +503,7 @@ ban_command = ""
 ping_sensitive = true
 vl_weight = 0
 
-# --- World / Khac ---
+# --- World / Misc ---
 [flags.Place]
 enabled = true
 alert = true
@@ -584,7 +584,7 @@ ban_command = ""
 ping_sensitive = false
 vl_weight = 2
 
-# FlightA la dummy check mac dinh cua GrimAC -> tat san
+# FlightA is GrimAC's built-in dummy check -> disabled by default
 [flags.FlightA]
 enabled = false
 alert = false

@@ -277,8 +277,8 @@ impl Default for EnforcementConfig {
             setback_cooldown_ms: 600,
             kick_vl_threshold: 35,
             repeat_ban_vl_threshold: 15,
-            kick_message: "[Grim] Bạn bị kick do quá nhiều vi phạm (%check% x%vl%). Tái phạm sẽ bị ban!".to_owned(),
-            ban_message: "[Grim] Bạn đã bị ban do tái phạm gian lận (%check% x%vl%).".to_owned(),
+            kick_message: "[Grim] You have been kicked for excessive violations (%check% x%vl%). Repeat offenses will result in a ban!".to_owned(),
+            ban_message: "[Grim] You have been banned for repeat cheating offenses (%check% x%vl%).".to_owned(),
         }
     }
 }
