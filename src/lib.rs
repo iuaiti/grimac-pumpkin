@@ -20,7 +20,8 @@ use pumpkin_plugin_api::{
         ServerTickStartEvent,
     },
     events_wit::RawPacket,
-    player::{JavaKickOptions, JavaMinecraftVersion},
+    permission::PermissionLevel,
+    player::{BanPlayerOptions, JavaKickOptions, JavaMinecraftVersion},
     register_plugin,
     uuid::Uuid as WitUuid,
 };
@@ -141,6 +142,13 @@ pub(crate) async fn apply_effects(server: &Server, effects: Vec<SideEffect>) {
                     java.kick(opts).await;
                 }
             }
+            SideEffect::Ban { uuid, name, reason } => {
+                let opts = BanPlayerOptions::new(Some(TextComponent::text(&reason)));
+                server
+                    .get_ban_manager()
+                    .ban_player(name, to_wit_uuid(uuid), opts)
+                    .await;
+            }
             SideEffect::BroadcastAlert {
                 targets,
                 log_console,
@@ -239,11 +247,24 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         let Ok(ev) = event.get() else {
             return;
         };
-        let uuid = to_uuid(ev.player.get_id());
+        let wit_uuid = ev.player.get_id();
+        let uuid = to_uuid(wit_uuid);
         let name = ev.player.get_name();
         let entity_id = ev.player.as_entity().get_id() as i32;
         let gm = from_wit_gamemode(ev.player.get_gamemode());
-        let Some(effects) = with_state(|rt| rt.on_join(uuid, name, entity_id, gm)) else {
+        let (x, y, z) = ev.player.get_position();
+        let is_op = server.get_op_manager().is_op(wit_uuid)
+            || !matches!(ev.player.get_permission_level(), PermissionLevel::Zero);
+        let Some(effects) = with_state(|rt| {
+            rt.on_join(
+                uuid,
+                name,
+                entity_id,
+                gm,
+                grimac_core::math::Vec3d::new(x, y, z),
+                is_op,
+            )
+        }) else {
             return;
         };
         apply_effects(&server, effects).await;
@@ -267,9 +288,31 @@ impl EventHandler<ServerTickStartEvent> for TickStartHandler {
         let Ok(ev) = event.get() else {
             return;
         };
-        let Some(effects) = with_state(|rt| rt.on_tick_start(ev.tick)) else {
+        let Some(mut effects) = with_state(|rt| rt.on_tick_start(ev.tick)) else {
             return;
         };
+        if ev.tick % 20 == 0 {
+            let op_mgr = server.get_op_manager();
+            let op_states: Vec<(Uuid, bool)> = server
+                .get_all_players()
+                .into_iter()
+                .map(|p| {
+                    let wid = p.get_id();
+                    let op = op_mgr.is_op(wid)
+                        || !matches!(p.get_permission_level(), PermissionLevel::Zero);
+                    (to_uuid(wid), op)
+                })
+                .collect();
+            if let Some(op_effects) = with_state(|rt| {
+                let mut out = Vec::new();
+                for (uid, is_op) in op_states {
+                    out.extend(rt.sync_op_status(uid, is_op));
+                }
+                out
+            }) {
+                effects.extend(op_effects);
+            }
+        }
         apply_effects(&server, effects).await;
     }
 }

@@ -421,3 +421,137 @@ fn discord_webhook_and_proxy_payload_framing() {
     assert_eq!(read_utf(&wire, &mut off), "hello proxy");
     assert_eq!(off, wire.len());
 }
+
+#[test]
+fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
+    use grimac_core::config::GrimConfig;
+    use grimac_core::{GrimRuntime, SideEffect};
+    use pumpkin_util::GameMode;
+
+    let dir = temp_dir("enforcement");
+    let cfg_path = dir.join("config.toml");
+    let mut cfg = GrimConfig::default();
+    cfg.enforcement.kick_vl_threshold = 3;
+    cfg.enforcement.repeat_ban_vl_threshold = 2;
+    cfg.enforcement.setback_cooldown_ms = 0;
+
+    let op_uuid = Uuid::from_u128(1);
+    let mut rt = GrimRuntime::new(cfg_path.clone(), cfg.clone());
+    let join_fx = rt.on_join(
+        op_uuid,
+        "AdminOp".to_owned(),
+        10,
+        GameMode::Survival,
+        Vec3d::new(10.0, 64.0, 10.0),
+        true,
+    );
+    assert!(rt.alerts.collect_alert().0.contains(&op_uuid));
+    assert!(
+        join_fx
+            .iter()
+            .any(|fx| matches!(fx, SideEffect::BroadcastAlert { targets, .. } if targets.contains(&op_uuid)))
+    );
+    // OP must still be checked & flagged (not exempt)
+    if let Some(gp) = rt.players.get(&op_uuid) {
+        assert!(!gp.disable_grim);
+        assert!(!gp.no_setback_perm);
+    } else {
+        assert!(rt.players.contains_key(&op_uuid));
+    }
+
+    // First logged Simulation flag triggers alert (1:5) + hard snap-back PLAYER_POSITION (74)
+    let mut fx = Vec::new();
+    if let Some(gp) = rt.players.get_mut(&op_uuid) {
+        let _ = gp.checks.prediction.simulation.flag(
+            &mut gp.pending_flags,
+            "offset=0.5",
+            false,
+            false,
+            false,
+            false,
+        );
+        gp.flush_flags(
+            &rt.alerts,
+            &rt.datastore,
+            &rt.discord,
+            false,
+            &rt.config.enforcement,
+            &mut fx,
+        );
+    }
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Simulation"))),
+        "Expected immediate alert on flag #1, got {fx:?}"
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, SideEffect::SendRawPacket { packet_id: 74, .. })),
+        "Expected snap-back PLAYER_POSITION packet on logged flag, got {fx:?}"
+    );
+
+    // 2 more flags => total 3 => KICK + persisted to offenders.json
+    fx.clear();
+    if let Some(gp) = rt.players.get_mut(&op_uuid) {
+        for _ in 0..2 {
+            let _ = gp.checks.prediction.simulation.flag(
+                &mut gp.pending_flags,
+                "offset=0.6",
+                false,
+                false,
+                false,
+                false,
+            );
+        }
+        gp.flush_flags(
+            &rt.alerts,
+            &rt.datastore,
+            &rt.discord,
+            false,
+            &rt.config.enforcement,
+            &mut fx,
+        );
+    }
+    assert!(fx.iter().any(|e| matches!(e, SideEffect::Kick { uuid, .. } if *uuid == op_uuid)));
+    assert!(rt.datastore.was_kicked(op_uuid));
+
+    // Rejoin in fresh GrimRuntime (reloaded from offenders.json) => 2 flags => BAN
+    let mut rt2 = GrimRuntime::new(cfg_path, cfg);
+    assert!(rt2.datastore.was_kicked(op_uuid));
+    let _ = rt2.on_join(
+        op_uuid,
+        "AdminOp".to_owned(),
+        11,
+        GameMode::Survival,
+        Vec3d::new(0.0, 64.0, 0.0),
+        true,
+    );
+    let mut fx2 = Vec::new();
+    if let Some(gp) = rt2.players.get_mut(&op_uuid) {
+        for _ in 0..2 {
+            let _ = gp.checks.prediction.simulation.flag(
+                &mut gp.pending_flags,
+                "offset=0.8",
+                false,
+                false,
+                false,
+                false,
+            );
+        }
+        gp.flush_flags(
+            &rt2.alerts,
+            &rt2.datastore,
+            &rt2.discord,
+            false,
+            &rt2.config.enforcement,
+            &mut fx2,
+        );
+    }
+    assert!(
+        fx2.iter()
+            .any(|e| matches!(e, SideEffect::Ban { uuid, .. } if *uuid == op_uuid)),
+        "Expected BAN on repeat offense after kick, got {fx2:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

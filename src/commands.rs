@@ -323,7 +323,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                     let (_, total_vl) = rt.datastore.history(&name, 1, 1);
                     if let Some(gp) = rt.find_player_by_name(&name) {
                         format!(
-                            "{prefix} Profile {} ({}): brand={} ping={}ms gm={:?} pos=({:.2},{:.2},{:.2}) entity_id={} logged_vl={}",
+                            "{prefix} Profile {} ({}): brand={} ping={}ms gm={:?} pos=({:.2},{:.2},{:.2}) entity_id={} session_vl={} logged_vl={} kicked_before={}",
                             gp.name,
                             gp.uuid,
                             gp.brand,
@@ -333,7 +333,9 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                             gp.physics.y,
                             gp.physics.z,
                             gp.entity_id,
-                            total_vl
+                            gp.session_logged_vl,
+                            total_vl,
+                            rt.datastore.was_kicked(gp.uuid)
                         )
                     } else {
                         format!("{prefix} Player '{name}' offline. Logged violations: {total_vl}")
@@ -457,7 +459,12 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                         "target_mc": "26.4.1",
                         "players": rt.players.len(),
                         "datastore_records": rt.datastore.total_count(),
+                        "kicked_offenders": rt.datastore.kicked_count(),
                         "datastore_path": rt.datastore.path().display().to_string(),
+                        "op_auto_alerts": rt.config.enforcement.op_auto_alerts,
+                        "setback_on_log": rt.config.enforcement.setback_on_log,
+                        "kick_vl_threshold": rt.config.enforcement.kick_vl_threshold,
+                        "repeat_ban_vl_threshold": rt.config.enforcement.repeat_ban_vl_threshold,
                         "experimental_checks": rt.config.experimental_checks,
                         "proxy_send": rt.config.alerts.proxy_send,
                         "discord_enabled": rt.config.discord.enabled,

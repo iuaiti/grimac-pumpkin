@@ -303,16 +303,12 @@ impl SetbackTeleportUtil {
         let good = self.last_known_good_position.clone()?;
         if let Some(ref mut req) = self.required_setback {
             req.is_plugin = false;
-        } else {
-            return None;
-        }
-        if self.is_pending_setback() {
-            return None;
         }
         let now = now_millis();
-        if now.saturating_sub(self.last_world_resync_ms) > 5000 {
-            self.last_world_resync_ms = now;
+        if self.is_pending_setback() && now.saturating_sub(self.last_world_resync_ms) < 500 {
+            return None;
         }
+        self.last_world_resync_ms = now;
         let mut target_pos = good.pos;
         let mut target_vel = good.vector;
         if simulate_next_tick {
@@ -347,7 +343,10 @@ impl SetbackTeleportUtil {
             target_vel.x *= 0.91;
             target_vel.z *= 0.91;
         }
-        let vel_opt = if !self.has_accepted_spawn_teleport || is_flying {
+        let vel_opt = if !simulate_next_tick {
+            // Hard snap-back: zero momentum so the player visibly stops/jerks back.
+            Some(Vec3d::ZERO)
+        } else if !self.has_accepted_spawn_teleport || is_flying {
             None
         } else if target_vel.length_sq() > 0.0 {
             Some(target_vel)

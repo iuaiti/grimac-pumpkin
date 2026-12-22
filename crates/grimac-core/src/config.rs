@@ -33,6 +33,7 @@ pub struct GrimConfig {
     pub punishments: Vec<PunishmentGroupConfig>,
     pub messages: MessagesConfig,
     pub discord: DiscordConfig,
+    pub enforcement: EnforcementConfig,
 
     // General runtime options
     pub max_transaction_time: i32,
@@ -251,6 +252,33 @@ pub struct DiscordConfig {
     pub include_verbose: bool,
     pub backtick_replacement_char: String,
     pub violation_content: Vec<String>,
+}
+
+/// OP alert visibility, instant rubberband setback on logged flags, and kick -> repeat-ban rules.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnforcementConfig {
+    pub op_auto_alerts: bool,
+    pub setback_on_log: bool,
+    pub setback_cooldown_ms: u64,
+    pub kick_vl_threshold: usize,
+    pub repeat_ban_vl_threshold: usize,
+    pub kick_message: String,
+    pub ban_message: String,
+}
+
+impl Default for EnforcementConfig {
+    fn default() -> Self {
+        Self {
+            op_auto_alerts: true,
+            setback_on_log: true,
+            setback_cooldown_ms: 400,
+            kick_vl_threshold: 25,
+            repeat_ban_vl_threshold: 10,
+            kick_message: "[Grim] Bạn bị kick do quá nhiều vi phạm (%check% x%vl%). Tái phạm sẽ bị ban!".to_owned(),
+            ban_message: "[Grim] Bạn đã bị ban do tái phạm gian lận (%check% x%vl%).".to_owned(),
+        }
+    }
 }
 
 impl Default for AlertSettings {
@@ -513,6 +541,7 @@ impl Default for GrimConfig {
             punishments: default_punishments(),
             messages: MessagesConfig::default(),
             discord: DiscordConfig::default(),
+            enforcement: EnforcementConfig::default(),
             max_transaction_time: 60,
             disable_pong_cancelling: false,
             disable_default_resync_handler: false,
@@ -549,22 +578,22 @@ pub fn default_punishments() -> Vec<PunishmentGroupConfig> {
         g(
             "Simulation",
             &["Simulation", "GroundSpoof", "Timer", "TimerLimit", "NoFall"],
-            &["100:40 [alert]", "1:1 [log]", "100:100 [webhook]", "100:100 [proxy]"],
+            &["1:5 [alert]", "1:1 [log]", "100:100 [webhook]", "100:100 [proxy]"],
         ),
         g(
             "Knockback",
             &["Knockback", "Explosion"],
-            &["5:5 [alert]", "1:1 [log]", "20:20 [webhook]", "20:20 [proxy]"],
+            &["1:3 [alert]", "1:1 [log]", "20:20 [webhook]", "20:20 [proxy]"],
         ),
         g(
             "Post",
             &["Post"],
-            &["20:20 [alert]", "1:1 [log]", "40:40 [webhook]", "40:40 [proxy]"],
+            &["5:5 [alert]", "1:1 [log]", "40:40 [webhook]", "40:40 [proxy]"],
         ),
         g(
             "BadPackets",
             &["BadPackets", "PacketOrder", "Crash"],
-            &["20:20 [alert]", "1:1 [log]", "40:40 [webhook]", "40:40 [proxy]"],
+            &["5:5 [alert]", "1:1 [log]", "40:40 [webhook]", "40:40 [proxy]"],
         ),
         g(
             "Reach",
@@ -574,7 +603,7 @@ pub fn default_punishments() -> Vec<PunishmentGroupConfig> {
         g(
             "Hitboxes",
             &["Hitboxes"],
-            &["5:3 [alert]", "1:1 [log]", "5:3 [webhook]", "5:3 [proxy]"],
+            &["1:3 [alert]", "1:1 [log]", "5:3 [webhook]", "5:3 [proxy]"],
         ),
         g(
             "Misc",
@@ -591,14 +620,14 @@ pub fn default_punishments() -> Vec<PunishmentGroupConfig> {
                 "Chat",
                 "Exploit",
             ],
-            &["10:5 [alert]", "1:1 [log]", "20:10 [webhook]", "20:10 [proxy]"],
+            &["3:3 [alert]", "1:1 [log]", "20:10 [webhook]", "20:10 [proxy]"],
         ),
         g(
             "Combat",
             &["Interact", "Aim", "FastStab"],
-            &["20:40 [alert]", "1:1 [log]"],
+            &["5:5 [alert]", "1:1 [log]"],
         ),
-        g("Autoclicker", &["Autoclicker"], &["20:40 [alert]", "1:1 [log]"]),
+        g("Autoclicker", &["Autoclicker"], &["5:10 [alert]", "1:1 [log]"]),
     ]
 }
 

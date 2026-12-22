@@ -285,6 +285,18 @@ impl AlertManager {
         }
     }
 
+    pub fn set_alerts(&self, uuid: Uuid, enabled: bool) -> bool {
+        let Ok(mut s) = self.inner.lock() else {
+            return false;
+        };
+        if enabled {
+            s.alerts_players.insert(uuid)
+        } else {
+            s.verbose_players.remove(&uuid);
+            s.alerts_players.remove(&uuid)
+        }
+    }
+
     pub fn toggle_alerts(&self, uuid: Uuid) -> bool {
         let Ok(mut s) = self.inner.lock() else {
             return false;

@@ -1,7 +1,7 @@
 //! Persistent append-only JSONL violation database mirroring GrimAC `ViolationDatabase`
 //! (supports `/grim log`, `/grim history`, `/grim history copy`, `/grim history migrate`).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -50,10 +50,13 @@ impl ViolationRecord {
     }
 }
 
-/// Thread-safe append-only JSONL violation store with in-memory ring cache.
+/// Thread-safe append-only JSONL violation store with in-memory ring cache
+/// and persistent repeat-offender kick tracking (`offenders.json`).
 pub struct ViolationStore {
     path: PathBuf,
+    offenders_path: PathBuf,
     records: Mutex<VecDeque<ViolationRecord>>,
+    kicked_players: Mutex<HashSet<Uuid>>,
 }
 
 impl ViolationStore {
@@ -71,9 +74,47 @@ impl ViolationStore {
                 }
             }
         }
+        let offenders_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("offenders.json");
+        let kicked: HashSet<Uuid> = fs::read_to_string(&offenders_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<Uuid>>(&s).ok())
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
         Self {
             path,
+            offenders_path,
             records: Mutex::new(loaded),
+            kicked_players: Mutex::new(kicked),
+        }
+    }
+
+    #[must_use]
+    pub fn was_kicked(&self, uuid: Uuid) -> bool {
+        self.kicked_players
+            .lock()
+            .is_ok_and(|g| g.contains(&uuid))
+    }
+
+    #[must_use]
+    pub fn kicked_count(&self) -> usize {
+        self.kicked_players.lock().map_or(0, |g| g.len())
+    }
+
+    pub fn mark_kicked(&self, uuid: Uuid) {
+        let snapshot: Option<Vec<Uuid>> = self.kicked_players.lock().ok().map(|mut g| {
+            g.insert(uuid);
+            g.iter().copied().collect()
+        });
+        if let Some(list) = snapshot {
+            if let Some(parent) = self.offenders_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&list) {
+                let _ = fs::write(&self.offenders_path, json);
+            }
         }
     }
 

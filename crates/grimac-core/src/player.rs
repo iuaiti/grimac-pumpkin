@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::SideEffect;
 
 use crate::checks::{CheckSuite, FlagEvent};
-use crate::config::GrimConfig;
+use crate::config::{EnforcementConfig, GrimConfig};
 use crate::data::{
     BlockBreakContext, BlockPlaceContext, PacketStateData, PlayerBlockHistory,
     RelativeFlags, RotationData, VehicleData,
@@ -47,6 +47,9 @@ pub struct GrimPlayer {
     pub max_transaction_time_secs: i32,
     pub cancelled_packets: AtomicI32,
     pub current_tick: i32,
+    pub session_logged_vl: usize,
+    pub last_snap_setback_ms: u64,
+    pub enforcement_punished: bool,
 
     pub tx: TransactionTracker,
     pub latency: LatencyQueue,
@@ -87,6 +90,9 @@ impl GrimPlayer {
             max_transaction_time_secs: cfg.max_transaction_time,
             cancelled_packets: AtomicI32::new(0),
             current_tick: 0,
+            session_logged_vl: 0,
+            last_snap_setback_ms: 0,
+            enforcement_punished: false,
             tx: TransactionTracker::new(),
             latency: LatencyQueue::default(),
             physics: PhysicsState::default(),
@@ -594,10 +600,13 @@ impl GrimPlayer {
         datastore: &ViolationStore,
         discord: &DiscordWebhook,
         proxy_send: bool,
+        enforcement: &EnforcementConfig,
         effects: &mut Vec<SideEffect>,
     ) {
         let flags = std::mem::take(&mut self.pending_flags);
         let mut need_setback = false;
+        let mut need_snap_back = false;
+        let mut last_logged: Option<(String, usize)> = None;
         let ping_ms = self.tx.transaction_ping_ms();
         for f in flags {
             if f.request_setback {
@@ -622,6 +631,11 @@ impl GrimPlayer {
                         });
                     }
                     PunishmentAction::Log { check_name, vl, verbose } => {
+                        self.session_logged_vl = self.session_logged_vl.saturating_add(1);
+                        last_logged = Some((check_name.clone(), self.session_logged_vl));
+                        if enforcement.setback_on_log {
+                            need_snap_back = true;
+                        }
                         datastore.record(ViolationRecord::new(
                             self.uuid,
                             self.name.clone(),
@@ -662,8 +676,73 @@ impl GrimPlayer {
                 }
             }
         }
-        if need_setback {
+        if need_snap_back {
+            let now = now_millis();
+            if now.saturating_sub(self.last_snap_setback_ms) >= enforcement.setback_cooldown_ms {
+                self.last_snap_setback_ms = now;
+                if self.setback.last_known_good_position.is_none() {
+                    self.setback.last_known_good_position =
+                        Some(crate::setback::SetbackPosWithVector {
+                            pos: Vec3d::new(self.physics.x, self.physics.y, self.physics.z),
+                            vector: Vec3d::ZERO,
+                        });
+                }
+                self.execute_setback(false, true, effects);
+            }
+        } else if need_setback {
             self.execute_setback(true, false, effects);
+        }
+        if !self.enforcement_punished
+            && let Some((check_name, total_vl)) = last_logged
+        {
+            let was_kicked = datastore.was_kicked(self.uuid);
+            if was_kicked
+                && enforcement.repeat_ban_vl_threshold > 0
+                && total_vl >= enforcement.repeat_ban_vl_threshold
+            {
+                self.enforcement_punished = true;
+                let reason = enforcement
+                    .ban_message
+                    .replace("%check%", &check_name)
+                    .replace("%vl%", &total_vl.to_string());
+                let (targets, log_console) = alerts.collect_alert();
+                effects.push(SideEffect::BroadcastAlert {
+                    targets,
+                    log_console,
+                    message: format!(
+                        "[Grim] Banned {} (repeat offender: {check_name} x{total_vl})",
+                        self.name
+                    ),
+                });
+                effects.push(SideEffect::Ban {
+                    uuid: self.uuid,
+                    name: self.name.clone(),
+                    reason,
+                });
+            } else if !was_kicked
+                && enforcement.kick_vl_threshold > 0
+                && total_vl >= enforcement.kick_vl_threshold
+            {
+                self.enforcement_punished = true;
+                datastore.mark_kicked(self.uuid);
+                let reason = enforcement
+                    .kick_message
+                    .replace("%check%", &check_name)
+                    .replace("%vl%", &total_vl.to_string());
+                let (targets, log_console) = alerts.collect_alert();
+                effects.push(SideEffect::BroadcastAlert {
+                    targets,
+                    log_console,
+                    message: format!(
+                        "[Grim] Kicked {} ({check_name} x{total_vl}) - repeat offense will BAN",
+                        self.name
+                    ),
+                });
+                effects.push(SideEffect::Kick {
+                    uuid: self.uuid,
+                    reason,
+                });
+            }
         }
     }
 

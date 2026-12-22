@@ -618,6 +618,7 @@ pub fn handle_inbound(
         &state.datastore,
         &state.discord,
         cfg.alerts.proxy_send,
+        &cfg.enforcement,
         effects,
     );
     out

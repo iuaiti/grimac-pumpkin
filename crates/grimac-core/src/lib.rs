@@ -22,7 +22,7 @@ pub mod punishment;
 pub mod setback;
 pub mod world;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use pumpkin_util::GameMode;
@@ -45,6 +45,11 @@ pub enum SideEffect {
     },
     Kick {
         uuid: Uuid,
+        reason: String,
+    },
+    Ban {
+        uuid: Uuid,
+        name: String,
         reason: String,
     },
     BroadcastAlert {
@@ -80,6 +85,7 @@ pub struct GrimRuntime {
     pub config_path: PathBuf,
     pub config: GrimConfig,
     pub players: HashMap<Uuid, GrimPlayer>,
+    pub known_ops: HashSet<Uuid>,
     pub alerts: AlertManager,
     pub datastore: ViolationStore,
     pub discord: DiscordWebhook,
@@ -100,6 +106,7 @@ impl GrimRuntime {
             config_path,
             config: cfg,
             players: HashMap::new(),
+            known_ops: HashSet::new(),
             alerts,
             datastore,
             discord,
@@ -114,8 +121,20 @@ impl GrimRuntime {
         name: String,
         entity_id: i32,
         gamemode: GameMode,
+        pos: crate::math::Vec3d,
+        is_op: bool,
     ) -> Vec<SideEffect> {
-        let gp = GrimPlayer::new(uuid, name, entity_id, gamemode, &self.config);
+        let mut gp = GrimPlayer::new(uuid, name, entity_id, gamemode, &self.config);
+        gp.physics.x = pos.x;
+        gp.physics.y = pos.y;
+        gp.physics.z = pos.z;
+        gp.physics.last_x = pos.x;
+        gp.physics.last_y = pos.y;
+        gp.physics.last_z = pos.z;
+        gp.setback.last_known_good_position = Some(crate::setback::SetbackPosWithVector {
+            pos,
+            vector: crate::math::Vec3d::ZERO,
+        });
         let mut effects = Vec::new();
         if let Some((packet_id, payload)) = gp.build_ping_packet() {
             effects.push(SideEffect::SendRawPacket {
@@ -125,11 +144,36 @@ impl GrimRuntime {
             });
         }
         self.players.insert(uuid, gp);
+        effects.extend(self.sync_op_status(uuid, is_op));
+        effects
+    }
+
+    /// Auto-enable alerts once whenever a player gains OP (while keeping them fully checked/flagged).
+    pub fn sync_op_status(&mut self, uuid: Uuid, is_op: bool) -> Vec<SideEffect> {
+        let mut effects = Vec::new();
+        if is_op {
+            let newly_op = self.known_ops.insert(uuid);
+            if newly_op && self.config.enforcement.op_auto_alerts {
+                let _ = self.alerts.set_alerts(uuid, true);
+                let msg = format!(
+                    "{} Alerts auto-enabled (OP). Note: OPs are still checked & flagged.",
+                    self.config.messages.prefix
+                );
+                effects.push(SideEffect::BroadcastAlert {
+                    targets: vec![uuid],
+                    log_console: false,
+                    message: msg,
+                });
+            }
+        } else {
+            self.known_ops.remove(&uuid);
+        }
         effects
     }
 
     pub fn on_leave(&mut self, uuid: Uuid) {
         self.players.remove(&uuid);
+        self.known_ops.remove(&uuid);
         self.alerts.handle_quit(uuid);
         self.spectate.on_quit(uuid);
     }
