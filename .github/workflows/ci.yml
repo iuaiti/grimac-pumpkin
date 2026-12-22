@@ -159,6 +159,8 @@ jobs:
           set -euo pipefail
           cd smoke-run
           cat > pumpkin.toml <<'EOF'
+          allow_flight = true
+
           [telemetry]
           enabled = false
 
@@ -170,6 +172,7 @@ jobs:
           address = "127.0.0.1:25599"
           online_mode = false
           encryption = false
+          view_distance = 4
 
           [networking.bedrock]
           enabled = false
