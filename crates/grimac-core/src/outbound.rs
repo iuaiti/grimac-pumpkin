@@ -1,12 +1,16 @@
 //! Zero-panic Java `26.4.1` outbound (`clientbound::play`) packet decoders backed by
 //! PumpkinMC's exact wire layout and `pumpkin_data` registries.
 
+use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::{
     AttackRangeImpl, ConsumableImpl, EnchantmentsImpl, GliderImpl, MaxDamageImpl,
     MinimumAttackChargeImpl,
 };
 use pumpkin_data::dimension::Dimension;
+use pumpkin_data::enchantment::Enchantment;
 use pumpkin_data::entity::EntityType;
+use pumpkin_data::item::Item;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::meta_data_type::MetaDataType;
 use pumpkin_protocol::ServerPacket;
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
@@ -1023,7 +1027,7 @@ pub fn decode_entity_metadata_flags_versioned(
                 }
             }
             t if t == MetaDataType::ITEM_STACK.id => {
-                if ItemStackSerializer::read_with_version(buf, &wire_version).is_err() {
+                if decode_item_stack_versioned(buf, wire_version, false).is_none() {
                     break;
                 }
             }
@@ -1287,14 +1291,391 @@ pub fn tracked_from_item_stack(inner: &pumpkin_data::item_stack::ItemStack) -> T
     }
 }
 
+/// Skip a `SoundEvent` (`VarInt(0)` + direct string + optional range `f32`, or `VarInt(id + 1)`).
+fn skip_sound_event_wire(buf: &mut &[u8]) -> Option<()> {
+    let raw = buf.get_var_int().ok()?.0;
+    if raw == 0 {
+        let _ = buf.get_str_borrowed().ok()?;
+        if buf.get_bool().ok()? {
+            let _ = buf.get_f32_be().ok()?;
+        }
+    }
+    Some(())
+}
+
+/// Skip a registry `HolderSet` / `IdSet` (`0` = tag string, `> 0` = `len - 1` VarInts).
+fn skip_idset_wire(buf: &mut &[u8]) -> Option<()> {
+    let ty = buf.get_var_int().ok()?.0;
+    if ty == 0 {
+        let _ = buf.get_str_borrowed().ok()?;
+        Some(())
+    } else if ty > 0 {
+        let len = (ty - 1).min(4096);
+        for _ in 0..len {
+            let _ = buf.get_var_int().ok()?;
+        }
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// Skip a list of `MobEffectInstance` entries (used inside `Consumable` `ApplyEffects`).
+fn skip_status_effects_wire(buf: &mut &[u8]) -> Option<()> {
+    let len = buf.get_var_int().ok()?.0;
+    if !(0..=128).contains(&len) {
+        return None;
+    }
+    for _ in 0..len {
+        let _id = buf.get_var_int().ok()?;
+        let _amp = buf.get_var_int().ok()?;
+        let _dur = buf.get_var_int().ok()?;
+        let _ambient = buf.get_bool().ok()?;
+        let _particles = buf.get_bool().ok()?;
+        let _icon = buf.get_bool().ok()?;
+        let mut has_hidden = buf.get_bool().ok()?;
+        let mut depth = 0_usize;
+        while has_hidden {
+            if depth >= 32 {
+                return None;
+            }
+            depth += 1;
+            let _ = buf.get_var_int().ok()?;
+            let _ = buf.get_var_int().ok()?;
+            let _ = buf.get_bool().ok()?;
+            let _ = buf.get_bool().ok()?;
+            let _ = buf.get_bool().ok()?;
+            has_hidden = buf.get_bool().ok()?;
+        }
+    }
+    Some(())
+}
+
+/// Skip a `Consumable` `consume_effects` list for `1.21.4`..=`26.3`.
+fn skip_consume_effects_wire(buf: &mut &[u8], wire_version: JavaMinecraftVersion) -> Option<()> {
+    let len = buf.get_var_int().ok()?.0;
+    if !(0..=64).contains(&len) {
+        return None;
+    }
+    for _ in 0..len {
+        let ty = buf.get_var_int().ok()?.0;
+        match ty {
+            0 => {
+                skip_status_effects_wire(buf)?;
+                let _prob = buf.get_f32_be().ok()?;
+            }
+            1 => {
+                skip_idset_wire(buf)?;
+            }
+            2 => {}
+            3 => {
+                let _diameter = buf.get_f32_be().ok()?;
+                if wire_version == JavaMinecraftVersion::V_26_3 {
+                    let _directional = buf.get_bool().ok()?;
+                }
+            }
+            4 => {
+                skip_sound_event_wire(buf)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// Apply an enchantment `(enc_id, level)` pair onto a [`TrackedItem`].
+fn apply_enchantment_to_tracked(tracked: &mut TrackedItem, enc_id: i32, level: i32) {
+    let Ok(id_u8) = u8::try_from(enc_id) else {
+        return;
+    };
+    let Some(enc) = Enchantment::from_id(id_u8) else {
+        return;
+    };
+    match enc.registry_key {
+        "riptide" => tracked.riptide_level = tracked.riptide_level.max(level),
+        "knockback" => tracked.knockback_level = tracked.knockback_level.max(level),
+        "efficiency" => tracked.efficiency_level = tracked.efficiency_level.max(level),
+        "depth_strider" => tracked.depth_strider_level = tracked.depth_strider_level.max(level),
+        "swift_sneak" => tracked.swift_sneak_level = tracked.swift_sneak_level.max(level),
+        "aqua_affinity" if level > 0 => tracked.has_aqua_affinity = true,
+        "soul_speed" if level > 0 => tracked.has_soul_speed = true,
+        _ => {}
+    }
+}
+
+/// Decode a single `ItemStack` across `1.21.4`..=`26.4.1` (zero `Box::leak`), remapping pre-`26.4`
+/// item IDs and data-component type IDs back up to `26.4.1` host IDs.
+///
+/// When `allow_partial_components` is `true` (single-slot packets such as `SET_PLAYER_INVENTORY`
+/// and `CONTAINER_SET_SLOT`), encountering a rare non-anticheat component stops component parsing
+/// while preserving the exact remapped `item_id`, `count`, default item traits, and already-parsed
+/// components. When `false` (multi-slot streams such as `CONTAINER_SET_CONTENT` and `SET_ENTITY_DATA`),
+/// returns `None` so subsequent entries are never misaligned.
+pub fn decode_item_stack_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+    allow_partial_components: bool,
+) -> Option<TrackedItem> {
+    if crate::protocol_compat::is_native_host_version(wire_version) {
+        let stack = ItemStackSerializer::read_with_version(buf, &VERSION).ok()?;
+        return Some(tracked_from_serializer(&stack));
+    }
+
+    let count = buf.get_var_int().ok()?.0;
+    if count <= 0 {
+        return Some(TrackedItem::EMPTY);
+    }
+    let count_u8 = u8::try_from(count).unwrap_or(64);
+    let raw_item_id = buf.get_var_int().ok()?.0;
+    let host_item_id = crate::protocol_compat::remap_item_to_host(wire_version, raw_item_id);
+    let host_item = Item::from_id(host_item_id).unwrap_or(&Item::AIR);
+    let mut tracked = tracked_from_item_stack(&ItemStack::new(count_u8, host_item));
+    tracked.item_id = host_item_id;
+    tracked.count = count_u8;
+
+    let num_to_add = buf.get_var_int().ok()?.0;
+    let num_to_remove = buf.get_var_int().ok()?.0;
+    if num_to_add < 0 || num_to_remove < 0 || num_to_add + num_to_remove > 256 {
+        return None;
+    }
+
+    let is_1_21_4 = wire_version <= JavaMinecraftVersion::V_1_21_4;
+    for _ in 0..num_to_add {
+        let raw_comp_id = buf.get_var_int().ok()?.0;
+        // 1.21.4 removed 0-byte tooltip flags (`hide_additional_tooltip` = 15, `hide_tooltip` = 16).
+        if is_1_21_4 && matches!(raw_comp_id, 15 | 16) {
+            continue;
+        }
+        let Some(host_comp_id) =
+            crate::protocol_compat::remap_data_component_to_host(wire_version, raw_comp_id)
+        else {
+            return if allow_partial_components {
+                Some(tracked)
+            } else {
+                None
+            };
+        };
+        let Some(comp) = DataComponent::try_from_id(host_comp_id) else {
+            return if allow_partial_components {
+                Some(tracked)
+            } else {
+                None
+            };
+        };
+
+        match comp {
+            DataComponent::MaxDamage => {
+                tracked.max_damage = buf.get_var_int().ok()?.0;
+            }
+            DataComponent::Damage => {
+                tracked.damage = buf.get_var_int().ok()?.0;
+            }
+            DataComponent::Glider => {
+                tracked.has_glider = true;
+            }
+            DataComponent::Unbreakable => {
+                if is_1_21_4 {
+                    let _show = buf.get_bool().ok()?;
+                }
+            }
+            DataComponent::CreativeSlotLock
+            | DataComponent::Waxed
+            | DataComponent::MapDecorations
+            | DataComponent::DebugStickState
+            | DataComponent::Recipes
+            | DataComponent::Lock
+            | DataComponent::ContainerLoot => {}
+            DataComponent::Enchantments => {
+                let len = buf.get_var_int().ok()?.0;
+                if !(0..=256).contains(&len) {
+                    return None;
+                }
+                for _ in 0..len {
+                    let enc_id = buf.get_var_int().ok()?.0;
+                    let level = buf.get_var_int().ok()?.0;
+                    apply_enchantment_to_tracked(&mut tracked, enc_id, level);
+                }
+                if is_1_21_4 {
+                    let _show = buf.get_bool().ok()?;
+                }
+            }
+            DataComponent::StoredEnchantments => {
+                let len = buf.get_var_int().ok()?.0;
+                if !(0..=256).contains(&len) {
+                    return None;
+                }
+                for _ in 0..len {
+                    let _enc_id = buf.get_var_int().ok()?;
+                    let _level = buf.get_var_int().ok()?;
+                }
+                if is_1_21_4 {
+                    let _show = buf.get_bool().ok()?;
+                }
+            }
+            DataComponent::AttackRange => {
+                let _min_reach = buf.get_f32_be().ok()?;
+                let max_reach = buf.get_f32_be().ok()?;
+                let _min_creative = buf.get_f32_be().ok()?;
+                let _max_creative = buf.get_f32_be().ok()?;
+                let hitbox_margin = buf.get_f32_be().ok()?;
+                let _mob_factor = buf.get_f32_be().ok()?;
+                tracked.attack_range = Some((
+                    (max_reach * 1000.0) as i32,
+                    (hitbox_margin * 1000.0) as i32,
+                ));
+            }
+            DataComponent::MinimumAttackCharge => {
+                let charge = buf.get_f32_be().ok()?;
+                tracked.min_attack_charge = Some((charge * 1000.0) as i32);
+            }
+            DataComponent::Consumable => {
+                tracked.is_consumable = true;
+                let _consume_seconds = buf.get_f32_be().ok()?;
+                let _anim = buf.get_var_int().ok()?;
+                // <= 26.3 writes direct/registry SoundEvent without the 26.4 `has_sound: bool` prefix.
+                skip_sound_event_wire(buf)?;
+                let _particles = buf.get_bool().ok()?;
+                skip_consume_effects_wire(buf, wire_version)?;
+            }
+            DataComponent::Food => {
+                let _nutrition = buf.get_var_int().ok()?;
+                let _saturation = buf.get_f32_be().ok()?;
+                let _can_always_eat = buf.get_bool().ok()?;
+            }
+            DataComponent::MaxStackSize
+            | DataComponent::RepairCost
+            | DataComponent::Rarity
+            | DataComponent::Enchantable
+            | DataComponent::AdditionalTradeCost
+            | DataComponent::Dye
+            | DataComponent::MapId
+            | DataComponent::MapPostProcessing
+            | DataComponent::OminousBottleAmplifier
+            | DataComponent::BaseColor
+            | DataComponent::BlockTransformer
+            | DataComponent::VillagerFood
+            | DataComponent::ProvidesPotteryPattern
+            | DataComponent::CushionColor
+            | DataComponent::DamageType
+            | DataComponent::VillagerVariant
+            | DataComponent::WolfVariant
+            | DataComponent::WolfSoundVariant
+            | DataComponent::WolfCollar
+            | DataComponent::FoxVariant
+            | DataComponent::SalmonSize
+            | DataComponent::ParrotVariant
+            | DataComponent::TropicalFishPattern
+            | DataComponent::TropicalFishBaseColor
+            | DataComponent::TropicalFishPatternColor
+            | DataComponent::MooshroomVariant
+            | DataComponent::RabbitVariant
+            | DataComponent::PigVariant
+            | DataComponent::PigSoundVariant
+            | DataComponent::CowVariant
+            | DataComponent::CowSoundVariant
+            | DataComponent::ChickenVariant
+            | DataComponent::ChickenSoundVariant
+            | DataComponent::ZombieNautilusVariant
+            | DataComponent::FrogVariant
+            | DataComponent::HorseVariant
+            | DataComponent::LlamaVariant
+            | DataComponent::AxolotlVariant
+            | DataComponent::CatVariant
+            | DataComponent::CatSoundVariant
+            | DataComponent::CatCollar
+            | DataComponent::SheepColor
+            | DataComponent::ShulkerColor => {
+                let _ = buf.get_var_int().ok()?;
+            }
+            DataComponent::PotionDurationScale => {
+                let _ = buf.get_f32_be().ok()?;
+            }
+            DataComponent::DyedColor => {
+                let _ = buf.get_i32_be().ok()?;
+                if is_1_21_4 {
+                    let _show = buf.get_bool().ok()?;
+                }
+            }
+            DataComponent::EnchantmentGlintOverride => {
+                let _ = buf.get_bool().ok()?;
+            }
+            DataComponent::ItemModel
+            | DataComponent::TooltipStyle
+            | DataComponent::NoteBlockSound
+            | DataComponent::ProvidesBannerPatterns => {
+                let _ = buf.get_str_borrowed().ok()?;
+            }
+            DataComponent::CustomData
+            | DataComponent::CustomName
+            | DataComponent::ItemName
+            | DataComponent::IntangibleProjectile
+            | DataComponent::BucketEntityData
+            | DataComponent::DispenseBehavior => {
+                skip_unnamed_nbt(buf)?;
+            }
+            DataComponent::Lore => {
+                let len = buf.get_var_int().ok()?.0;
+                if !(0..=256).contains(&len) {
+                    return None;
+                }
+                for _ in 0..len {
+                    skip_unnamed_nbt(buf)?;
+                }
+            }
+            DataComponent::TooltipDisplay => {
+                let _hide = buf.get_bool().ok()?;
+                let len = buf.get_var_int().ok()?.0;
+                if !(0..=256).contains(&len) {
+                    return None;
+                }
+                for _ in 0..len {
+                    let _ = buf.get_var_int().ok()?;
+                }
+            }
+            DataComponent::UseCooldown => {
+                let _secs = buf.get_f32_be().ok()?;
+                if buf.get_bool().ok()? {
+                    let _group = buf.get_str_borrowed().ok()?;
+                }
+            }
+            _ => {
+                return if allow_partial_components {
+                    Some(tracked)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
+    for _ in 0..num_to_remove {
+        let raw_comp_id = buf.get_var_int().ok()?.0;
+        if let Some(host_comp_id) =
+            crate::protocol_compat::remap_data_component_to_host(wire_version, raw_comp_id)
+            && let Some(comp) = DataComponent::try_from_id(host_comp_id)
+        {
+            match comp {
+                DataComponent::Glider => tracked.has_glider = false,
+                DataComponent::Consumable => tracked.is_consumable = false,
+                DataComponent::MaxDamage => tracked.max_damage = 0,
+                DataComponent::AttackRange => tracked.attack_range = None,
+                DataComponent::MinimumAttackCharge => tracked.min_attack_charge = None,
+                _ => {}
+            }
+        }
+    }
+
+    Some(tracked)
+}
+
 /// Decode `SET_PLAYER_INVENTORY` across `1.21.4`..=`26.4.1` (zero `Box::leak`).
 pub fn decode_set_player_inventory_versioned(
     buf: &mut &[u8],
     wire_version: JavaMinecraftVersion,
 ) -> Option<(i32, TrackedItem)> {
     let slot = buf.get_var_int().ok()?.0;
-    let stack = ItemStackSerializer::read_with_version(buf, &wire_version).ok()?;
-    Some((slot, tracked_from_serializer(&stack)))
+    let item = decode_item_stack_versioned(buf, wire_version, true)?;
+    Some((slot, item))
 }
 
 /// Decode `SET_PLAYER_INVENTORY` (`26.4.1`, zero `Box::leak`).
@@ -1310,8 +1691,8 @@ pub fn decode_set_container_slot_versioned(
     let window_id = buf.get_container_id(&wire_version).ok()?.0;
     let state_id = buf.get_var_int().ok()?.0;
     let slot = buf.get_i16_be().ok()?;
-    let stack = ItemStackSerializer::read_with_version(buf, &wire_version).ok()?;
-    Some((window_id, state_id, slot, tracked_from_serializer(&stack)))
+    let item = decode_item_stack_versioned(buf, wire_version, true)?;
+    Some((window_id, state_id, slot, item))
 }
 
 /// Decode `CONTAINER_SET_SLOT` (`26.4.1`, zero `Box::leak`).
@@ -1332,10 +1713,9 @@ pub fn decode_set_container_content_versioned(
     }
     let mut items = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let stack = ItemStackSerializer::read_with_version(buf, &wire_version).ok()?;
-        items.push(tracked_from_serializer(&stack));
+        items.push(decode_item_stack_versioned(buf, wire_version, false)?);
     }
-    let _carried = ItemStackSerializer::read_with_version(buf, &wire_version).ok()?;
+    let _carried = decode_item_stack_versioned(buf, wire_version, true);
     Some((window_id, state_id, items))
 }
 

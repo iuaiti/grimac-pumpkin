@@ -12,7 +12,7 @@ use grimac_core::math::Vec3d;
 use grimac_core::outbound::{
     decode_chunk_column, decode_chunk_column_versioned, decode_entity_metadata_flags_versioned,
     decode_entity_pos_delta_versioned, decode_entity_position_sync_versioned,
-    decode_explode_versioned,
+    decode_explode_versioned, decode_set_container_content_versioned,
 };
 use grimac_core::packets::{
     handle_inbound_for_version, handle_outbound_for_version,
@@ -20,12 +20,14 @@ use grimac_core::packets::{
 };
 use grimac_core::protocol_compat::{
     ALL_VIA_VERSIONS, ViaOrder, detect_outbound_via_order, remap_attribute_to_host,
-    remap_block_state_to_host, remap_cb_from_host, remap_entity_type_to_host,
-    remap_sb_from_host, remap_sb_to_host,
+    remap_block_state_to_host, remap_cb_from_host, remap_data_component_to_host,
+    remap_entity_type_to_host, remap_item_to_host, remap_sb_from_host, remap_sb_to_host,
 };
 use grimac_core::{GrimRuntime, SideEffect};
 use pumpkin_data::Block;
 use pumpkin_data::attributes::Attributes;
+use pumpkin_data::data_component::DataComponent;
+use pumpkin_data::enchantment::Enchantment;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
@@ -1657,5 +1659,166 @@ fn all_9_pumpkinvia_versions_combat_explode_and_legacy_packets() {
                 "SET_ENTITY_DATA legacy CompoundTag(16) skip failed on {ver:?}"
             );
         }
+    }
+}
+
+// ============================================================================
+// TEST 11: ALL 9 PumpkinVia versions (`1.21.4`..=`26.3`) ViaBeforeGrim item &
+//          data-component o2n decoding (Bow/Elytra/GoldenApple/Sword + Enchants
+//          + 1.21.4 legacy flags + NoSlow cheat detection)
+// ============================================================================
+#[test]
+fn all_9_pumpkinvia_versions_viabeforegrim_item_and_component_o2n() {
+    let bow_client: [i32; 9] = [832, 841, 858, 858, 894, 894, 895, 922, 1008];
+    let elytra_client: [i32; 9] = [802, 809, 826, 826, 862, 862, 863, 890, 974];
+    let gapple_client: [i32; 9] = [915, 924, 941, 941, 986, 986, 987, 1014, 1100];
+    let sword_client: [i32; 9] = [869, 878, 895, 895, 936, 936, 937, 964, 1050];
+    let comp_ench_client: [i32; 9] = [10, 10, 10, 10, 10, 13, 13, 13, 13];
+    let comp_glider_client: [i32; 9] = [30, 30, 30, 30, 30, 34, 34, 34, 34];
+
+    assert_eq!(
+        remap_data_component_to_host(V1214, 15),
+        None,
+        "1.21.4 removed hide_additional_tooltip must map to None"
+    );
+    assert_eq!(
+        remap_data_component_to_host(V1214, 16),
+        None,
+        "1.21.4 removed hide_tooltip must map to None"
+    );
+
+    for (idx, ver) in ALL_VIA_VERSIONS.into_iter().enumerate() {
+        // 1. Direct o2n table checks for items & data components
+        assert_eq!(remap_item_to_host(ver, bow_client[idx]), Item::BOW.id);
+        assert_eq!(remap_item_to_host(ver, elytra_client[idx]), Item::ELYTRA.id);
+        assert_eq!(
+            remap_item_to_host(ver, gapple_client[idx]),
+            Item::GOLDEN_APPLE.id
+        );
+        assert_eq!(
+            remap_item_to_host(ver, sword_client[idx]),
+            Item::DIAMOND_SWORD.id
+        );
+        assert_eq!(
+            remap_data_component_to_host(ver, comp_ench_client[idx]),
+            Some(DataComponent::Enchantments.to_id())
+        );
+        assert_eq!(
+            remap_data_component_to_host(ver, comp_glider_client[idx]),
+            Some(DataComponent::Glider.to_id())
+        );
+
+        let is_1_21_4 = ver <= V1214;
+
+        // 2. Multi-slot CONTAINER_SET_CONTENT with 1.21.4 legacy hide_tooltip(16),
+        //    Enchantments(riptide=3), and Elytra with Glider + Damage!
+        let mut cbuf = Vec::new();
+        assert!(cbuf.write_var_int(&VarInt(0)).is_ok()); // window_id = 0
+        assert!(cbuf.write_var_int(&VarInt(1)).is_ok()); // state_id = 1
+        assert!(cbuf.write_var_int(&VarInt(3)).is_ok()); // 3 slots
+        // Slot 0: enchanted trident-like sword with Riptide 3 (+ 1.21.4 hide_tooltip=16)
+        assert!(cbuf.write_var_int(&VarInt(1)).is_ok()); // count = 1
+        assert!(cbuf.write_var_int(&VarInt(sword_client[idx])).is_ok());
+        let add_cnt = if is_1_21_4 { 2 } else { 1 };
+        assert!(cbuf.write_var_int(&VarInt(add_cnt)).is_ok());
+        assert!(cbuf.write_var_int(&VarInt(0)).is_ok()); // 0 removed
+        if is_1_21_4 {
+            assert!(cbuf.write_var_int(&VarInt(16)).is_ok()); // 0-byte hide_tooltip
+        }
+        assert!(cbuf.write_var_int(&VarInt(comp_ench_client[idx])).is_ok());
+        assert!(cbuf.write_var_int(&VarInt(1)).is_ok()); // 1 enchantment
+        assert!(cbuf.write_var_int(&VarInt(i32::from(Enchantment::RIPTIDE.id))).is_ok());
+        assert!(cbuf.write_var_int(&VarInt(3)).is_ok()); // level 3
+        if is_1_21_4 {
+            assert!(cbuf.write_bool(true).is_ok()); // 1.21.4 show_in_tooltip
+        }
+        // Slot 1: Elytra with Damage=12 and explicit Glider
+        assert!(cbuf.write_var_int(&VarInt(1)).is_ok());
+        assert!(cbuf.write_var_int(&VarInt(elytra_client[idx])).is_ok());
+        assert!(cbuf.write_var_int(&VarInt(2)).is_ok()); // Damage + Glider
+        assert!(cbuf.write_var_int(&VarInt(0)).is_ok());
+        assert!(cbuf.write_var_int(&VarInt(3)).is_ok()); // Damage = 3 across all versions
+        assert!(cbuf.write_var_int(&VarInt(12)).is_ok());
+        assert!(cbuf.write_var_int(&VarInt(comp_glider_client[idx])).is_ok()); // 0-byte Glider
+        // Slot 2: Golden Apple (0 patch components)
+        assert!(cbuf.write_var_int(&VarInt(4)).is_ok());
+        assert!(cbuf.write_var_int(&VarInt(gapple_client[idx])).is_ok());
+        assert!(cbuf.write_var_int(&VarInt(0)).is_ok());
+        assert!(cbuf.write_var_int(&VarInt(0)).is_ok());
+        // Carried item: empty
+        assert!(cbuf.write_var_int(&VarInt(0)).is_ok());
+
+        let decoded_content = decode_set_container_content_versioned(&mut cbuf.as_slice(), ver);
+        assert!(
+            decoded_content.is_some(),
+            "CONTAINER_SET_CONTENT decode failed on {ver:?}"
+        );
+        if let Some((win, st, items)) = decoded_content {
+            assert_eq!((win, st, items.len()), (0, 1, 3));
+            assert_eq!(items[0].item_id, Item::DIAMOND_SWORD.id);
+            assert_eq!(items[0].riptide_level, 3, "Riptide enchant missed on {ver:?}");
+            assert_eq!(items[1].item_id, Item::ELYTRA.id);
+            assert!(items[1].has_glider, "Elytra glider flag missed on {ver:?}");
+            assert_eq!(items[1].damage, 12, "Elytra damage missed on {ver:?}");
+            assert!(items[1].max_damage > 0, "Elytra default max_damage missed on {ver:?}");
+            assert_eq!(items[2].item_id, Item::GOLDEN_APPLE.id);
+            assert!(items[2].is_consumable, "Golden Apple consumable default missed on {ver:?}");
+        }
+
+        // 3. End-to-end ViaBeforeGrim NoSlow cheat caught with remapped client-version Bow!
+        let mut h = SessionHarness::new(
+            &format!("vbg_item_noslow_{ver:?}"),
+            "ViaBowBot",
+            ver,
+            ViaOrder::ViaBeforeGrim,
+            false,
+            None,
+            |_| {},
+        );
+        // Send SET_PLAYER_INVENTORY(slot 0 = client-version Bow, 0 patch components)
+        let mut inv_buf = Vec::new();
+        assert!(inv_buf.write_var_int(&VarInt(0)).is_ok());
+        assert!(inv_buf.write_var_int(&VarInt(1)).is_ok());
+        assert!(inv_buf.write_var_int(&VarInt(bow_client[idx])).is_ok());
+        assert!(inv_buf.write_var_int(&VarInt(0)).is_ok());
+        assert!(inv_buf.write_var_int(&VarInt(0)).is_ok());
+        h.send_outbound(clientbound::play::SET_PLAYER_INVENTORY.0, &inv_buf);
+        h.ack_all_pings();
+
+        assert_eq!(
+            h.rt.players.get(&h.uuid).map(|p| p.inventory.held_item().item_id),
+            Some(Item::BOW.id),
+            "ViaBeforeGrim SET_PLAYER_INVENTORY bow o2n failed on {ver:?}"
+        );
+
+        let use_pkt = SUseItem {
+            hand: VarInt(0),
+            sequence: VarInt(1),
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let _ = h.send_inbound_raw(serverbound::play::USE_ITEM.0, &enc(&use_pkt, V2641));
+        assert!(
+            h.rt.players.get(&h.uuid).is_some_and(|p| p.packet_state.is_slowed_by_using_item()),
+            "Remapped bow on {ver:?} must activate slowed_by_using_item"
+        );
+        h.set_sprinting(true);
+        h.send_input(true, false, true);
+        let mut z = 8.5_f64;
+        let mut saw_flag = false;
+        for _ in 0..8 {
+            z += 0.28;
+            let (_, fx) = h.send_pos_ground(8.5, 64.0, z, true);
+            let _ = h.send_tick_end();
+            if fx.iter().any(|e| {
+                matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("NoSlow") || message.contains("Simulation"))
+            }) {
+                saw_flag = true;
+            }
+        }
+        assert!(
+            saw_flag,
+            "NoSlow cheat with ViaBeforeGrim remapped Bow must flag on {ver:?}"
+        );
     }
 }

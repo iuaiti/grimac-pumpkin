@@ -315,7 +315,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 send_reply(
                     &sender,
                     &format!(
-                        "{prefix} GrimAC-Pumpkin WASM v{} (WIT 0.2.1, target MC 26.4.1)",
+                        "{prefix} GrimAC-Pumpkin WASM v{} (WIT 0.2.1, MC 1.21.4..=26.3 PumpkinVia + native 26.4/26.4.1)",
                         env!("CARGO_PKG_VERSION")
                     ),
                 );
@@ -595,6 +595,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                         "wit": "0.2.1",
                         "version": env!("CARGO_PKG_VERSION"),
                         "target_mc": "26.4.1",
+                        "supported_mc": "1.21.4..=26.4.1",
                         "players": rt.players.len(),
                         "datastore_records": rt.datastore.total_count(),
                         "kicked_offenders": rt.datastore.kicked_count(),

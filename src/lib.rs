@@ -400,7 +400,7 @@ impl Plugin for GrimWasmPlugin {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             authors: vec!["GrimAC-Pumpkin Port".to_owned()],
             description:
-                "WASM port of GrimAC simulation anticheat engine for PumpkinMC (Java 26.4.1)"
+                "WASM port of GrimAC simulation anticheat engine for PumpkinMC (Java 1.21.4..=26.4.1 via PumpkinVia + native 26.4.1)"
                     .to_owned(),
             dependencies: Vec::new(),
             permissions: vec!["fs.write.data".to_owned()],
@@ -474,7 +474,9 @@ impl Plugin for GrimWasmPlugin {
         commands::register_permissions(&context);
         commands::register_all(&context).await;
         context.reload_commands_for_everyone().await;
-        tracing::info!("GrimAC-Pumpkin WASM loaded (WIT 0.2.1, target MC 26.4.1)");
+        tracing::info!(
+            "GrimAC-Pumpkin WASM loaded (WIT 0.2.1, MC 1.21.4..=26.3 via PumpkinVia + native 26.4/26.4.1)"
+        );
         Ok(())
     }
 

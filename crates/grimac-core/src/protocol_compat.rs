@@ -15,8 +15,8 @@ use pumpkin_data::packet::clientbound;
 use pumpkin_util::version::JavaMinecraftVersion;
 
 pub use crate::protocol_tables::{
-    ATTRIBUTE_O2N_HOPS, BLOCK_STATE_O2N_HOPS, CB_PLAY_REMAP, ENTITY_TYPE_O2N_HOPS,
-    MOB_EFFECT_O2N_HOPS, SB_PLAY_REMAP,
+    ATTRIBUTE_O2N_HOPS, BLOCK_STATE_O2N_HOPS, CB_PLAY_REMAP, DATA_COMPONENT_O2N_HOPS,
+    ENTITY_TYPE_O2N_HOPS, ITEM_O2N_HOPS, MOB_EFFECT_O2N_HOPS, SB_PLAY_REMAP,
 };
 
 /// Every client version translated by `pumpkinvia.wasm` (`1.21.4` through `26.3`).
@@ -192,23 +192,36 @@ fn apply_o2n_runs(runs: &[(u16, u16, i16)], id: i32) -> Option<i32> {
     None
 }
 
+/// Chain forward (`old -> new`) registry hops from `version` (`1.21.4`..=`26.3`) up to `26.4.1`,
+/// returning `None` if any hop marks the ID as removed/unmapped.
+#[inline]
+fn chain_o2n_hops_opt(
+    hops: &[&[(u16, u16, i16)]; 9],
+    version: JavaMinecraftVersion,
+    id: i32,
+) -> Option<i32> {
+    if id < 0 {
+        return None;
+    }
+    if is_native_host_version(version) {
+        return Some(id);
+    }
+    let start_hop = via_table_index(version)?;
+    let mut cur = id;
+    for hop in &hops[start_hop..9] {
+        let next = apply_o2n_runs(hop, cur)?;
+        if next < 0 {
+            return None;
+        }
+        cur = next;
+    }
+    Some(cur)
+}
+
 /// Chain forward (`old -> new`) registry hops from `version` (`1.21.4`..=`26.3`) up to `26.4.1`.
 #[inline]
 fn chain_o2n_hops(hops: &[&[(u16, u16, i16)]; 9], version: JavaMinecraftVersion, id: i32) -> i32 {
-    if is_native_host_version(version) || id < 0 {
-        return id;
-    }
-    let Some(start_hop) = via_table_index(version) else {
-        return id;
-    };
-    let mut cur = id;
-    for hop in &hops[start_hop..9] {
-        match apply_o2n_runs(hop, cur) {
-            Some(next) if next >= 0 => cur = next,
-            _ => return id,
-        }
-    }
-    cur
+    chain_o2n_hops_opt(hops, version, id).unwrap_or(id)
 }
 
 /// Remap a client-version block state ID (`1.21.4`..=`26.3`) back to its exact `26.4.1` `BlockStateId`.
@@ -220,6 +233,26 @@ pub fn remap_block_state_to_host(version: JavaMinecraftVersion, state_id: u16) -
     }
     let mapped = chain_o2n_hops(&BLOCK_STATE_O2N_HOPS, version, i32::from(state_id));
     u16::try_from(mapped).unwrap_or(0)
+}
+
+/// Remap a client-version item ID (`1.21.4`..=`26.3`) back to its exact `26.4.1` `Item` ID.
+#[inline]
+#[must_use]
+pub fn remap_item_to_host(version: JavaMinecraftVersion, item_id: i32) -> u16 {
+    if item_id <= 0 {
+        return 0;
+    }
+    let mapped = chain_o2n_hops(&ITEM_O2N_HOPS, version, item_id);
+    u16::try_from(mapped).unwrap_or(0)
+}
+
+/// Remap a client-version data component type ID (`1.21.4`..=`26.3`) back to its `26.4.1` ID,
+/// returning `None` for removed legacy components (e.g. `1.21.4` `hide_tooltip` / `hide_additional_tooltip`).
+#[inline]
+#[must_use]
+pub fn remap_data_component_to_host(version: JavaMinecraftVersion, comp_id: i32) -> Option<u8> {
+    let mapped = chain_o2n_hops_opt(&DATA_COMPONENT_O2N_HOPS, version, comp_id)?;
+    u8::try_from(mapped).ok()
 }
 
 /// Remap a client-version entity type ID (`1.21.4`..=`26.3`) back to its exact `26.4.1` `EntityType` ID.
