@@ -42,6 +42,8 @@ pub struct SetbackTeleportUtil {
     pub cheat_vehicle_interpolation_delay: i32,
     pub required_setback: Option<SetBackData>,
     pub last_world_resync_ms: u64,
+    pub last_teleport_sent_ms: u64,
+    pub post_teleport_grace_ticks: i32,
 }
 
 impl SetbackTeleportUtil {
@@ -55,6 +57,29 @@ impl SetbackTeleportUtil {
         })
     }
 
+    /// Returns `true` while a teleport or setback is still within its expected RTT window.
+    /// Suppresses duplicate setbacks and stale-position false flags on high-ping connections.
+    #[must_use]
+    pub fn has_inflight_teleport(&self, ping_ms: i64) -> bool {
+        let Some(latest) = self.pending_teleports.back() else {
+            return false;
+        };
+        let window_ms = ((ping_ms.max(0) as u64).saturating_mul(2).saturating_add(450)).clamp(700, 4_000);
+        now_millis().saturating_sub(latest.sent_ms) < window_ms
+    }
+
+    /// Returns `true` when post-teleport settle grace is active (after accepting a teleport).
+    #[must_use]
+    pub const fn in_post_teleport_grace(&self) -> bool {
+        self.post_teleport_grace_ticks > 0
+    }
+
+    pub const fn tick_grace(&mut self) {
+        if self.post_teleport_grace_ticks > 0 {
+            self.post_teleport_grace_ticks -= 1;
+        }
+    }
+
     #[must_use]
     pub fn inside_unloaded_chunk(&self, world: &CompensatedWorld, x: f64, z: f64, tx_received: i32, disable_grim: bool) -> bool {
         if disable_grim {
@@ -64,7 +89,7 @@ impl SetbackTeleportUtil {
         let cz = (z.floor() as i32) >> 4;
         match world.get_column(cx, cz) {
             None => true,
-            Some(col) => col.transaction >= tx_received || !self.has_accepted_spawn_teleport,
+            Some(col) => col.transaction > tx_received,
         }
     }
 
@@ -86,6 +111,8 @@ impl SetbackTeleportUtil {
         plugin: bool,
         teleport_id: i32,
     ) {
+        let now = now_millis();
+        self.last_teleport_sent_ms = now;
         let data = TeleportData {
             location,
             yaw,
@@ -94,8 +121,12 @@ impl SetbackTeleportUtil {
             flags,
             transaction,
             teleport_id,
+            sent_ms: now,
         };
-        self.pending_teleports.push_back(data.clone());
+        while self.pending_teleports.len() >= 12 {
+            let _ = self.pending_teleports.pop_front();
+        }
+        self.pending_teleports.push_back(data);
         let base = self
             .last_known_good_position
             .as_ref()
@@ -126,6 +157,7 @@ impl SetbackTeleportUtil {
                 flags: RelativeFlags::YAW.or(RelativeFlags::PITCH),
                 transaction,
                 teleport_id,
+                sent_ms: now,
             },
             yaw,
             pitch,
@@ -142,19 +174,89 @@ impl SetbackTeleportUtil {
         });
     }
 
-    /// Validate inbound teleport confirm (26.3+ / 26.4.1 includes echoed pos/yaw/pitch).
+    /// Validate inbound teleport confirm (`26.3+`/`26.4.1` native AND `1.21.4-26.2` via PumpkinVia).
+    ///
+    /// Matches by `teleport_id` first so older clients via PumpkinVia (where `SPlayPong` arrives
+    /// before the synthesized `ACCEPT_TELEPORTATION`) and high-ping connections never get stuck
+    /// in an infinite rubberband loop.
+    #[allow(clippy::too_many_arguments)]
     pub fn check_teleport_queue(
         &mut self,
+        teleport_id: i32,
         player_pos: Vec3d,
         rx_pos: Vec3d,
         rx_yaw: f32,
         rx_pitch: f32,
         tx_received: i32,
         movement_threshold: f64,
+        ping_ms: i64,
+        grace_ticks: i32,
     ) -> (TeleportAcceptData, Vec<SetbackAction>) {
         let mut actions = Vec::new();
         let mut accept = TeleportAcceptData::default();
+        let now = now_millis();
 
+        // 1. Primary match by exact `teleport_id` (works for both native 26.4.1 and PumpkinVia <= 26.2).
+        if let Some(idx) = self
+            .pending_teleports
+            .iter()
+            .position(|tp| tp.teleport_id == teleport_id)
+        {
+            let tp = self.pending_teleports[idx].clone();
+            let expected = Vec3d::new(
+                if tp.flags.has(RelativeFlags::X) {
+                    player_pos.x + tp.location.x
+                } else {
+                    tp.location.x
+                },
+                if tp.flags.has(RelativeFlags::Y) {
+                    player_pos.y + tp.location.y
+                } else {
+                    tp.location.y
+                },
+                if tp.flags.has(RelativeFlags::Z) {
+                    player_pos.z + tp.location.z
+                } else {
+                    tp.location.z
+                },
+            )
+            .clamp_world();
+            let threshold = if tp.flags.is_relative_pos() {
+                movement_threshold.max(0.05)
+            } else {
+                1.0E-3
+            };
+            let matches_pos = (expected.x - rx_pos.x).abs() <= threshold
+                && (expected.y - rx_pos.y).abs() <= threshold
+                && (expected.z - rx_pos.z).abs() <= threshold;
+            // Accept by ID when position/rotation match, OR when it is a server/Via teleport
+            // whose echoed position came from a relative flag or slightly older position.
+            if matches_pos || tp.flags.is_relative_pos() || tp.is_valid_rotation(rx_yaw, rx_pitch) {
+                for _ in 0..=idx {
+                    let _ = self.pending_teleports.pop_front();
+                }
+                self.has_accepted_spawn_teleport = true;
+                self.block_offsets = false;
+                self.post_teleport_grace_ticks = self.post_teleport_grace_ticks.max(grace_ticks);
+                if let Some(ref mut req) = self.required_setback
+                    && (req.teleport_data.teleport_id == tp.teleport_id
+                        || self.pending_teleports.is_empty())
+                {
+                    req.is_complete = true;
+                    accept.setback = Some(req.clone());
+                }
+                self.last_known_good_position = Some(SetbackPosWithVector {
+                    pos: rx_pos,
+                    vector: Vec3d::ZERO,
+                });
+                accept.is_teleport = true;
+                accept.teleport_data = Some(tp);
+                return (accept, actions);
+            }
+        }
+
+        // 2. Fallback: prune genuinely stale/ignored teleports without spawning an infinite resend loop.
+        let stale_ms = (ping_ms.max(0) as u64).saturating_mul(3).saturating_add(2_500);
         while let Some(tp) = self.pending_teleports.front().cloned() {
             let expected = Vec3d::new(
                 if tp.flags.has(RelativeFlags::X) {
@@ -175,47 +277,42 @@ impl SetbackTeleportUtil {
             )
             .clamp_world();
             let threshold = if tp.flags.is_relative_pos() {
-                movement_threshold
+                movement_threshold.max(0.05)
             } else {
-                0.0
+                1.0E-3
             };
             let matches_pos = (expected.x - rx_pos.x).abs() <= threshold
                 && (expected.y - rx_pos.y).abs() <= threshold
                 && (expected.z - rx_pos.z).abs() <= threshold;
 
-            if tx_received == tp.transaction && matches_pos && tp.is_valid_rotation(rx_yaw, rx_pitch)
-            {
+            if matches_pos && tp.is_valid_rotation(rx_yaw, rx_pitch) {
                 let _ = self.pending_teleports.pop_front();
                 self.has_accepted_spawn_teleport = true;
                 self.block_offsets = false;
+                self.post_teleport_grace_ticks = self.post_teleport_grace_ticks.max(grace_ticks);
                 if let Some(ref mut req) = self.required_setback
-                    && req.teleport_data.transaction == tp.transaction
+                    && (req.teleport_data.transaction == tp.transaction
+                        || self.pending_teleports.is_empty())
                 {
                     req.is_complete = true;
                     accept.setback = Some(req.clone());
                 }
+                self.last_known_good_position = Some(SetbackPosWithVector {
+                    pos: rx_pos,
+                    vector: Vec3d::ZERO,
+                });
                 accept.is_teleport = true;
                 accept.teleport_data = Some(tp);
                 break;
             }
-            if tx_received > tp.transaction {
+            if tx_received > tp.transaction + 6 && now.saturating_sub(tp.sent_ms) > stale_ms {
                 actions.push(SetbackAction::FlagBadPacketsN);
                 let _ = self.pending_teleports.pop_front();
-                if let Some(ref mut req) = self.required_setback {
-                    req.is_plugin = false;
-                }
-                if self.pending_teleports.is_empty()
-                    && let Some(ref req) = self.required_setback
-                {
-                    actions.push(SetbackAction::SendTeleport {
-                        pos: req.teleport_data.location,
-                        yaw: 0.0,
-                        pitch: 0.0,
-                        teleport_id: req.teleport_data.teleport_id,
-                        flags: RelativeFlags::YAW.or(RelativeFlags::PITCH),
-                        velocity: req.velocity,
-                        eject_vehicle: req.vehicle,
-                    });
+                if self.pending_teleports.is_empty() {
+                    self.block_offsets = false;
+                    if let Some(ref mut req) = self.required_setback {
+                        req.is_complete = true;
+                    }
                 }
             } else {
                 break;
@@ -282,6 +379,7 @@ impl SetbackTeleportUtil {
     }
 
     /// Build a violation or force-resync setback matching `blockMovementsUntilResync`.
+    /// Uses ping-aware cooldowns and suppresses stacked setbacks while a teleport is already in flight.
     #[allow(clippy::too_many_arguments)]
     pub fn build_setback(
         &mut self,
@@ -296,17 +394,24 @@ impl SetbackTeleportUtil {
         gravity: f64,
         disable_grim: bool,
         no_setback_perm: bool,
+        ping_ms: i64,
+        base_cooldown_ms: u64,
     ) -> Option<SetbackAction> {
         if disable_grim || no_setback_perm {
             return None;
         }
         let good = self.last_known_good_position.clone()?;
+        let now = now_millis();
+        let effective_cooldown = base_cooldown_ms
+            .max((ping_ms.max(0) as u64).saturating_mul(2).saturating_add(300))
+            .min(3_000);
+        if now.saturating_sub(self.last_world_resync_ms) < effective_cooldown
+            || self.has_inflight_teleport(ping_ms)
+        {
+            return None;
+        }
         if let Some(ref mut req) = self.required_setback {
             req.is_plugin = false;
-        }
-        let now = now_millis();
-        if self.is_pending_setback() && now.saturating_sub(self.last_world_resync_ms) < 500 {
-            return None;
         }
         self.last_world_resync_ms = now;
         let mut target_pos = good.pos;

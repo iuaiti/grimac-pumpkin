@@ -1,7 +1,7 @@
 //! Per-player `GrimPlayer` uniting physics state, latency compensation,
 //! world/entity/inventory replicas, setback utility, and all check suites.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use pumpkin_data::BlockStateId;
@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::SideEffect;
 
 use crate::checks::{CheckSuite, FlagEvent};
-use crate::config::{EnforcementConfig, GrimConfig};
+use crate::config::GrimConfig;
 use crate::data::{
     BlockBreakContext, BlockPlaceContext, PacketStateData, PlayerBlockHistory,
     RelativeFlags, RotationData, VehicleData,
@@ -25,12 +25,113 @@ use crate::entities::{
     CompensatedCameraEntity, CompensatedCooldown, CompensatedEntities, CompensatedFireworks,
     CompensatedInventory,
 };
-use crate::latency::{LatencyQueue, LatencyTask, TransactionTracker, now_millis, now_nanos};
-use crate::math::Vec3d;
+use crate::flag_config::FlagConfig;
+use crate::latency::{LatencyQueue, LatencyTask, PingChannel, TransactionTracker, now_millis, now_nanos};
+use crate::math::{Aabb, Vec3d};
 use crate::prediction::PhysicsState;
-use crate::punishment::{AlertManager, PunishmentAction, PunishmentManager};
+use crate::punishment::{AlertManager, PunishmentManager};
 use crate::setback::{SetbackAction, SetbackTeleportUtil};
 use crate::world::CompensatedWorld;
+
+/// Rolling time-window VL tracker per flag category + global weighted VL.
+/// Automatically expires old violations after `vl_expire_seconds` so rare micro-glitches
+/// never accumulate over an entire play session into a false ban.
+#[derive(Debug, Default)]
+pub struct RollingVlTracker {
+    entries: VecDeque<(u64, String, usize)>,
+    per_category: HashMap<String, usize>,
+    global_weighted: usize,
+    last_alert_vl: HashMap<String, usize>,
+    last_warn_vl: HashMap<String, usize>,
+    pub last_global_warn_vl: usize,
+}
+
+impl RollingVlTracker {
+    pub fn expire(&mut self, now_ms: u64, window_ms: u64) {
+        while let Some((ts, _, _)) = self.entries.front() {
+            if now_ms.saturating_sub(*ts) > window_ms {
+                if let Some((_, cat, weight)) = self.entries.pop_front() {
+                    self.global_weighted = self.global_weighted.saturating_sub(weight);
+                    if let Some(cnt) = self.per_category.get_mut(&cat) {
+                        if *cnt <= 1 {
+                            self.per_category.remove(&cat);
+                            self.last_alert_vl.remove(&cat);
+                            self.last_warn_vl.remove(&cat);
+                        } else {
+                            *cnt -= 1;
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if self.global_weighted == 0 {
+            self.last_global_warn_vl = 0;
+        }
+    }
+
+    pub fn record(&mut self, now_ms: u64, window_ms: u64, category: &str, weight: usize) -> (usize, usize) {
+        self.expire(now_ms, window_ms);
+        self.entries.push_back((now_ms, category.to_owned(), weight));
+        let cat_vl = self.per_category.entry(category.to_owned()).or_insert(0);
+        *cat_vl = cat_vl.saturating_add(1);
+        self.global_weighted = self.global_weighted.saturating_add(weight);
+        (*cat_vl, self.global_weighted)
+    }
+
+    #[must_use]
+    pub fn should_fire_alert(&mut self, category: &str, vl: usize, min_vl: usize, interval: usize) -> bool {
+        if min_vl == 0 || vl < min_vl {
+            return false;
+        }
+        match self.last_alert_vl.get(category).copied() {
+            None => {
+                self.last_alert_vl.insert(category.to_owned(), vl);
+                true
+            }
+            Some(prev) => {
+                if interval > 0 && vl >= prev.saturating_add(interval) {
+                    self.last_alert_vl.insert(category.to_owned(), vl);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn should_fire_warn(&mut self, category: &str, vl: usize, min_vl: usize, interval: usize) -> bool {
+        if min_vl == 0 || vl < min_vl {
+            return false;
+        }
+        match self.last_warn_vl.get(category).copied() {
+            None => {
+                self.last_warn_vl.insert(category.to_owned(), vl);
+                true
+            }
+            Some(prev) => {
+                if interval > 0 && vl >= prev.saturating_add(interval) {
+                    self.last_warn_vl.insert(category.to_owned(), vl);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn category_vl(&self, category: &str) -> usize {
+        self.per_category.get(category).copied().unwrap_or(0)
+    }
+
+    #[must_use]
+    pub const fn global_vl(&self) -> usize {
+        self.global_weighted
+    }
+}
 
 /// Complete per-player anticheat state matching `ac.grim.grimac.player.GrimPlayer`.
 pub struct GrimPlayer {
@@ -50,6 +151,9 @@ pub struct GrimPlayer {
     pub session_logged_vl: usize,
     pub last_snap_setback_ms: u64,
     pub enforcement_punished: bool,
+    pub last_move_packet_ms: u64,
+    pub lag_spike_grace_ticks: i32,
+    pub flag_tracker: RollingVlTracker,
 
     pub tx: TransactionTracker,
     pub latency: LatencyQueue,
@@ -73,9 +177,16 @@ pub struct GrimPlayer {
 
 impl GrimPlayer {
     #[must_use]
-    pub fn new(uuid: Uuid, name: String, entity_id: i32, gamemode: GameMode, cfg: &GrimConfig) -> Self {
+    pub fn new(
+        uuid: Uuid,
+        name: String,
+        entity_id: i32,
+        gamemode: GameMode,
+        cfg: &GrimConfig,
+        flag_cfg: &FlagConfig,
+    ) -> Self {
         let punishments = PunishmentManager::from_config(cfg);
-        let checks = CheckSuite::new(cfg, &punishments);
+        let checks = CheckSuite::new_with_flags(cfg, flag_cfg, &punishments);
         Self {
             uuid,
             name,
@@ -93,6 +204,9 @@ impl GrimPlayer {
             session_logged_vl: 0,
             last_snap_setback_ms: 0,
             enforcement_punished: false,
+            last_move_packet_ms: 0,
+            lag_spike_grace_ticks: 0,
+            flag_tracker: RollingVlTracker::default(),
             tx: TransactionTracker::new(),
             latency: LatencyQueue::default(),
             physics: PhysicsState::default(),
@@ -114,20 +228,57 @@ impl GrimPlayer {
         }
     }
 
-    pub fn reload(&mut self, cfg: &GrimConfig) {
+    pub fn reload(&mut self, cfg: &GrimConfig, flag_cfg: &FlagConfig) {
         self.punishments = PunishmentManager::from_config(cfg);
-        self.checks.reload(cfg, &self.punishments);
+        self.checks.reload_with_flags(cfg, flag_cfg, &self.punishments);
         self.experimental_checks = cfg.experimental_checks;
         self.spam_threshold = cfg.packet_spam_threshold;
         self.max_transaction_time_secs = cfg.max_transaction_time;
     }
 
-    /// Encode a raw Java `CPlayPing` packet with the next negative `i16` transaction ID
-    /// and immediately record it in `sent_queue` because WASM raw/extra packets bypass `PacketSentEvent`.
+    /// Detect network freeze bursts (`>= lag_spike_gap_ms` silence followed by queued catch-up packets)
+    /// and grant a short timer/simulation settle window.
+    pub fn record_move_timing(&mut self, lag_spike_gap_ms: u64, grace_ticks: i32) {
+        let now = now_millis();
+        if self.last_move_packet_ms != 0
+            && lag_spike_gap_ms > 0
+            && now.saturating_sub(self.last_move_packet_ms) >= lag_spike_gap_ms
+        {
+            self.lag_spike_grace_ticks = self.lag_spike_grace_ticks.max(grace_ticks);
+            self.checks.timer.on_lag_spike_recover();
+        }
+        self.last_move_packet_ms = now;
+    }
+
+    pub const fn tick_grace_windows(&mut self) {
+        self.setback.tick_grace();
+        if self.lag_spike_grace_ticks > 0 {
+            self.lag_spike_grace_ticks -= 1;
+        }
+    }
+
     #[must_use]
-    pub fn build_ping_packet(&self) -> Option<(i32, Vec<u8>)> {
+    pub fn in_join_or_respawn_grace(&self, flag_cfg: &FlagConfig) -> bool {
+        let po = &flag_cfg.ping_optimization;
+        now_millis().saturating_sub(self.tx.join_time_ms) < po.join_grace_ms
+            || self.tx.last_received_id() < 1
+            || self.tx.ms_since_respawn() < po.respawn_grace_ms
+    }
+
+    #[must_use]
+    pub fn in_movement_settle_grace(&self, flag_cfg: &FlagConfig) -> bool {
+        self.in_join_or_respawn_grace(flag_cfg)
+            || self.setback.has_inflight_teleport(self.tx.smoothed_ping_ms())
+            || self.setback.in_post_teleport_grace()
+            || self.lag_spike_grace_ticks > 0
+    }
+
+    /// Encode a raw Java `CPlayPing` packet with the next negative `i16` transaction ID
+    /// tagged with its exact wire channel (`RawDirect` vs `ExtraPacket`).
+    #[must_use]
+    pub fn build_ping_packet_on_channel(&self, channel: PingChannel) -> Option<(i32, Vec<u8>)> {
         let short_id = self.tx.next_transaction_id();
-        self.tx.mark_sent_direct(short_id);
+        self.tx.mark_sent_with_channel(short_id, channel);
         let id = i32::from(short_id);
         let pkt = CPlayPing::new(id);
         let mut payload = Vec::with_capacity(4);
@@ -136,9 +287,25 @@ impl GrimPlayer {
         Some((pumpkin_data::packet::clientbound::play::PING.0, payload))
     }
 
+    #[must_use]
+    pub fn build_raw_ping_packet(&self) -> Option<(i32, Vec<u8>)> {
+        self.build_ping_packet_on_channel(PingChannel::RawDirect)
+    }
+
+    #[must_use]
+    pub fn build_extra_ping_packet(&self) -> Option<(i32, Vec<u8>)> {
+        self.build_ping_packet_on_channel(PingChannel::ExtraPacket)
+    }
+
+    /// Backward-compatible alias for `build_raw_ping_packet`.
+    #[must_use]
+    pub fn build_ping_packet(&self) -> Option<(i32, Vec<u8>)> {
+        self.build_raw_ping_packet()
+    }
+
     /// Enqueue a transaction ping directly via the shell's unobserved raw-packet sender.
     pub fn send_transaction(&self, effects: &mut Vec<SideEffect>) {
-        if let Some((packet_id, payload)) = self.build_ping_packet() {
+        if let Some((packet_id, payload)) = self.build_raw_ping_packet() {
             effects.push(SideEffect::SendRawPacket {
                 uuid: self.uuid,
                 packet_id,
@@ -439,6 +606,8 @@ impl GrimPlayer {
                     self.entities.self_entity.is_dead = false;
                     self.checks.badpackets.on_respawn();
                 }
+                self.tx.mark_respawn_now();
+                self.checks.timer.reset_for_teleport();
                 self.checks.badpackets.on_world_change();
             }
             LatencyTask::SetInventorySlot {
@@ -473,6 +642,7 @@ impl GrimPlayer {
                 if (0..=8).contains(&slot) {
                     self.inventory.selected_slot = slot as usize;
                     self.packet_state.last_slot_selected = slot;
+                    self.packet_state.set_slowed_by_using_item(false);
                 }
             }
             LatencyTask::CloseContainer => {
@@ -576,6 +746,13 @@ impl GrimPlayer {
                     self.physics.x = snap_pos.x;
                     self.physics.y = snap_pos.y;
                     self.physics.z = snap_pos.z;
+                    self.physics.bounding_box = Aabb::from_pos_size(
+                        snap_pos.x,
+                        snap_pos.y,
+                        snap_pos.z,
+                        self.physics.pose.width(),
+                        self.physics.pose.height(),
+                    );
                 }
             }
             LatencyTask::Custom(f) => f(),
@@ -596,106 +773,279 @@ impl GrimPlayer {
         }
     }
 
-    /// Flush all queued check flags through `PunishmentManager` and emit any requested side effects.
+    /// Flush all queued check flags through `flags.toml` rules (`FlagConfig`) with
+    /// rolling VL expiry, high-ping auto-ban protection, ping-aware setback cooldowns,
+    /// player warnings, and customizable kick/ban commands.
+    #[allow(clippy::too_many_arguments)]
     pub fn flush_flags(
         &mut self,
         alerts: &AlertManager,
         datastore: &ViolationStore,
         discord: &DiscordWebhook,
         proxy_send: bool,
-        enforcement: &EnforcementConfig,
+        prefix: &str,
+        experimental_symbol: &str,
+        flag_cfg: &FlagConfig,
         effects: &mut Vec<SideEffect>,
     ) {
         let flags = std::mem::take(&mut self.pending_flags);
         if flags.is_empty() {
             return;
         }
-        // Join/spawn grace: ignore false flags while chunks, teleports, and first pong settle.
-        if now_millis().saturating_sub(self.tx.join_time_ms) < enforcement.join_grace_ms
-            || self.tx.last_received_id() < 1
-        {
+        // Join / respawn grace: ignore false flags while chunks, teleports, and first pong settle.
+        if self.in_join_or_respawn_grace(flag_cfg) {
             return;
         }
+
+        let now_ms = now_millis();
+        let expire_ms = flag_cfg.global.vl_expire_seconds.saturating_mul(1_000);
+        self.flag_tracker.expire(now_ms, expire_ms);
+
+        let smoothed_ping = self.tx.smoothed_ping_ms();
+        let inflight_tp = self.setback.has_inflight_teleport(smoothed_ping);
+        let post_tp = self.setback.in_post_teleport_grace();
+        let in_spike = self.lag_spike_grace_ticks > 0;
+        let uuid_str = self.uuid.to_string();
+
         let mut need_setback = false;
-        let mut need_snap_back = false;
-        let mut last_logged: Option<(String, usize)> = None;
-        let ping_ms = self.tx.transaction_ping_ms();
+        let mut need_hard_snap = false;
+
         for f in flags {
-            // Never let teleport-echo desync feedback loops escalate into kick/ban.
-            if f.check_name == "BadPacketsN" {
+            let (cat, rule) = flag_cfg.resolve_rule(f.check_name, f.config_name, f.alt_name);
+            if !rule.enabled {
                 continue;
             }
-            if f.request_setback {
-                need_setback = true;
+            // During in-flight teleports, post-teleport settle, or lag-spike packet bursts,
+            // drop ping-sensitive flags so lagging players never spiral into rubberband/ban loops.
+            if rule.ping_sensitive && (inflight_tp || post_tp || in_spike) {
+                continue;
             }
-            let actions = self.punishments.handle_violation(
-                &self.name,
-                f.check_name,
-                f.alt_name,
-                &f.display_name,
-                f.experimental,
-                &f.verbose,
-            );
-            for act in actions {
-                match act {
-                    PunishmentAction::Alert { formatted } => {
+
+            let (cat_vl, global_vl) =
+                self.flag_tracker.record(now_ms, expire_ms, &cat, rule.vl_weight);
+            self.session_logged_vl = global_vl;
+
+            datastore.record(ViolationRecord::new(
+                self.uuid,
+                self.name.clone(),
+                f.check_name.to_owned(),
+                cat_vl,
+                f.verbose.clone(),
+                smoothed_ping,
+            ));
+
+            let eff_warn_vl = flag_cfg.effective_threshold(rule.warn_vl, &rule, smoothed_ping);
+            let eff_setback_vl = flag_cfg.effective_threshold(rule.setback_vl, &rule, smoothed_ping);
+            let eff_kick_vl = flag_cfg.effective_threshold(rule.kick_vl, &rule, smoothed_ping);
+            let eff_ban_vl = flag_cfg.effective_threshold(rule.ban_vl, &rule, smoothed_ping);
+            let max_vl = rule.display_max_vl(flag_cfg.global.global_ban_vl);
+            let exp_sym = if f.experimental {
+                experimental_symbol
+            } else {
+                ""
+            };
+
+            let fmt = |tpl: &str, vl_val: usize, max_val: usize, reason: &str| -> String {
+                FlagConfig::format_template(
+                    tpl,
+                    prefix,
+                    &self.name,
+                    &uuid_str,
+                    &f.display_name,
+                    vl_val,
+                    max_val,
+                    smoothed_ping,
+                    &f.verbose,
+                    exp_sym,
+                    reason,
+                )
+            };
+
+            // 1. Alert OP & Console
+            if rule.alert
+                && self
+                    .flag_tracker
+                    .should_fire_alert(&cat, cat_vl, rule.alert_vl, rule.alert_interval)
+            {
+                let formatted = fmt(&flag_cfg.commands.alert_format, cat_vl, max_vl, "");
+                let (targets, log_console) = alerts.collect_alert();
+                effects.push(SideEffect::BroadcastAlert {
+                    targets,
+                    log_console,
+                    message: formatted.clone(),
+                });
+                discord.send_violation(
+                    self.name.clone(),
+                    f.check_name.to_owned(),
+                    cat_vl,
+                    f.verbose.clone(),
+                    smoothed_ping,
+                    self.brand.clone(),
+                );
+                if proxy_send
+                    && let Some((packet_id, payload)) =
+                        AlertManager::encode_proxy_alert_packet(&formatted)
+                {
+                    effects.push(SideEffect::SendRawPacket {
+                        uuid: self.uuid,
+                        packet_id,
+                        payload,
+                    });
+                }
+            }
+
+            // 2. Player warning (per-flag or global)
+            let fire_flag_warn = eff_warn_vl > 0
+                && self
+                    .flag_tracker
+                    .should_fire_warn(&cat, cat_vl, eff_warn_vl, rule.warn_interval);
+            let fire_global_warn = flag_cfg.global.global_warn_vl > 0
+                && global_vl >= flag_cfg.global.global_warn_vl
+                && global_vl >= self.flag_tracker.last_global_warn_vl.saturating_add(5);
+            if fire_flag_warn || fire_global_warn {
+                if fire_global_warn {
+                    self.flag_tracker.last_global_warn_vl = global_vl;
+                }
+                let (w_vl, w_max) = if fire_flag_warn {
+                    (cat_vl, max_vl)
+                } else {
+                    (global_vl, flag_cfg.global.global_ban_vl.max(flag_cfg.global.global_kick_vl))
+                };
+                if !flag_cfg.commands.warn_message.is_empty() {
+                    effects.push(SideEffect::WarnPlayer {
+                        uuid: self.uuid,
+                        message: fmt(&flag_cfg.commands.warn_message, w_vl, w_max, ""),
+                    });
+                }
+                if !flag_cfg.commands.warn_command.is_empty() {
+                    effects.push(SideEffect::PunishmentCommand {
+                        player_name: self.name.clone(),
+                        command: fmt(&flag_cfg.commands.warn_command, w_vl, w_max, ""),
+                    });
+                }
+            }
+
+            // 3. Movement Setback (ONLY for rules with setback = true and past setback_vl)
+            if rule.setback {
+                if eff_setback_vl > 0 && cat_vl >= eff_setback_vl {
+                    need_hard_snap = true;
+                } else if f.request_setback {
+                    need_setback = true;
+                }
+            }
+
+            // 4. Kick / Ban escalation (with high-ping false-ban safeguard)
+            if !self.enforcement_punished {
+                let ban_blocked = flag_cfg.should_block_auto_ban_for_ping(&rule, smoothed_ping);
+                let was_kicked = datastore.was_kicked(self.uuid);
+                let eff_repeat_ban = flag_cfg.effective_threshold(
+                    flag_cfg.commands.repeat_ban_vl,
+                    &rule,
+                    smoothed_ping,
+                );
+
+                let hit_flag_ban = eff_ban_vl > 0 && cat_vl >= eff_ban_vl;
+                let hit_global_ban =
+                    flag_cfg.global.global_ban_vl > 0 && global_vl >= flag_cfg.global.global_ban_vl;
+                let hit_repeat_ban = flag_cfg.commands.repeat_offender_ban
+                    && was_kicked
+                    && eff_repeat_ban > 0
+                    && global_vl >= eff_repeat_ban;
+
+                let hit_flag_kick = eff_kick_vl > 0 && cat_vl >= eff_kick_vl;
+                let hit_global_kick = flag_cfg.global.global_kick_vl > 0
+                    && global_vl >= flag_cfg.global.global_kick_vl;
+
+                if hit_flag_ban || hit_global_ban || hit_repeat_ban {
+                    let trigger_vl = if hit_flag_ban { cat_vl } else { global_vl };
+                    if ban_blocked {
                         let (targets, log_console) = alerts.collect_alert();
                         effects.push(SideEffect::BroadcastAlert {
                             targets,
                             log_console,
-                            message: formatted,
+                            message: format!(
+                                "{prefix} Auto-ban skipped for {} ({} x{trigger_vl}) due to high ping ({smoothed_ping}ms >= {}ms)",
+                                self.name,
+                                f.display_name,
+                                flag_cfg.ping_optimization.max_ping_for_auto_ban_ms
+                            ),
                         });
-                    }
-                    PunishmentAction::Log { check_name, vl, verbose } => {
-                        self.session_logged_vl = self.session_logged_vl.saturating_add(1);
-                        last_logged = Some((check_name.clone(), self.session_logged_vl));
-                        if enforcement.setback_on_log {
-                            need_snap_back = true;
-                        }
-                        datastore.record(ViolationRecord::new(
-                            self.uuid,
-                            self.name.clone(),
-                            check_name,
-                            vl,
-                            verbose,
-                            ping_ms,
-                        ));
-                    }
-                    PunishmentAction::Webhook { check_name, vl, verbose, .. } => {
-                        discord.send_violation(
-                            self.name.clone(),
-                            check_name,
-                            vl,
-                            verbose,
-                            ping_ms,
-                            self.brand.clone(),
-                        );
-                    }
-                    PunishmentAction::Proxy { formatted } => {
-                        if proxy_send
-                            && let Some((packet_id, payload)) =
-                                AlertManager::encode_proxy_alert_packet(&formatted)
-                        {
-                            effects.push(SideEffect::SendRawPacket {
+                    } else {
+                        self.enforcement_punished = true;
+                        let reason = fmt(&flag_cfg.commands.ban_message, trigger_vl, max_vl, "");
+                        let raw_cmd = if !rule.ban_command.is_empty() {
+                            rule.ban_command.as_str()
+                        } else {
+                            flag_cfg.commands.ban_command.as_str()
+                        };
+                        let (targets, log_console) = alerts.collect_alert();
+                        effects.push(SideEffect::BroadcastAlert {
+                            targets,
+                            log_console,
+                            message: format!(
+                                "{prefix} Banned {} ({} x{trigger_vl}, ping={smoothed_ping}ms)",
+                                self.name, f.display_name
+                            ),
+                        });
+                        if raw_cmd.trim().eq_ignore_ascii_case("[ban]") || raw_cmd.trim().is_empty() {
+                            effects.push(SideEffect::Ban {
                                 uuid: self.uuid,
-                                packet_id,
-                                payload,
+                                name: self.name.clone(),
+                                reason,
+                            });
+                        } else {
+                            effects.push(SideEffect::PunishmentCommand {
+                                player_name: self.name.clone(),
+                                command: fmt(raw_cmd, trigger_vl, max_vl, &reason),
                             });
                         }
                     }
-                    PunishmentAction::Command { command } => {
+                } else if hit_flag_kick || hit_global_kick {
+                    let trigger_vl = if hit_flag_kick { cat_vl } else { global_vl };
+                    self.enforcement_punished = true;
+                    if !ban_blocked {
+                        datastore.mark_kicked(self.uuid);
+                    }
+                    let reason = fmt(&flag_cfg.commands.kick_message, trigger_vl, max_vl, "");
+                    let raw_cmd = if !rule.kick_command.is_empty() {
+                        rule.kick_command.as_str()
+                    } else {
+                        flag_cfg.commands.kick_command.as_str()
+                    };
+                    let (targets, log_console) = alerts.collect_alert();
+                    effects.push(SideEffect::BroadcastAlert {
+                        targets,
+                        log_console,
+                        message: format!(
+                            "{prefix} Kicked {} ({} x{trigger_vl}, ping={smoothed_ping}ms)",
+                            self.name, f.display_name
+                        ),
+                    });
+                    if raw_cmd.trim().eq_ignore_ascii_case("[kick]") || raw_cmd.trim().is_empty() {
+                        effects.push(SideEffect::Kick {
+                            uuid: self.uuid,
+                            reason,
+                        });
+                    } else {
                         effects.push(SideEffect::PunishmentCommand {
                             player_name: self.name.clone(),
-                            command,
+                            command: fmt(raw_cmd, trigger_vl, max_vl, &reason),
                         });
                     }
                 }
             }
         }
-        if need_snap_back {
-            let now = now_millis();
-            if now.saturating_sub(self.last_snap_setback_ms) >= enforcement.setback_cooldown_ms {
-                self.last_snap_setback_ms = now;
+
+        // Execute at most ONE setback per flush, with ping-aware cooldown & no stacking while in-flight.
+        if !self.enforcement_punished && (need_hard_snap || need_setback) {
+            let base_cd = flag_cfg.ping_optimization.setback_cooldown_ms;
+            let eff_cd = base_cd
+                .max((smoothed_ping.max(0) as u64).saturating_mul(2).saturating_add(300))
+                .min(3_000);
+            if now_ms.saturating_sub(self.last_snap_setback_ms) >= eff_cd
+                && !self.setback.has_inflight_teleport(smoothed_ping)
+            {
+                self.last_snap_setback_ms = now_ms;
                 if self.setback.last_known_good_position.is_none() {
                     self.setback.last_known_good_position =
                         Some(crate::setback::SetbackPosWithVector {
@@ -703,61 +1053,7 @@ impl GrimPlayer {
                             vector: Vec3d::ZERO,
                         });
                 }
-                self.execute_setback(false, true, effects);
-            }
-        } else if need_setback {
-            self.execute_setback(true, false, effects);
-        }
-        if !self.enforcement_punished
-            && let Some((check_name, total_vl)) = last_logged
-        {
-            let was_kicked = datastore.was_kicked(self.uuid);
-            if was_kicked
-                && enforcement.repeat_ban_vl_threshold > 0
-                && total_vl >= enforcement.repeat_ban_vl_threshold
-            {
-                self.enforcement_punished = true;
-                let reason = enforcement
-                    .ban_message
-                    .replace("%check%", &check_name)
-                    .replace("%vl%", &total_vl.to_string());
-                let (targets, log_console) = alerts.collect_alert();
-                effects.push(SideEffect::BroadcastAlert {
-                    targets,
-                    log_console,
-                    message: format!(
-                        "[Grim] Banned {} (repeat offender: {check_name} x{total_vl})",
-                        self.name
-                    ),
-                });
-                effects.push(SideEffect::Ban {
-                    uuid: self.uuid,
-                    name: self.name.clone(),
-                    reason,
-                });
-            } else if !was_kicked
-                && enforcement.kick_vl_threshold > 0
-                && total_vl >= enforcement.kick_vl_threshold
-            {
-                self.enforcement_punished = true;
-                datastore.mark_kicked(self.uuid);
-                let reason = enforcement
-                    .kick_message
-                    .replace("%check%", &check_name)
-                    .replace("%vl%", &total_vl.to_string());
-                let (targets, log_console) = alerts.collect_alert();
-                effects.push(SideEffect::BroadcastAlert {
-                    targets,
-                    log_console,
-                    message: format!(
-                        "[Grim] Kicked {} ({check_name} x{total_vl}) - repeat offense will BAN",
-                        self.name
-                    ),
-                });
-                effects.push(SideEffect::Kick {
-                    uuid: self.uuid,
-                    reason,
-                });
+                self.execute_setback(!need_hard_snap, need_hard_snap, base_cd, effects);
             }
         }
     }
@@ -766,6 +1062,7 @@ impl GrimPlayer {
         &mut self,
         simulate_next_tick: bool,
         is_resync: bool,
+        base_cooldown_ms: u64,
         effects: &mut Vec<SideEffect>,
     ) {
         let action = self.setback.build_setback(
@@ -780,6 +1077,8 @@ impl GrimPlayer {
             self.physics.gravity,
             self.disable_grim,
             self.no_setback_perm,
+            self.tx.smoothed_ping_ms(),
+            base_cooldown_ms,
         );
         if let Some(act) = action {
             self.dispatch_setback_action(act, effects);
@@ -832,7 +1131,6 @@ impl GrimPlayer {
                     pitch,
                     pflags,
                 );
-                self.send_transaction(effects);
                 let mut payload = Vec::with_capacity(64);
                 if pkt
                     .write_packet_data(&mut payload, &JavaMinecraftVersion::V_26_4_1)
@@ -844,16 +1142,23 @@ impl GrimPlayer {
                         payload,
                     });
                 }
+                // Single post-teleport sync ping (never send a pre-ping that shifts tx_received ahead).
                 self.send_transaction(effects);
             }
         }
     }
 
-    /// Periodic async heartbeat (`GrimPlayer.pollData`).
-    pub fn poll_data(&mut self, uuid: Uuid, timeout_msg: &str, effects: &mut Vec<SideEffect>) {
+    /// Periodic async heartbeat (`GrimPlayer.pollData`) with configurable reduced ping rate.
+    pub fn poll_data(
+        &mut self,
+        uuid: Uuid,
+        timeout_msg: &str,
+        heartbeat_ms: u64,
+        effects: &mut Vec<SideEffect>,
+    ) {
         let now_ms = now_millis();
         let last_sent_ms = self.tx.last_sent_ms.load(Ordering::Relaxed);
-        if last_sent_ms != 0 && last_sent_ms + 80 < now_ms {
+        if last_sent_ms != 0 && last_sent_ms.saturating_add(heartbeat_ms.max(50)) < now_ms {
             self.send_transaction(effects);
         }
         let elapsed_ns = now_nanos().saturating_sub(self.tx.player_clock_at_least());

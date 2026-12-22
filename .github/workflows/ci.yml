@@ -245,7 +245,7 @@ jobs:
                   print(f"Final return code after timeout shutdown: {rc}", flush=True)
                   sys.exit(1)
 
-              for cmd in (b"grim version\n", b"grim perf\n", b"grim dump\n"):
+              for cmd in (b"grim version\n", b"grim perf\n", b"grim dump\n", b"grim flags Simulation\n"):
                   proc.stdin.write(cmd)
                   proc.stdin.flush()
               time.sleep(2.0)
@@ -263,8 +263,10 @@ jobs:
           assert "GrimAC-Pumpkin WASM v" in text, "Missing grim version output"
           assert "Perf: version=" in text, "Missing grim perf output"
           assert "Dump:" in text, "Missing grim dump output"
+          assert "Flag Simulation" in text, "Missing grim flags output"
           assert "wasm32-wasip3" in text, "Missing wasm runtime marker in dump"
           assert os.path.isfile("plugins/data/grimac-pumpkin/config.toml"), "Missing generated config.toml"
+          assert os.path.isfile("plugins/data/grimac-pumpkin/flags.toml"), "Missing generated flags.toml"
           if rc == 0:
               print(f"Smoke test PASSED (clean exit code {rc}).", flush=True)
           else:

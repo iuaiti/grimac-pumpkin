@@ -173,17 +173,43 @@ impl LatencyQueue {
     }
 }
 
-/// Transaction ID counter, ping measurement, and `TransactionOrder` validation.
+/// Origin channel of a tracked `CPlayPing` packet.
+///
+/// PumpkinMC's outgoing writer runs `PacketSentEvent` (`ExtraPacket`) on its
+/// writer task while `send_raw_packet` (`RawDirect`) appends to the tail of the
+/// outgoing channel. Tagging pings by channel preserves strict per-channel FIFO
+/// validation while eliminating false `TransactionOrder` flags on cross-channel
+/// interleaving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PingChannel {
+    Observed,
+    RawDirect,
+    ExtraPacket,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SentPing {
+    pub id: i16,
+    pub sent_ns: i64,
+    pub channel: PingChannel,
+}
+
+const MAX_SENT_PING_QUEUE: usize = 512;
+
+/// Transaction ID counter, smoothed ping/jitter measurement, and `TransactionOrder` validation.
 pub struct TransactionTracker {
     pub join_time_ms: u64,
+    pub respawn_time_ms: AtomicU64,
     pub counter: AtomicI32,
     pub last_sent: AtomicI32,
     pub last_received: AtomicI32,
     pub transaction_ping_nanos: AtomicI64,
+    pub smoothed_ping_nanos: AtomicI64,
+    pub ping_jitter_nanos: AtomicI64,
     pub last_sent_ms: AtomicU64,
     pub last_received_ms: AtomicU64,
     pub player_clock_at_least_nanos: AtomicI64,
-    pub sent_queue: Mutex<VecDeque<(i16, i64)>>,
+    pub sent_queue: Mutex<VecDeque<SentPing>>,
     pub did_we_send: Mutex<HashSet<i16>>,
 }
 
@@ -193,16 +219,44 @@ impl TransactionTracker {
         let now_ns = now_nanos();
         Self {
             join_time_ms: now_millis(),
+            respawn_time_ms: AtomicU64::new(0),
             counter: AtomicI32::new(0),
             last_sent: AtomicI32::new(0),
             last_received: AtomicI32::new(0),
             transaction_ping_nanos: AtomicI64::new(0),
+            smoothed_ping_nanos: AtomicI64::new(0),
+            ping_jitter_nanos: AtomicI64::new(0),
             last_sent_ms: AtomicU64::new(0),
             last_received_ms: AtomicU64::new(0),
             player_clock_at_least_nanos: AtomicI64::new(now_ns),
             sent_queue: Mutex::new(VecDeque::new()),
             did_we_send: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn mark_respawn_now(&self) {
+        self.respawn_time_ms.store(now_millis(), Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn ms_since_respawn(&self) -> u64 {
+        let ts = self.respawn_time_ms.load(Ordering::Relaxed);
+        if ts == 0 {
+            u64::MAX
+        } else {
+            now_millis().saturating_sub(ts)
+        }
+    }
+
+    /// Returns `true` if another ping was sent more recently than `min_interval_ms`,
+    /// allowing non-critical outbound packets to coalesce pings and reduce wire spam.
+    #[must_use]
+    pub fn can_coalesce_ping(&self, min_interval_ms: u64) -> bool {
+        if min_interval_ms == 0 {
+            return false;
+        }
+        let last = self.last_sent_ms.load(Ordering::Relaxed);
+        last != 0 && now_millis().saturating_sub(last) < min_interval_ms
     }
 
     /// Generate next negative `i16` ping ID in range `0..-32767` (matching GrimAC).
@@ -216,16 +270,24 @@ impl TransactionTracker {
         id
     }
 
-    /// Record a ping generated and enqueued directly via unobserved `send_raw_packet` / `extra_packets`
-    /// so returning `SPlayPong` packets match `sent_queue` instead of flagging `TransactionOrder`/`PacketOrder`.
+    /// Record a ping sent directly via unobserved `send_raw_packet` (backward-compatible helper).
     pub fn mark_sent_direct(&self, short_id: i16) {
-        let _ = self.on_send_transaction(i32::from(short_id));
+        self.mark_sent_with_channel(short_id, PingChannel::RawDirect);
+    }
+
+    /// Record a ping sent via an explicit channel (`RawDirect` or `ExtraPacket`).
+    pub fn mark_sent_with_channel(&self, short_id: i16, channel: PingChannel) {
+        let _ = self.record_sent(i32::from(short_id), channel);
     }
 
     /// Called when an outbound `CPlayPing` actually leaves the writer.
     /// Returns `true` if the ID originated from us.
     #[must_use]
     pub fn on_send_transaction(&self, id: i32) -> bool {
+        self.record_sent(id, PingChannel::Observed)
+    }
+
+    fn record_sent(&self, id: i32, channel: PingChannel) -> bool {
         let short_id = id as i16;
         if i32::from(short_id) != id || id > 0 {
             return false;
@@ -239,7 +301,14 @@ impl TransactionTracker {
         }
         let now_ns = now_nanos();
         if let Ok(mut q) = self.sent_queue.lock() {
-            q.push_back((short_id, now_ns));
+            while q.len() >= MAX_SENT_PING_QUEUE {
+                let _ = q.pop_front();
+            }
+            q.push_back(SentPing {
+                id: short_id,
+                sent_ns: now_ns,
+                channel,
+            });
         }
         if self.last_sent.load(Ordering::Relaxed) == 0 {
             let _ = self.player_clock_at_least();
@@ -250,7 +319,9 @@ impl TransactionTracker {
     }
 
     /// Called when an inbound `SPlayPong` arrives.
-    /// Returns `Some(skipped_count)` if valid (`skipped > 0` past 5s triggers `TransactionOrder`).
+    /// Returns `Some(same_channel_skipped)` if valid.
+    /// Cross-channel entries ahead of the matched pong remain queued so PumpkinMC's
+    /// writer-task `extra_packets` and `send_raw_packet` never falsely trigger `TransactionOrder`.
     #[must_use]
     pub fn on_receive_transaction(&self, id: i32) -> Option<usize> {
         let short_id = id as i16;
@@ -261,24 +332,78 @@ impl TransactionTracker {
         let now_ms = now_millis();
 
         let mut q = self.sent_queue.lock().ok()?;
-        let pos = q.iter().position(|&(tx_id, _)| tx_id == short_id)?;
-        let skipped = pos;
-        for _ in 0..=pos {
-            if let Some((_, sent_ns)) = q.pop_front() {
-                self.last_received.fetch_add(1, Ordering::SeqCst);
-                self.last_received_ms.store(now_ms, Ordering::Relaxed);
-                self.transaction_ping_nanos
-                    .store((now_ns - sent_ns).max(0), Ordering::Relaxed);
-                self.player_clock_at_least_nanos
-                    .store(sent_ns, Ordering::Relaxed);
+        let pos = q.iter().position(|e| e.id == short_id)?;
+        let matched = q[pos];
+        let mut skipped_same_channel = 0_usize;
+
+        // Remove the matched entry and any earlier entries from the SAME channel only.
+        let mut idx = 0_usize;
+        let mut target_pos = pos;
+        while idx < target_pos {
+            if q[idx].channel == matched.channel {
+                if let Some(evicted) = q.remove(idx) {
+                    skipped_same_channel += 1;
+                    self.advance_received(evicted.sent_ns, now_ns, now_ms);
+                }
+                target_pos -= 1;
+            } else {
+                idx += 1;
             }
         }
-        Some(skipped)
+        if let Some(done) = q.remove(target_pos) {
+            self.advance_received(done.sent_ns, now_ns, now_ms);
+        }
+        Some(skipped_same_channel)
+    }
+
+    fn advance_received(&self, sent_ns: i64, now_ns: i64, now_ms: u64) {
+        self.last_received.fetch_add(1, Ordering::SeqCst);
+        self.last_received_ms.store(now_ms, Ordering::Relaxed);
+        let sample_ns = (now_ns - sent_ns).max(0);
+        self.transaction_ping_nanos.store(sample_ns, Ordering::Relaxed);
+
+        let prev_smooth = self.smoothed_ping_nanos.load(Ordering::Relaxed);
+        let new_smooth = if prev_smooth <= 0 {
+            sample_ns
+        } else {
+            (prev_smooth * 3 + sample_ns) / 4
+        };
+        self.smoothed_ping_nanos.store(new_smooth, Ordering::Relaxed);
+
+        let diff_ns = (sample_ns - new_smooth).abs();
+        let prev_jitter = self.ping_jitter_nanos.load(Ordering::Relaxed);
+        let new_jitter = if prev_jitter <= 0 {
+            diff_ns
+        } else {
+            (prev_jitter * 3 + diff_ns) / 4
+        };
+        self.ping_jitter_nanos.store(new_jitter, Ordering::Relaxed);
+
+        // Keep `player_clock_at_least_nanos` monotonically non-decreasing across channels.
+        let _ = self
+            .player_clock_at_least_nanos
+            .fetch_max(sent_ns, Ordering::Relaxed);
     }
 
     #[must_use]
     pub fn transaction_ping_ms(&self) -> i64 {
         (self.transaction_ping_nanos.load(Ordering::Relaxed) as f64 / 1.0E6).floor() as i64
+    }
+
+    #[must_use]
+    pub fn smoothed_ping_ms(&self) -> i64 {
+        let s = self.smoothed_ping_nanos.load(Ordering::Relaxed);
+        let raw = if s > 0 {
+            s
+        } else {
+            self.transaction_ping_nanos.load(Ordering::Relaxed)
+        };
+        (raw as f64 / 1.0E6).floor() as i64
+    }
+
+    #[must_use]
+    pub fn ping_jitter_ms(&self) -> i64 {
+        (self.ping_jitter_nanos.load(Ordering::Relaxed) as f64 / 1.0E6).floor() as i64
     }
 
     #[must_use]

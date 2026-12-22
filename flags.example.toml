@@ -1,0 +1,618 @@
+# ==============================================================================
+# GrimAC-Pumpkin - File cau hinh Flag, Canh cao, Giat khung & Lenh Kick/Ban
+# Duong dan khi chay server: plugins/data/grimac-pumpkin/flags.toml
+# Sau khi chinh sua, dung lenh trong game/console: /grim reload
+# ==============================================================================
+#
+# Cac bien (placeholder) ho tro trong tin nhan va lenh:
+#   %prefix%       -> Tien to [Grim]
+#   %player%       -> Ten nguoi choi
+#   %uuid%         -> UUID nguoi choi
+#   %check%        -> Ten flag vi pham (vd: Simulation, Reach, Timer, CrashA)
+#   %vl%           -> So lan vi pham hien tai (trong cua so vl_expire_seconds)
+#   %max_vl%       -> Moc VL toi da cua flag do (ban_vl hoac kick_vl)
+#   %ping%         -> Ping trung binh cua nguoi choi (ms)
+#   %verbose%      -> Chi tiet ky thuat (offset, khoang cach...)
+#   %experimental% -> Dau * neu la check thu nghiem
+#
+# Luu y ve lenh kick_command / ban_command:
+#   - Dat "[kick]" -> dung kick mac dinh cua PumpkinMC (kem kick_message)
+#   - Dat "[ban]"  -> dung ban mac dinh cua PumpkinMC (kem ban_message)
+#   - Hoac dien bat ky lenh console nao ban muon (KHONG can dau /):
+#       Vi du: ban_command = "ban %player% [Grim] Gian lan (%check% x%vl%)"
+#       Vi du: ban_command = "tempban %player% 7d Hack %check% (VL %vl%)"
+#       Vi du: kick_command = "kick %player% [Grim] Nghi van hack (%check%)"
+
+[commands]
+alert_format = "%prefix% %player% failed %check%%experimental% (x%vl%/%max_vl%) [%ping%ms] %verbose%"
+# Tin nhan canh cao gui thang vao chat nguoi choi khi dat warn_vl (de trong "" de tat)
+warn_message = "[Grim] Canh cao! Phat hien bat thuong (%check% - %vl%/%max_vl%). Vui long tat hack!"
+# Lenh console chay them khi canh cao (de trong "" neu chi muon gui warn_message)
+warn_command = ""
+# Lenh kick khi dat kick_vl ("[kick]" hoac lenh console tuy chinh)
+kick_command = "[kick]"
+kick_message = "[Grim] Ban bi kick do vi pham qua nhieu (%check% x%vl%). Tai pham se bi ban!"
+# Lenh ban khi dat ban_vl toi da ("[ban]" hoac lenh console tuy chinh)
+ban_command = "[ban]"
+ban_message = "[Grim] Ban da bi ban do gian lan (%check% x%vl%)."
+# Neu nguoi choi da tung bi kick truoc do (offenders.json) ma vao lai tai pham -> ban ngay
+repeat_offender_ban = true
+repeat_ban_vl = 15
+
+# ==============================================================================
+# Toi uu cho PING CAO lan PING THAP & giam toi da False Ban / Giat khung nham
+# ==============================================================================
+[ping_optimization]
+# Mien flag trong 6 giay dau khi moi vao server (cho chunk & ping on dinh)
+join_grace_ms = 6000
+# Mien flag trong 4 giay sau khi hoi sinh / doi chieu
+respawn_grace_ms = 4000
+# Mien flag 5 tick sau moi lan teleport / giat khung (tranh vong lap giat lien tuc)
+post_teleport_grace_ticks = 5
+# Moc ping (ms) duoc coi la ping cao de bat che do bu do tre
+high_ping_threshold_ms = 150
+# Bu drift toi da (ms) cho Timer khi mang ping cao hoac giat cuc bo
+max_ping_timer_compensation_ms = 800
+# Neu khong nhan duoc goi di chuyen >= 250ms roi xa don cuc -> xem la lag spike
+lag_spike_gap_ms = 250
+# So tick ha nhiet sau lag spike de goi ton dong khong bi flag Timer/Simulation
+lag_spike_grace_ticks = 12
+# Noi hitbox toi da (block) khi PvP o ping cao de tranh false flag Reach/Hitboxes
+high_ping_reach_lenience = 0.15
+# Bao ve chong False Ban khi lag: neu ping >= 350ms, cac flag nhay ping (ping_sensitive=true)
+# chi canh cao/kick chu KHONG auto-ban. Cac hack chac chan (Crash/BadPacketsI/D) van ban!
+# Dat 0 de tat bao ve nay.
+max_ping_for_auto_ban_ms = 350
+# Khi ping > high_ping_threshold_ms, nhan nguong warn/kick/ban len 1.5x cho flag nhay ping
+high_ping_vl_multiplier = 1.5
+# Gop cac goi ping khong khan cap (toi thieu 50ms moi gui 1 lan) de giam tai packet
+min_ping_interval_ms = 50
+# Chu ky ping kiem tra do tre khi ranh (250ms = 4 goi/giay thay vi spam)
+ping_heartbeat_ms = 250
+# Thoi gian nghi toi thieu giua 2 lan giat khung (tu dong tang theo ping*2 + 300ms)
+setback_cooldown_ms = 600
+# Khong flag Simulation/GroundSpoof/NoFall/Phase khi chunk duoi chan chua load xong
+exempt_unloaded_chunks = true
+
+# ==============================================================================
+# Gioi han tong (ap dung khi nguoi choi bat nhieu loai hack cung luc)
+# Dat 0 de tat moc do.
+# ==============================================================================
+[global]
+# Tu dong xoa bot VL cu sau 300 giay (5 phut) -> tranh tich luy false ban lau dai
+vl_expire_seconds = 300
+global_warn_vl = 12
+global_kick_vl = 35
+global_ban_vl = 65
+# OP vao game tu dong bat log/alert
+op_auto_alerts = true
+# true = OP van bi check va flag binh thuong; false = mien check cho OP
+check_ops = true
+
+# ==============================================================================
+# Cau hinh CHI TIET tung loai Flag
+# Ban co the them bat ky ten check cu the nao, vi du [flags.TimerA], [flags.Reach],
+# [flags.BadPacketsE], [flags.WallSprint]... de ghi de nhom mac dinh.
+#
+# Y nghia tung truong:
+#   enabled        : true/false - bat hay tat han flag nay
+#   alert          : true/false - gui thong bao cho OP & console
+#   alert_vl       : VL dau tien bat dau gui alert
+#   alert_interval : lap lai alert moi N VL (0 = chi gui 1 lan)
+#   warn_vl        : VL bat dau canh cao nguoi choi (0 = khong canh cao)
+#   warn_interval  : lap lai canh cao moi N VL (0 = chi canh cao 1 lan)
+#   setback        : true/false - co giat khung lai khi vi pham khong
+#   setback_vl     : dat bao nhieu VL moi bat dau giat khung (tranh giat nham o VL 1)
+#   kick_vl        : VL bi kick (0 = khong kick)
+#   ban_vl         : VL toi da bi ban (0 = khong ban)
+#   kick_command   : ghi de lenh kick rieng cho flag nay ("" = dung [commands])
+#   ban_command    : ghi de lenh ban rieng cho flag nay ("" = dung [commands])
+#   ping_sensitive : true = duoc bao ve chong false ban khi ping cao
+#   vl_weight      : trong so cong vao tong global_*_vl (0 = chi theo doi, khong cong)
+# ==============================================================================
+
+# --- Di chuyen / Vat ly (cho phep giat khung khi vi pham ro rang) ---
+[flags.Simulation]
+enabled = true
+alert = true
+alert_vl = 3
+alert_interval = 3
+warn_vl = 8
+warn_interval = 5
+setback = true
+setback_vl = 4
+kick_vl = 25
+ban_vl = 45
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.GroundSpoof]
+enabled = true
+alert = true
+alert_vl = 4
+alert_interval = 4
+warn_vl = 10
+warn_interval = 5
+setback = true
+setback_vl = 6
+kick_vl = 25
+ban_vl = 50
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.NoFall]
+enabled = true
+alert = true
+alert_vl = 3
+alert_interval = 3
+warn_vl = 8
+warn_interval = 5
+setback = true
+setback_vl = 5
+kick_vl = 20
+ban_vl = 40
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.Phase]
+enabled = true
+alert = true
+alert_vl = 2
+alert_interval = 2
+warn_vl = 5
+warn_interval = 5
+setback = true
+setback_vl = 2
+kick_vl = 15
+ban_vl = 30
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.NoSlow]
+enabled = true
+alert = true
+alert_vl = 3
+alert_interval = 3
+warn_vl = 8
+warn_interval = 5
+setback = true
+setback_vl = 5
+kick_vl = 20
+ban_vl = 35
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.Timer]
+enabled = true
+alert = true
+alert_vl = 5
+alert_interval = 4
+warn_vl = 12
+warn_interval = 5
+setback = true
+setback_vl = 8
+kick_vl = 30
+ban_vl = 55
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+# TickTimer: chi ghi log/alert, KHONG giat khung & KHONG ban nham do PumpkinVia/lag
+[flags.TickTimer]
+enabled = true
+alert = true
+alert_vl = 6
+alert_interval = 6
+warn_vl = 0
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 0
+ban_vl = 0
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 0
+
+[flags.AntiKB]
+enabled = true
+alert = true
+alert_vl = 3
+alert_interval = 3
+warn_vl = 8
+warn_interval = 5
+setback = true
+setback_vl = 5
+kick_vl = 20
+ban_vl = 40
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.AntiExplosion]
+enabled = true
+alert = true
+alert_vl = 3
+alert_interval = 3
+warn_vl = 8
+warn_interval = 5
+setback = true
+setback_vl = 5
+kick_vl = 20
+ban_vl = 40
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.Elytra]
+enabled = true
+alert = true
+alert_vl = 3
+alert_interval = 3
+warn_vl = 8
+warn_interval = 5
+setback = true
+setback_vl = 4
+kick_vl = 20
+ban_vl = 35
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.Sprint]
+enabled = true
+alert = true
+alert_vl = 4
+alert_interval = 4
+warn_vl = 10
+warn_interval = 5
+setback = true
+setback_vl = 6
+kick_vl = 25
+ban_vl = 45
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.Vehicle]
+enabled = true
+alert = true
+alert_vl = 4
+alert_interval = 4
+warn_vl = 10
+warn_interval = 5
+setback = true
+setback_vl = 6
+kick_vl = 25
+ban_vl = 45
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+# --- Combat (KHONG giat khung di chuyen de khong pha PvP) ---
+[flags.Reach]
+enabled = true
+alert = true
+alert_vl = 2
+alert_interval = 2
+warn_vl = 5
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 12
+ban_vl = 22
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.Hitboxes]
+enabled = true
+alert = true
+alert_vl = 3
+alert_interval = 3
+warn_vl = 8
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 18
+ban_vl = 30
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.Combat]
+enabled = true
+alert = true
+alert_vl = 4
+alert_interval = 4
+warn_vl = 10
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 20
+ban_vl = 35
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.Aim]
+enabled = true
+alert = true
+alert_vl = 5
+alert_interval = 5
+warn_vl = 12
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 30
+ban_vl = 50
+kick_command = ""
+ban_command = ""
+ping_sensitive = false
+vl_weight = 1
+
+# --- Hack packet nang / Crash (KHONG phu thuoc ping -> ban nhanh) ---
+[flags.Crash]
+enabled = true
+alert = true
+alert_vl = 1
+alert_interval = 1
+warn_vl = 1
+warn_interval = 1
+setback = false
+setback_vl = 0
+kick_vl = 3
+ban_vl = 5
+kick_command = ""
+ban_command = ""
+ping_sensitive = false
+vl_weight = 3
+
+# BadPacketsI = gui goi bay khi khong co quyen fly (100% hack)
+[flags.BadPacketsI]
+enabled = true
+alert = true
+alert_vl = 1
+alert_interval = 1
+warn_vl = 2
+warn_interval = 2
+setback = true
+setback_vl = 1
+kick_vl = 5
+ban_vl = 10
+kick_command = ""
+ban_command = ""
+ping_sensitive = false
+vl_weight = 2
+
+# BadPacketsD = goc nhin pitch vuot -90..90 (100% hack)
+[flags.BadPacketsD]
+enabled = true
+alert = true
+alert_vl = 1
+alert_interval = 1
+warn_vl = 2
+warn_interval = 2
+setback = false
+setback_vl = 0
+kick_vl = 5
+ban_vl = 10
+kick_command = ""
+ban_command = ""
+ping_sensitive = false
+vl_weight = 2
+
+# BadPacketsN = tat de tranh vong lap echo teleport
+[flags.BadPacketsN]
+enabled = false
+alert = false
+alert_vl = 0
+alert_interval = 0
+warn_vl = 0
+warn_interval = 0
+setback = false
+setback_vl = 0
+kick_vl = 0
+ban_vl = 0
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 0
+
+[flags.BadPackets]
+enabled = true
+alert = true
+alert_vl = 5
+alert_interval = 5
+warn_vl = 12
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 25
+ban_vl = 45
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+# Cac check thu tu goi tin (nhay mang lag): chi alert/log, khong giat khung, khong ban
+[flags.PacketOrder]
+enabled = true
+alert = true
+alert_vl = 6
+alert_interval = 6
+warn_vl = 0
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 0
+ban_vl = 0
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 0
+
+[flags.Post]
+enabled = true
+alert = true
+alert_vl = 6
+alert_interval = 6
+warn_vl = 0
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 0
+ban_vl = 0
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 0
+
+[flags.TransactionOrder]
+enabled = true
+alert = true
+alert_vl = 6
+alert_interval = 6
+warn_vl = 0
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 0
+ban_vl = 0
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 0
+
+# --- World / Khac ---
+[flags.Place]
+enabled = true
+alert = true
+alert_vl = 4
+alert_interval = 4
+warn_vl = 10
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 25
+ban_vl = 45
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.Break]
+enabled = true
+alert = true
+alert_vl = 4
+alert_interval = 4
+warn_vl = 10
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 25
+ban_vl = 45
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.MultiActions]
+enabled = true
+alert = true
+alert_vl = 5
+alert_interval = 5
+warn_vl = 12
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 25
+ban_vl = 45
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1
+
+[flags.Chat]
+enabled = true
+alert = true
+alert_vl = 3
+alert_interval = 3
+warn_vl = 6
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 12
+ban_vl = 25
+kick_command = ""
+ban_command = ""
+ping_sensitive = false
+vl_weight = 1
+
+[flags.Exploit]
+enabled = true
+alert = true
+alert_vl = 2
+alert_interval = 2
+warn_vl = 4
+warn_interval = 4
+setback = false
+setback_vl = 0
+kick_vl = 8
+ban_vl = 15
+kick_command = ""
+ban_command = ""
+ping_sensitive = false
+vl_weight = 2
+
+# FlightA la dummy check mac dinh cua GrimAC -> tat san
+[flags.FlightA]
+enabled = false
+alert = false
+alert_vl = 0
+alert_interval = 0
+warn_vl = 0
+warn_interval = 0
+setback = false
+setback_vl = 0
+kick_vl = 0
+ban_vl = 0
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 0
+
+[flags.Default]
+enabled = true
+alert = true
+alert_vl = 3
+alert_interval = 3
+warn_vl = 8
+warn_interval = 5
+setback = false
+setback_vl = 0
+kick_vl = 25
+ban_vl = 45
+kick_command = ""
+ban_command = ""
+ping_sensitive = true
+vl_weight = 1

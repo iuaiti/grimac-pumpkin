@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 use grimac_core::config::GrimConfig;
+use grimac_core::flag_config::FlagConfig;
 use grimac_core::{GrimRuntime, SideEffect, packets};
 use pumpkin_plugin_api::{
     Context, EventHandler, EventPriority, EventRef, Plugin, PluginMetadata, Result, Server,
@@ -23,6 +24,7 @@ use pumpkin_plugin_api::{
     permission::PermissionLevel,
     player::{BanPlayerOptions, JavaKickOptions, JavaMinecraftVersion},
     register_plugin,
+    server::CommandSender as ServerCommandSender,
     uuid::Uuid as WitUuid,
 };
 use pumpkin_util::GameMode;
@@ -134,6 +136,11 @@ pub(crate) async fn apply_effects(server: &Server, effects: Vec<SideEffect>) {
                     java.send_raw_packet(mapped_id, &payload);
                 }
             }
+            SideEffect::WarnPlayer { uuid, message } => {
+                if let Some(player) = server.get_player_by_uuid(to_wit_uuid(uuid)) {
+                    player.send_system_message(TextComponent::text(&message), false);
+                }
+            }
             SideEffect::Kick { uuid, reason } => {
                 if let Some(player) = server.get_player_by_uuid(to_wit_uuid(uuid))
                     && let Some(java) = player.as_java()
@@ -177,11 +184,17 @@ pub(crate) async fn apply_effects(server: &Server, effects: Vec<SideEffect>) {
                 player_name,
                 command,
             } => {
-                tracing::info!(
-                    player = %player_name,
-                    command = %command,
-                    "grim punishment command queued"
-                );
+                let trimmed = command.trim().trim_start_matches('/').to_owned();
+                if !trimmed.is_empty() {
+                    tracing::info!(
+                        player = %player_name,
+                        command = %trimmed,
+                        "executing grim punishment command"
+                    );
+                    server
+                        .execute_command(trimmed, ServerCommandSender::Console)
+                        .await;
+                }
             }
         }
     }
@@ -193,6 +206,9 @@ impl EventHandler<PacketReceivedEvent> for InboundPacketHandler {
         let Ok(mut ev) = event.get() else {
             return;
         };
+        if ev.cancelled || !packets::is_watched_inbound_packet(ev.packet_id) {
+            return;
+        }
         if ev.player.as_java().is_none() {
             return;
         }
@@ -215,14 +231,24 @@ impl EventHandler<PacketSentEvent> for OutboundPacketHandler {
         let Ok(mut ev) = event.get() else {
             return;
         };
+        if ev.cancelled || !packets::is_watched_outbound_packet(ev.packet_id) {
+            return;
+        }
         let Some(java) = ev.player.as_java() else {
             return;
         };
         let client_ver = java.get_version();
+        let client_supports_ping = remap_cb_packet_id(client_ver, 63).is_some();
         let uuid = to_uuid(ev.player.get_id());
-        let Some(extras) =
-            with_state(|rt| packets::handle_outbound(rt, uuid, ev.packet_id, &ev.raw_payload))
-        else {
+        let Some(extras) = with_state(|rt| {
+            packets::handle_outbound_with_opts(
+                rt,
+                uuid,
+                ev.packet_id,
+                &ev.raw_payload,
+                client_supports_ping,
+            )
+        }) else {
             return;
         };
         let mapped: Vec<RawPacket> = extras
@@ -340,6 +366,7 @@ impl Plugin for GrimWasmPlugin {
     async fn on_load(&self, context: Context) -> Result<()> {
         let data_dir = PathBuf::from(context.get_data_folder());
         let config_path = data_dir.join("config.toml");
+        let flags_path = data_dir.join("flags.toml");
         let cfg = match GrimConfig::load_or_create(&config_path) {
             Ok(c) => c,
             Err(err) => {
@@ -350,8 +377,23 @@ impl Plugin for GrimWasmPlugin {
                 GrimConfig::default()
             }
         };
+        let flag_cfg = match FlagConfig::load_or_create(&flags_path) {
+            Ok(fc) => fc,
+            Err(err) => {
+                tracing::warn!(
+                    "Could not read/create {} ({err}); using default flags config in memory",
+                    flags_path.display()
+                );
+                FlagConfig::default()
+            }
+        };
         if let Ok(mut slot) = STATE.lock() {
-            *slot = Some(GrimRuntime::new(config_path, cfg));
+            *slot = Some(GrimRuntime::with_flag_config(
+                config_path,
+                flags_path,
+                cfg,
+                flag_cfg,
+            ));
         }
 
         context.register_event_handler::<PacketReceivedEvent, _>(
@@ -364,10 +406,12 @@ impl Plugin for GrimWasmPlugin {
             EventPriority::Low,
             true,
         );
+        // Blocking Highest priority ensures GrimPlayer exists BEFORE CLogin, CPlayerPosition,
+        // CPlayerAbilities, and initial LEVEL_CHUNK_WITH_LIGHT packets are dispatched!
         context.register_event_handler::<PlayerJoinEvent, _>(
             JoinHandler,
-            EventPriority::Normal,
-            false,
+            EventPriority::Highest,
+            true,
         );
         context.register_event_handler::<PlayerLeaveEvent, _>(
             LeaveHandler,

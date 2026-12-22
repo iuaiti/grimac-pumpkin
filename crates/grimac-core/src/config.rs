@@ -272,11 +272,11 @@ impl Default for EnforcementConfig {
     fn default() -> Self {
         Self {
             op_auto_alerts: true,
-            join_grace_ms: 5_000,
-            setback_on_log: true,
-            setback_cooldown_ms: 500,
-            kick_vl_threshold: 25,
-            repeat_ban_vl_threshold: 10,
+            join_grace_ms: 6_000,
+            setback_on_log: false,
+            setback_cooldown_ms: 600,
+            kick_vl_threshold: 35,
+            repeat_ban_vl_threshold: 15,
             kick_message: "[Grim] Bạn bị kick do quá nhiều vi phạm (%check% x%vl%). Tái phạm sẽ bị ban!".to_owned(),
             ban_message: "[Grim] Bạn đã bị ban do tái phạm gian lận (%check% x%vl%).".to_owned(),
         }
@@ -328,12 +328,12 @@ impl Default for SpectatorSettings {
 impl Default for SimulationSettings {
     fn default() -> Self {
         Self {
-            setback_decay_multiplier: 0.999,
-            threshold: 0.001,
-            immediate_setback_threshold: 0.1,
-            max_advantage: 1.0,
+            setback_decay_multiplier: 0.995,
+            threshold: 0.005,
+            immediate_setback_threshold: 0.2,
+            max_advantage: 1.5,
             max_ceiling: 4.0,
-            setback_violation_threshold: 1.0,
+            setback_violation_threshold: 4.0,
         }
     }
 }
@@ -381,8 +381,8 @@ impl Default for ExplosionSettings {
 impl Default for TimerSettings {
     fn default() -> Self {
         Self {
-            setback_vl: 10.0,
-            drift_ms: 120.0,
+            setback_vl: 8.0,
+            drift_ms: 150.0,
         }
     }
 }
@@ -390,9 +390,9 @@ impl Default for TimerSettings {
 impl Default for TimerLimitSettings {
     fn default() -> Self {
         Self {
-            ping_abuse_limit_threshold_ms: 1000,
-            drift_ms: 120.0,
-            setback_vl: 10.0,
+            ping_abuse_limit_threshold_ms: 1500,
+            drift_ms: 150.0,
+            setback_vl: 8.0,
         }
     }
 }

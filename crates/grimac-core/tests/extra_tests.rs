@@ -425,18 +425,31 @@ fn discord_webhook_and_proxy_payload_framing() {
 #[test]
 fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
     use grimac_core::config::GrimConfig;
+    use grimac_core::flag_config::FlagConfig;
     use grimac_core::{GrimRuntime, SideEffect};
     use pumpkin_util::GameMode;
 
     let dir = temp_dir("enforcement");
     let cfg_path = dir.join("config.toml");
-    let mut cfg = GrimConfig::default();
-    cfg.enforcement.kick_vl_threshold = 3;
-    cfg.enforcement.repeat_ban_vl_threshold = 2;
-    cfg.enforcement.setback_cooldown_ms = 0;
+    let flags_path = dir.join("flags.toml");
+    let cfg = GrimConfig::default();
+    let mut fc = FlagConfig::default();
+    fc.commands.repeat_ban_vl = 2;
+    fc.global.global_kick_vl = 3;
+    fc.global.global_ban_vl = 0;
+    fc.ping_optimization.setback_cooldown_ms = 0;
+    if let Some(sim) = fc.flags.get_mut("Simulation") {
+        sim.alert_vl = 1;
+        sim.alert_interval = 1;
+        sim.warn_vl = 2;
+        sim.setback = true;
+        sim.setback_vl = 2;
+        sim.kick_vl = 3;
+        sim.ban_vl = 0;
+    }
 
     let op_uuid = Uuid::from_u128(1);
-    let mut rt = GrimRuntime::new(cfg_path.clone(), cfg.clone());
+    let mut rt = GrimRuntime::with_flag_config(cfg_path.clone(), flags_path.clone(), cfg.clone(), fc.clone());
     let join_fx = rt.on_join(
         op_uuid,
         "AdminOp".to_owned(),
@@ -471,14 +484,16 @@ fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
             &rt.datastore,
             &rt.discord,
             false,
-            &rt.config.enforcement,
+            &rt.config.messages.prefix,
+            &rt.config.messages.experimental_symbol,
+            &rt.flag_config,
             &mut grace_fx,
         );
     }
     assert!(grace_fx.is_empty(), "Expected no enforcement during join grace, got {grace_fx:?}");
 
     // Acknowledge initial direct ping (id 0) and disable join grace to test active enforcement.
-    rt.config.enforcement.join_grace_ms = 0;
+    rt.flag_config.ping_optimization.join_grace_ms = 0;
     assert_eq!(
         rt.players
             .get(&op_uuid)
@@ -487,18 +502,27 @@ fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
     );
     assert_eq!(rt.players.get(&op_uuid).map(|gp| gp.tx.last_received_id()), Some(1));
 
-    // BadPacketsN must never escalate into kick/ban.
+    // BadPacketsN is disabled in flags.toml and must never escalate into kick/ban.
     let mut n_fx = Vec::new();
     if let Some(gp) = rt.players.get_mut(&op_uuid) {
         for _ in 0..5 {
             let _ = gp.checks.badpackets.n.flag(&mut gp.pending_flags, "", false, false, false, false);
         }
-        gp.flush_flags(&rt.alerts, &rt.datastore, &rt.discord, false, &rt.config.enforcement, &mut n_fx);
+        gp.flush_flags(
+            &rt.alerts,
+            &rt.datastore,
+            &rt.discord,
+            false,
+            &rt.config.messages.prefix,
+            &rt.config.messages.experimental_symbol,
+            &rt.flag_config,
+            &mut n_fx,
+        );
         assert_eq!(gp.session_logged_vl, 0);
     }
     assert!(n_fx.is_empty());
 
-    // First logged Simulation flag triggers alert (1:5) + hard snap-back PLAYER_POSITION (74)
+    // Flag #1 => alert only, NO setback yet (setback_vl=2 avoids 1-tick micro-glitch rubberbands)
     let mut fx = Vec::new();
     if let Some(gp) = rt.players.get_mut(&op_uuid) {
         let _ = gp.checks.prediction.simulation.flag(
@@ -514,40 +538,76 @@ fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
             &rt.datastore,
             &rt.discord,
             false,
-            &rt.config.enforcement,
+            &rt.config.messages.prefix,
+            &rt.config.messages.experimental_symbol,
+            &rt.flag_config,
             &mut fx,
         );
     }
     assert!(
         fx.iter()
             .any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Simulation"))),
-        "Expected immediate alert on flag #1, got {fx:?}"
+        "Expected alert on flag #1, got {fx:?}"
     );
     assert!(
-        fx.iter()
+        !fx.iter()
             .any(|e| matches!(e, SideEffect::SendRawPacket { packet_id: 74, .. })),
-        "Expected snap-back PLAYER_POSITION packet on logged flag, got {fx:?}"
+        "Expected NO setback before setback_vl=2, got {fx:?}"
     );
 
-    // 2 more flags => total 3 => KICK + persisted to offenders.json
+    // Flag #2 => WarnPlayer + snap-back PLAYER_POSITION (74)
     fx.clear();
     if let Some(gp) = rt.players.get_mut(&op_uuid) {
-        for _ in 0..2 {
-            let _ = gp.checks.prediction.simulation.flag(
-                &mut gp.pending_flags,
-                "offset=0.6",
-                false,
-                false,
-                false,
-                false,
-            );
-        }
+        let _ = gp.checks.prediction.simulation.flag(
+            &mut gp.pending_flags,
+            "offset=0.55",
+            false,
+            false,
+            false,
+            false,
+        );
         gp.flush_flags(
             &rt.alerts,
             &rt.datastore,
             &rt.discord,
             false,
-            &rt.config.enforcement,
+            &rt.config.messages.prefix,
+            &rt.config.messages.experimental_symbol,
+            &rt.flag_config,
+            &mut fx,
+        );
+    }
+    assert!(
+        fx.iter().any(|e| matches!(e, SideEffect::WarnPlayer { uuid, .. } if *uuid == op_uuid)),
+        "Expected player warning at warn_vl=2, got {fx:?}"
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, SideEffect::SendRawPacket { packet_id: 74, .. })),
+        "Expected setback PLAYER_POSITION at setback_vl=2, got {fx:?}"
+    );
+
+    // Flag #3 => KICK + persisted to offenders.json (clear inflight tp first so flag isn't suppressed)
+    fx.clear();
+    if let Some(gp) = rt.players.get_mut(&op_uuid) {
+        gp.setback.pending_teleports.clear();
+        gp.setback.post_teleport_grace_ticks = 0;
+        let _ = gp.checks.prediction.simulation.flag(
+            &mut gp.pending_flags,
+            "offset=0.6",
+            false,
+            false,
+            false,
+            false,
+        );
+        gp.flush_flags(
+            &rt.alerts,
+            &rt.datastore,
+            &rt.discord,
+            false,
+            &rt.config.messages.prefix,
+            &rt.config.messages.experimental_symbol,
+            &rt.flag_config,
             &mut fx,
         );
     }
@@ -555,8 +615,8 @@ fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
     assert!(rt.datastore.was_kicked(op_uuid));
 
     // Rejoin in fresh GrimRuntime (reloaded from offenders.json) => ack ping => 2 flags => BAN
-    cfg.enforcement.join_grace_ms = 0;
-    let mut rt2 = GrimRuntime::new(cfg_path, cfg);
+    fc.ping_optimization.join_grace_ms = 0;
+    let mut rt2 = GrimRuntime::with_flag_config(cfg_path, flags_path, cfg, fc);
     assert!(rt2.datastore.was_kicked(op_uuid));
     let _ = rt2.on_join(
         op_uuid,
@@ -589,7 +649,9 @@ fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
             &rt2.datastore,
             &rt2.discord,
             false,
-            &rt2.config.enforcement,
+            &rt2.config.messages.prefix,
+            &rt2.config.messages.experimental_symbol,
+            &rt2.flag_config,
             &mut fx2,
         );
     }
@@ -600,4 +662,163 @@ fn op_auto_alerts_snap_setback_and_kick_then_ban_escalation() {
     );
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn flags_toml_template_parses_and_high_ping_protection_works() {
+    use grimac_core::config::GrimConfig;
+    use grimac_core::flag_config::FlagConfig;
+    use grimac_core::{GrimRuntime, SideEffect};
+    use pumpkin_util::GameMode;
+    use std::sync::atomic::Ordering;
+
+    // 1. Default commented template must parse cleanly into FlagConfig.
+    let parsed: Result<FlagConfig, _> = toml::from_str(FlagConfig::default_template_toml());
+    assert!(parsed.is_ok(), "flags.toml template failed to parse: {parsed:?}");
+    let mut fc = parsed.unwrap_or_default();
+    fc.normalize();
+
+    let (cat_sim, r_sim) = fc.resolve_rule("Simulation", "Simulation", "UNKNOWN");
+    assert_eq!(cat_sim, "Simulation");
+    assert!(r_sim.enabled && r_sim.setback && r_sim.ping_sensitive);
+
+    let (cat_crash, r_crash) = fc.resolve_rule("CrashA", "CrashA", "UNKNOWN");
+    assert_eq!(cat_crash, "Crash");
+    assert!(!r_crash.ping_sensitive && !r_crash.setback && r_crash.ban_vl == 5);
+
+    let (_, r_flight) = fc.resolve_rule("FlightA", "FlightA", "UNKNOWN");
+    assert!(!r_flight.enabled);
+
+    let (_, r_tick) = fc.resolve_rule("TickTimer", "TickTimer", "UNKNOWN");
+    assert!(!r_tick.setback && r_tick.ban_vl == 0 && r_tick.vl_weight == 0);
+
+    // 2. High-ping auto-ban protection skips auto-ban for ping-sensitive Simulation,
+    //    but STILL executes custom ban_command for non-ping-sensitive CrashA!
+    let dir = temp_dir("high_ping_guard");
+    let cfg_path = dir.join("config.toml");
+    let flags_path = dir.join("flags.toml");
+    fc.ping_optimization.join_grace_ms = 0;
+    fc.ping_optimization.max_ping_for_auto_ban_ms = 350;
+    fc.commands.ban_command = "tempban %player% 7d Hack %check% x%vl%".to_owned();
+    if let Some(sim) = fc.flags.get_mut("Simulation") {
+        sim.ban_vl = 3;
+        sim.kick_vl = 0;
+        sim.setback = false;
+    }
+    if let Some(cr) = fc.flags.get_mut("Crash") {
+        cr.ban_vl = 2;
+    }
+
+    let mut rt = GrimRuntime::with_flag_config(cfg_path, flags_path, GrimConfig::default(), fc);
+    let uid = Uuid::from_u128(42);
+    let _ = rt.on_join(uid, "LaggyUser".to_owned(), 20, GameMode::Survival, Vec3d::ZERO, false);
+    if let Some(gp) = rt.players.get_mut(&uid) {
+        let _ = gp.tx.on_receive_transaction(0);
+        // Simulate 420ms smoothed ping (> 350ms threshold).
+        gp.tx.smoothed_ping_nanos.store(420_000_000, Ordering::Relaxed);
+        gp.tx.transaction_ping_nanos.store(420_000_000, Ordering::Relaxed);
+
+        let mut fx = Vec::new();
+        for _ in 0..8 {
+            let _ = gp.checks.prediction.simulation.flag(&mut gp.pending_flags, "o=0.3", false, false, false, false);
+        }
+        gp.flush_flags(
+            &rt.alerts,
+            &rt.datastore,
+            &rt.discord,
+            false,
+            &rt.config.messages.prefix,
+            &rt.config.messages.experimental_symbol,
+            &rt.flag_config,
+            &mut fx,
+        );
+        assert!(
+            !fx.iter().any(|e| matches!(e, SideEffect::Ban { .. } | SideEffect::PunishmentCommand { .. })),
+            "Expected high-ping auto-ban protection for Simulation, got {fx:?}"
+        );
+        assert!(
+            fx.iter().any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Auto-ban skipped"))),
+            "Expected high-ping skip alert, got {fx:?}"
+        );
+
+        // Now trigger blatant non-ping CrashA => MUST execute custom ban_command immediately!
+        fx.clear();
+        for _ in 0..2 {
+            let _ = gp.checks.crash.a.flag(&mut gp.pending_flags, "oob", false, false, false, false);
+        }
+        gp.flush_flags(
+            &rt.alerts,
+            &rt.datastore,
+            &rt.discord,
+            false,
+            &rt.config.messages.prefix,
+            &rt.config.messages.experimental_symbol,
+            &rt.flag_config,
+            &mut fx,
+        );
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                SideEffect::PunishmentCommand { command, .. }
+                    if command == "tempban LaggyUser 7d Hack CrashA x2"
+            )),
+            "Expected custom ban command for CrashA even at 420ms ping, got {fx:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cross_channel_pings_and_pumpkinvia_teleport_confirm_never_loop() {
+    use grimac_core::data::RelativeFlags;
+    use grimac_core::latency::{PingChannel, TransactionTracker};
+    use grimac_core::setback::SetbackTeleportUtil;
+
+    // 1. Cross-channel pings (RawDirect vs ExtraPacket) arriving out of order must NOT flag skipped > 0
+    //    and must keep both pings valid.
+    let tx = TransactionTracker::new();
+    let p_raw = tx.next_transaction_id();
+    tx.mark_sent_with_channel(p_raw, PingChannel::RawDirect);
+    let p_extra = tx.next_transaction_id();
+    tx.mark_sent_with_channel(p_extra, PingChannel::ExtraPacket);
+
+    // Writer flushes p_extra BEFORE p_raw -> client returns p_extra first, then p_raw.
+    assert_eq!(tx.on_receive_transaction(i32::from(p_extra)), Some(0));
+    assert_eq!(tx.on_receive_transaction(i32::from(p_raw)), Some(0));
+    assert_eq!(tx.last_received_id(), 2);
+
+    // 2. Teleport confirmation for 1.21.11 via PumpkinVia:
+    //    tx_received ALREADY advanced past tp.transaction before ACCEPT_TELEPORTATION arrives.
+    //    Matching by teleport_id must accept cleanly with zero BadPacketsN or resend loops!
+    let mut sb = SetbackTeleportUtil::default();
+    sb.add_sent_teleport(
+        Vec3d::new(100.5, 64.0, -50.5),
+        0.0,
+        0.0,
+        Some(Vec3d::ZERO),
+        10,
+        RelativeFlags::YAW.or(RelativeFlags::PITCH),
+        false,
+        -1,
+    );
+    sb.block_offsets = true;
+
+    let (accept, actions) = sb.check_teleport_queue(
+        -1,
+        Vec3d::new(100.0, 64.0, -50.0),
+        Vec3d::new(100.5, 64.0, -50.5),
+        90.0,
+        15.0,
+        12, // tx_received > tp.transaction (10)
+        0.0002,
+        280, // high ping 280ms
+        5,
+    );
+    assert!(accept.is_teleport, "Teleport must be accepted by teleport_id");
+    assert!(actions.is_empty(), "Must not flag BadPacketsN or resend teleport: {actions:?}");
+    assert!(!sb.block_offsets, "block_offsets must clear on accept");
+    assert!(sb.has_accepted_spawn_teleport);
+    assert!(sb.required_setback.as_ref().is_some_and(|r| r.is_complete));
+    assert!(sb.in_post_teleport_grace());
 }

@@ -448,6 +448,7 @@ pub struct PacketStateData {
     pub did_last_movement_include_position: bool,
     pub did_send_movement_before_tick_end: bool,
     pub known_input: KnownInput,
+    pub had_jump_input: bool,
     pub last_claimed_position: Vec3d,
     pub last_health: f32,
     pub last_saturation: f32,
@@ -481,6 +482,7 @@ impl Default for PacketStateData {
             did_last_movement_include_position: false,
             did_send_movement_before_tick_end: false,
             known_input: KnownInput::DEFAULT,
+            had_jump_input: false,
             last_claimed_position: Vec3d::ZERO,
             last_health: 20.0,
             last_saturation: 5.0,
@@ -593,16 +595,18 @@ pub struct TeleportData {
     pub flags: RelativeFlags,
     pub transaction: i32,
     pub teleport_id: i32,
+    pub sent_ms: u64,
 }
 
 impl TeleportData {
     #[must_use]
     pub fn is_valid_rotation(&self, rx_yaw: f32, rx_pitch: f32) -> bool {
         let yaw_ok = self.flags.has(RelativeFlags::YAW)
-            || (self.yaw % 360.0) == (rx_yaw % 360.0)
-            || self.yaw == rx_yaw;
+            || ((self.yaw % 360.0) - (rx_yaw % 360.0)).abs() < 0.05
+            || (self.yaw - rx_yaw).abs() < 0.05;
         let pitch_ok = self.flags.has(RelativeFlags::PITCH)
-            || GrimMath::normalize_pitch(self.pitch) == GrimMath::normalize_pitch(rx_pitch);
+            || (GrimMath::normalize_pitch(self.pitch) - GrimMath::normalize_pitch(rx_pitch)).abs()
+                < 0.05;
         yaw_ok && pitch_ok
     }
 

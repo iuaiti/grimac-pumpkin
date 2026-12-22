@@ -151,8 +151,15 @@ impl BadPacketsChecks {
         self.f_exempt_next = true;
     }
 
+    pub fn on_teleport_reset(&mut self) {
+        self.e_no_reminder_ticks = 0;
+        self.f_exempt_next = true;
+    }
+
     pub fn on_world_change(&mut self) {
         self.h_last_sequence = 0;
+        self.e_no_reminder_ticks = 0;
+        self.f_exempt_next = true;
     }
 
     /// `BadPacketsA` & `BadPacketsY` on `SSetHeldItem`.
@@ -233,18 +240,17 @@ impl BadPacketsChecks {
         disable: bool,
         exp: bool,
     ) {
-        if has_pos {
+        if has_pos || last_was_tp || in_vehicle {
             self.e_no_reminder_ticks = 0;
-            if !in_vehicle {
+            if has_pos && !in_vehicle {
+                self.r_positions += 1;
+            } else if in_vehicle {
                 self.r_positions += 1;
             }
-        } else if !last_was_tp {
+        } else {
             self.e_no_reminder_ticks += 1;
-            if self.e_no_reminder_ticks > 19 {
+            if self.e_no_reminder_ticks > 21 {
                 let _ = self.e.flag(flags, format!("ticks={}", self.e_no_reminder_ticks), disable, exp, false, true);
-            }
-            if in_vehicle {
-                self.r_positions += 1;
             }
         }
     }

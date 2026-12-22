@@ -12,6 +12,7 @@ pub mod data;
 pub mod datastore;
 pub mod discord;
 pub mod entities;
+pub mod flag_config;
 pub mod latency;
 pub mod math;
 pub mod outbound;
@@ -31,6 +32,7 @@ use uuid::Uuid;
 use crate::config::GrimConfig;
 use crate::datastore::ViolationStore;
 use crate::discord::DiscordWebhook;
+use crate::flag_config::FlagConfig;
 use crate::player::GrimPlayer;
 use crate::punishment::{AlertManager, ServerStall, SpectateManager};
 
@@ -42,6 +44,10 @@ pub enum SideEffect {
         uuid: Uuid,
         packet_id: i32,
         payload: Vec<u8>,
+    },
+    WarnPlayer {
+        uuid: Uuid,
+        message: String,
     },
     Kick {
         uuid: Uuid,
@@ -83,7 +89,9 @@ pub struct InboundResult {
 /// Shared anticheat runtime state owned by the plugin shell behind a synchronous mutex.
 pub struct GrimRuntime {
     pub config_path: PathBuf,
+    pub flags_path: PathBuf,
     pub config: GrimConfig,
+    pub flag_config: FlagConfig,
     pub players: HashMap<Uuid, GrimPlayer>,
     pub known_ops: HashSet<Uuid>,
     pub alerts: AlertManager,
@@ -99,12 +107,29 @@ impl GrimRuntime {
         let data_dir = config_path
             .parent()
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let flags_path = data_dir.join("flags.toml");
+        let flag_config = FlagConfig::load_or_create(&flags_path).unwrap_or_default();
+        Self::with_flag_config(config_path, flags_path, cfg, flag_config)
+    }
+
+    #[must_use]
+    pub fn with_flag_config(
+        config_path: PathBuf,
+        flags_path: PathBuf,
+        cfg: GrimConfig,
+        flag_config: FlagConfig,
+    ) -> Self {
+        let data_dir = config_path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), PathBuf::from);
         let datastore = ViolationStore::open(data_dir.join("violations.jsonl"));
         let discord = DiscordWebhook::new(cfg.discord.clone());
         let alerts = AlertManager::new(cfg.alerts.print_to_console, cfg.verbose.print_to_console);
         Self {
             config_path,
+            flags_path,
             config: cfg,
+            flag_config,
             players: HashMap::new(),
             known_ops: HashSet::new(),
             alerts,
@@ -124,19 +149,36 @@ impl GrimRuntime {
         pos: crate::math::Vec3d,
         is_op: bool,
     ) -> Vec<SideEffect> {
-        let mut gp = GrimPlayer::new(uuid, name, entity_id, gamemode, &self.config);
+        let mut gp = GrimPlayer::new(
+            uuid,
+            name,
+            entity_id,
+            gamemode,
+            &self.config,
+            &self.flag_config,
+        );
         gp.physics.x = pos.x;
         gp.physics.y = pos.y;
         gp.physics.z = pos.z;
         gp.physics.last_x = pos.x;
         gp.physics.last_y = pos.y;
         gp.physics.last_z = pos.z;
+        let init_bb = crate::math::Aabb::from_pos_size(
+            pos.x,
+            pos.y,
+            pos.z,
+            gp.physics.pose.width(),
+            gp.physics.pose.height(),
+        );
+        gp.physics.bounding_box = init_bb;
+        gp.checks.prediction.phase_old_bb = init_bb;
+        gp.disable_grim = is_op && !self.flag_config.global.check_ops;
         gp.setback.last_known_good_position = Some(crate::setback::SetbackPosWithVector {
             pos,
             vector: crate::math::Vec3d::ZERO,
         });
         let mut effects = Vec::new();
-        if let Some((packet_id, payload)) = gp.build_ping_packet() {
+        if let Some((packet_id, payload)) = gp.build_raw_ping_packet() {
             effects.push(SideEffect::SendRawPacket {
                 uuid,
                 packet_id,
@@ -148,15 +190,25 @@ impl GrimRuntime {
         effects
     }
 
-    /// Auto-enable alerts once whenever a player gains OP (while keeping them fully checked/flagged).
+    /// Auto-enable alerts once whenever a player gains OP (while honoring `flags.toml` `check_ops`).
     pub fn sync_op_status(&mut self, uuid: Uuid, is_op: bool) -> Vec<SideEffect> {
         let mut effects = Vec::new();
+        if let Some(gp) = self.players.get_mut(&uuid) {
+            gp.disable_grim = is_op && !self.flag_config.global.check_ops;
+        }
         if is_op {
             let newly_op = self.known_ops.insert(uuid);
-            if newly_op && self.config.enforcement.op_auto_alerts {
+            if newly_op
+                && (self.flag_config.global.op_auto_alerts || self.config.enforcement.op_auto_alerts)
+            {
                 let _ = self.alerts.set_alerts(uuid, true);
+                let note = if self.flag_config.global.check_ops {
+                    "OPs are still checked & flagged."
+                } else {
+                    "OPs are exempt (check_ops=false in flags.toml)."
+                };
                 let msg = format!(
-                    "{} Alerts auto-enabled (OP). Note: OPs are still checked & flagged.",
+                    "{} Alerts auto-enabled (OP). Note: {note}",
                     self.config.messages.prefix
                 );
                 effects.push(SideEffect::BroadcastAlert {
@@ -181,11 +233,12 @@ impl GrimRuntime {
     pub fn on_tick_start(&mut self, tick: i32) -> Vec<SideEffect> {
         self.server_stall.beat();
         let timeout_msg = self.config.messages.disconnect_timeout.clone();
+        let heartbeat_ms = self.flag_config.ping_optimization.ping_heartbeat_ms;
         let mut effects = Vec::new();
         for (&uuid, gp) in &mut self.players {
             gp.current_tick = tick;
             gp.block_history.cleanup(tick - 2);
-            gp.poll_data(uuid, &timeout_msg, &mut effects);
+            gp.poll_data(uuid, &timeout_msg, heartbeat_ms, &mut effects);
             if tick % 20 == 0 {
                 gp.cancelled_packets
                     .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -196,15 +249,19 @@ impl GrimRuntime {
 
     pub fn reload(&mut self) -> Result<String, String> {
         let new_cfg = GrimConfig::load_or_create(&self.config_path)?;
+        let new_flags = FlagConfig::load_or_create(&self.flags_path)?;
         let msg = new_cfg
             .messages
             .reloaded
             .replace("%prefix%", &new_cfg.messages.prefix);
-        for gp in self.players.values_mut() {
-            gp.reload(&new_cfg);
+        for (&uuid, gp) in &mut self.players {
+            gp.reload(&new_cfg, &new_flags);
+            let is_op = self.known_ops.contains(&uuid);
+            gp.disable_grim = is_op && !new_flags.global.check_ops;
         }
         self.discord.reload(new_cfg.discord.clone());
         self.config = new_cfg;
+        self.flag_config = new_flags;
         Ok(msg)
     }
 

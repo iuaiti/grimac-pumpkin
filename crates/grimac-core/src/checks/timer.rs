@@ -181,7 +181,30 @@ impl TimerChecks {
         self.veh_core.on_tx(player_clock_at_least);
     }
 
+    /// Re-anchor timer state after a teleport/setback or join/respawn so catch-up packets never false-flag.
+    pub fn reset_for_teleport(&mut self) {
+        let now = now_nanos();
+        self.tick_received_end = true;
+        self.tick_flying_count = 0;
+        self.a_core.balance_ns = self.a_core.balance_ns.min(now - self.a_core.drift_ns);
+        self.limit_core.balance_ns = self.limit_core.balance_ns.min(now - self.limit_core.drift_ns);
+        self.veh_core.balance_ns = self.veh_core.balance_ns.min(now - self.veh_core.drift_ns);
+        self.neg_core.balance_ns = now + self.neg_core.drift_ns;
+    }
+
+    /// Smoothly damp balance after a network lag spike burst.
+    pub fn on_lag_spike_recover(&mut self) {
+        let now = now_nanos();
+        self.tick_received_end = true;
+        self.tick_flying_count = 0;
+        self.a_core.balance_ns = self.a_core.balance_ns.min(now - TICK_NANOS * 2);
+        self.limit_core.balance_ns = self.limit_core.balance_ns.min(now - TICK_NANOS * 2);
+        self.veh_core.balance_ns = self.veh_core.balance_ns.min(now - TICK_NANOS * 2);
+    }
+
     /// Returns `(cancel_packet, trigger_non_sim_setback)`.
+    /// Incorporates adaptive ping/jitter compensation, server-stall immunity, and clean-tick decay
+    /// so both low-ping and high-ping players never suffer lag-burst rubberbanding.
     #[allow(clippy::too_many_arguments)]
     pub fn on_tick_packet(
         &mut self,
@@ -189,6 +212,11 @@ impl TimerChecks {
         is_tick_end: bool,
         is_vehicle_move: bool,
         last_was_teleport: bool,
+        smoothed_ping_ms: i64,
+        ping_jitter_ms: i64,
+        high_ping_threshold_ms: i64,
+        max_ping_comp_ms: i64,
+        in_grace_or_spike: bool,
         server_stall: &ServerStall,
         flags: &mut Vec<FlagEvent>,
         disable_grim: bool,
@@ -200,31 +228,48 @@ impl TimerChecks {
         let mut cancel = false;
         let mut setback = false;
 
+        // Extra drift allowance for high ping & network jitter (capped by config).
+        let extra_drift_ms = if smoothed_ping_ms > high_ping_threshold_ms || ping_jitter_ms > 35 {
+            let needed = smoothed_ping_ms
+                .saturating_sub(high_ping_threshold_ms / 2)
+                .max(0)
+                .saturating_add(ping_jitter_ms.max(0).saturating_mul(2));
+            needed.min(max_ping_comp_ms.max(0))
+        } else {
+            (ping_jitter_ms.max(0).saturating_mul(2)).min(80)
+        };
+        let extra_drift_ns = extra_drift_ms.saturating_mul(1_000_000);
+        let stalled = server_stall.has_stalled_since(now - 2_000_000_000);
+
         // TickTimer (26.4.1 supportsEndTick() == true)
         if is_flying && !last_was_teleport {
-            if !self.tick_received_end {
+            if !self.tick_received_end && !in_grace_or_spike && !stalled {
                 let _ = self.tick_timer.flag(
                     flags,
                     format!("type=flying, packets={}", self.tick_flying_count),
                     disable_grim,
                     exp_enabled,
-                    true,
+                    false,
                     global_no_setback,
                 );
+            } else {
+                self.tick_timer.reward();
             }
             self.tick_received_end = false;
             self.tick_flying_count += 1;
         } else if is_tick_end {
             self.tick_received_end = true;
-            if self.tick_flying_count > 1 {
+            if self.tick_flying_count > 1 && !in_grace_or_spike && !stalled {
                 let _ = self.tick_timer.flag(
                     flags,
                     format!("type=end, packets={}", self.tick_flying_count),
                     disable_grim,
                     exp_enabled,
-                    true,
+                    false,
                     global_no_setback,
                 );
+            } else {
+                self.tick_timer.reward();
             }
             self.tick_flying_count = 0;
         }
@@ -234,21 +279,26 @@ impl TimerChecks {
             self.veh_is_dummy = false;
             self.veh_core.has_movement_after_tx = true;
             self.veh_core.balance_ns += TICK_NANOS;
-            if self.veh_core.balance_ns > now {
-                if self.vehicle_timer.flag(flags, "", disable_grim, exp_enabled, false, global_no_setback) {
-                    if self.vehicle_timer.should_modify_packets(disable_grim, global_no_modify) {
-                        cancel = true;
-                    }
-                    if self.vehicle_timer.should_setback(global_no_setback) {
-                        setback = true;
+            let veh_drift = self.veh_core.drift_ns.saturating_add(extra_drift_ns);
+            if self.veh_core.balance_ns > now + extra_drift_ns {
+                if !in_grace_or_spike && !stalled {
+                    if self.vehicle_timer.flag(flags, "", disable_grim, exp_enabled, false, global_no_setback) {
+                        if self.vehicle_timer.should_setback(global_no_setback) {
+                            if self.vehicle_timer.should_modify_packets(disable_grim, global_no_modify) {
+                                cancel = true;
+                            }
+                            setback = true;
+                        }
                     }
                 }
                 self.veh_core.balance_ns -= TICK_NANOS;
+            } else {
+                self.vehicle_timer.reward();
             }
             self.veh_core.balance_ns = self
                 .veh_core
                 .balance_ns
-                .max(self.veh_core.last_movement_player_clock_ns - self.veh_core.drift_ns);
+                .max(self.veh_core.last_movement_player_clock_ns - veh_drift);
         }
 
         if !(is_flying && !last_was_teleport) && !(is_tick_end && !last_was_teleport) {
@@ -259,48 +309,65 @@ impl TimerChecks {
             return (cancel, setback);
         }
 
-        // TimerA
+        // TimerA (with server-stall + lag-spike + high-ping drift compensation)
         self.a_core.has_movement_after_tx = true;
         self.a_core.balance_ns += TICK_NANOS;
-        if self.a_core.balance_ns > now {
-            if self.timer_a.flag(flags, "", disable_grim, exp_enabled, false, global_no_setback) {
-                if self.timer_a.should_modify_packets(disable_grim, global_no_modify) {
-                    cancel = true;
-                }
-                if self.timer_a.should_setback(global_no_setback) {
+        let a_drift = self.a_core.drift_ns.saturating_add(extra_drift_ns);
+        if self.a_core.balance_ns > now + extra_drift_ns {
+            if !in_grace_or_spike && !stalled {
+                if self.timer_a.flag(flags, format!("ping={smoothed_ping_ms}ms"), disable_grim, exp_enabled, false, global_no_setback)
+                    && self.timer_a.should_setback(global_no_setback)
+                {
+                    if self.timer_a.should_modify_packets(disable_grim, global_no_modify)
+                        && smoothed_ping_ms <= high_ping_threshold_ms
+                    {
+                        cancel = true;
+                    }
                     setback = true;
                 }
             }
             self.a_core.balance_ns -= TICK_NANOS;
+        } else {
+            self.timer_a.reward();
         }
         self.a_core.balance_ns = self
             .a_core
             .balance_ns
-            .max(self.a_core.last_movement_player_clock_ns - self.a_core.drift_ns);
+            .max(self.a_core.last_movement_player_clock_ns - a_drift);
 
         // TimerLimit
         self.limit_core.has_movement_after_tx = true;
         self.limit_core.balance_ns += TICK_NANOS;
-        if self.limit_core.balance_ns > now {
+        let limit_drift = self.limit_core.drift_ns.saturating_add(extra_drift_ns);
+        if self.limit_core.balance_ns > now + extra_drift_ns {
             if !cancel
-                && self.timer_limit.flag(flags, "", disable_grim, exp_enabled, false, global_no_setback)
+                && !in_grace_or_spike
+                && !stalled
+                && self.timer_limit.flag(flags, format!("ping={smoothed_ping_ms}ms"), disable_grim, exp_enabled, false, global_no_setback)
                 && self.timer_limit.should_setback(global_no_setback)
             {
                 setback = true;
             }
             self.limit_core.balance_ns -= TICK_NANOS;
+        } else {
+            self.timer_limit.reward();
         }
         let mut limit_clock = self.limit_core.last_movement_player_clock_ns;
-        if self.limit_abuse_over_ping_ns != -1
-            && now - limit_clock > self.limit_abuse_over_ping_ns
+        let abuse_limit = if self.limit_abuse_over_ping_ns == -1 {
+            -1
+        } else {
+            self.limit_abuse_over_ping_ns.saturating_add(extra_drift_ns)
+        };
+        if abuse_limit != -1
+            && now - limit_clock > abuse_limit
             && !server_stall.has_stalled_since(limit_clock)
         {
-            limit_clock = now - self.limit_abuse_over_ping_ns;
+            limit_clock = now - abuse_limit;
         }
         self.limit_core.balance_ns = self
             .limit_core
             .balance_ns
-            .max(limit_clock - self.limit_core.drift_ns);
+            .max(limit_clock - limit_drift);
 
         // NegativeTimer balance tick (check happens in on_prediction_complete)
         self.neg_core.has_movement_after_tx = true;

@@ -284,13 +284,13 @@ impl CombatChecks {
         disable_grim: bool,
         global_no_modify: bool,
         should_block_movement: bool,
+        high_ping_extra_margin: f64,
     ) -> bool {
         if should_block_movement {
             return true;
         }
         let Some(ent) = entities.entity_map.get(&entity_id) else {
-            return self.reach.should_modify_packets(disable_grim, global_no_modify)
-                && entities.server_positions.contains_key(&entity_id);
+            return false;
         };
         if ent.is_dead || is_creative_or_spec || in_vehicle || ent.riding.is_some() {
             return false;
@@ -299,7 +299,7 @@ impl CombatChecks {
         let held = &entities.self_entity;
         let mut has_range = false;
         let mut max_reach = held.attributes.entity_interaction_range.get();
-        let mut margin = self.reach_threshold;
+        let mut margin = self.reach_threshold + high_ping_extra_margin;
         if let Some((mr, hm)) = attack_range {
             has_range = true;
             max_reach = f64::from(mr) / 1000.0;
@@ -325,7 +325,8 @@ impl CombatChecks {
         };
         (self.reach.should_modify_packets(disable_grim, global_no_modify)
             && self.block_impossible_hits
-            && known_invalid)
+            && known_invalid
+            && self.cancel_buffer >= 1.0)
             || too_many
     }
 

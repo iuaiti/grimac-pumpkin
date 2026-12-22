@@ -33,6 +33,7 @@ enum SubKind {
     HistoryCopy,
     HistoryMigrate,
     Dump,
+    Flags,
     SendAlert,
     TestWebhook,
 }
@@ -220,7 +221,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                         .or_else(|| self_id.and_then(|id| rt.players.get(&id)));
                     if let Some(gp) = gp {
                         format!(
-                            "{prefix} Debug {}: pos=({:.3},{:.3},{:.3}) vel=({:.3},{:.3},{:.3}) ground={} ping={}ms tx={}/{} brand={} tick={} flags_pending={} checks={}",
+                            "{prefix} Debug {}: pos=({:.3},{:.3},{:.3}) vel=({:.3},{:.3},{:.3}) ground={} ping={}ms(smooth={}ms,jitter={}ms) tx={}/{} chunks={} brand={} tick={} global_vl={} checks={}",
                             gp.name,
                             gp.physics.x,
                             gp.physics.y,
@@ -230,11 +231,14 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                             gp.physics.client_velocity.z,
                             gp.physics.on_ground,
                             gp.tx.transaction_ping_ms(),
+                            gp.tx.smoothed_ping_ms(),
+                            gp.tx.ping_jitter_ms(),
                             gp.tx.last_received_id(),
                             gp.tx.last_sent_id(),
+                            gp.world.chunks.len(),
                             gp.brand,
                             gp.current_tick,
-                            gp.pending_flags.len(),
+                            gp.flag_tracker.global_vl(),
                             gp.checks.total_check_count(),
                         )
                     } else {
@@ -323,17 +327,18 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                     let (_, total_vl) = rt.datastore.history(&name, 1, 1);
                     if let Some(gp) = rt.find_player_by_name(&name) {
                         format!(
-                            "{prefix} Profile {} ({}): brand={} ping={}ms gm={:?} pos=({:.2},{:.2},{:.2}) entity_id={} session_vl={} logged_vl={} kicked_before={}",
+                            "{prefix} Profile {} ({}): brand={} ping={}ms(jitter={}ms) gm={:?} pos=({:.2},{:.2},{:.2}) entity_id={} rolling_vl={} logged_vl={} kicked_before={}",
                             gp.name,
                             gp.uuid,
                             gp.brand,
-                            gp.tx.transaction_ping_ms(),
+                            gp.tx.smoothed_ping_ms(),
+                            gp.tx.ping_jitter_ms(),
                             gp.gamemode,
                             gp.physics.x,
                             gp.physics.y,
                             gp.physics.z,
                             gp.entity_id,
-                            gp.session_logged_vl,
+                            gp.flag_tracker.global_vl(),
                             total_vl,
                             rt.datastore.was_kicked(gp.uuid)
                         )
@@ -451,6 +456,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                     return Ok(0);
                 }
                 if let Some(msg) = with_state(|rt| {
+                    let fc = &rt.flag_config;
                     let snapshot = serde_json::json!({
                         "plugin": "grimac-pumpkin",
                         "runtime": "wasm32-wasip3",
@@ -461,15 +467,76 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                         "datastore_records": rt.datastore.total_count(),
                         "kicked_offenders": rt.datastore.kicked_count(),
                         "datastore_path": rt.datastore.path().display().to_string(),
-                        "op_auto_alerts": rt.config.enforcement.op_auto_alerts,
-                        "setback_on_log": rt.config.enforcement.setback_on_log,
-                        "kick_vl_threshold": rt.config.enforcement.kick_vl_threshold,
-                        "repeat_ban_vl_threshold": rt.config.enforcement.repeat_ban_vl_threshold,
+                        "flags_path": rt.flags_path.display().to_string(),
+                        "flag_rules": fc.flags.len(),
+                        "ban_command": fc.commands.ban_command,
+                        "kick_command": fc.commands.kick_command,
+                        "global_warn_vl": fc.global.global_warn_vl,
+                        "global_kick_vl": fc.global.global_kick_vl,
+                        "global_ban_vl": fc.global.global_ban_vl,
+                        "vl_expire_seconds": fc.global.vl_expire_seconds,
+                        "high_ping_threshold_ms": fc.ping_optimization.high_ping_threshold_ms,
+                        "max_ping_for_auto_ban_ms": fc.ping_optimization.max_ping_for_auto_ban_ms,
+                        "op_auto_alerts": fc.global.op_auto_alerts,
+                        "check_ops": fc.global.check_ops,
                         "experimental_checks": rt.config.experimental_checks,
                         "proxy_send": rt.config.alerts.proxy_send,
                         "discord_enabled": rt.config.discord.enabled,
                     });
                     format!("{prefix} Dump: {snapshot}")
+                }) {
+                    send_reply(&sender, &msg);
+                }
+            }
+            SubKind::Flags => {
+                if !check_perm(&sender, &prefix, "grim.dump").await {
+                    return Ok(0);
+                }
+                let filter = get_string(&args, "flag");
+                if let Some(msg) = with_state(|rt| {
+                    let fc = &rt.flag_config;
+                    if let Some(name) = filter {
+                        let (cat, rule) = fc.resolve_rule(&name, &name, "UNKNOWN");
+                        format!(
+                            "{prefix} Flag {name} (rule={cat}): enabled={} alert_vl={} warn_vl={} setback={}({}) kick_vl={} ban_vl={} ping_sensitive={} weight={} ban_cmd={}",
+                            rule.enabled,
+                            rule.alert_vl,
+                            rule.warn_vl,
+                            rule.setback,
+                            rule.setback_vl,
+                            rule.kick_vl,
+                            rule.ban_vl,
+                            rule.ping_sensitive,
+                            rule.vl_weight,
+                            if rule.ban_command.is_empty() {
+                                &fc.commands.ban_command
+                            } else {
+                                &rule.ban_command
+                            },
+                        )
+                    } else {
+                        let mut lines = vec![format!(
+                            "{prefix} flags.toml ({}): global warn/kick/ban={}/{}/{} expire={}s | high_ping>{}ms no_autoban>={}ms | ban_cmd='{}'",
+                            rt.flags_path.display(),
+                            fc.global.global_warn_vl,
+                            fc.global.global_kick_vl,
+                            fc.global.global_ban_vl,
+                            fc.global.vl_expire_seconds,
+                            fc.ping_optimization.high_ping_threshold_ms,
+                            fc.ping_optimization.max_ping_for_auto_ban_ms,
+                            fc.commands.ban_command,
+                        )];
+                        for (k, r) in &fc.flags {
+                            if k == "Default" {
+                                continue;
+                            }
+                            lines.push(format!(
+                                "  {k}: on={} warn={} sb={}({}) kick={} ban={} ping_safe={}",
+                                r.enabled, r.warn_vl, r.setback, r.setback_vl, r.kick_vl, r.ban_vl, r.ping_sensitive
+                            ));
+                        }
+                        lines.join("\n")
+                    }
                 }) {
                     send_reply(&sender, &msg);
                 }
@@ -520,7 +587,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 send_reply(
                     &sender,
                     &format!(
-                        "{prefix} /grim <alerts|verbose|brands|list|debug [player]|spectate <player>|stopspectating|profile <player>|perf|log [page]|history <player> [page]|history copy <file>|history migrate <file>|dump|sendalert <msg>|testwebhook|reload|version|help>"
+                        "{prefix} /grim <alerts|verbose|brands|list|debug [player]|flags [name]|spectate <player>|stopspectating|profile <player>|perf|log [page]|history <player> [page]|history copy <file>|history migrate <file>|dump|sendalert <msg>|testwebhook|reload|version|help>"
                     ),
                 );
             }
@@ -545,6 +612,14 @@ pub async fn register_all(context: &Context) {
     .then(sub("help", SubKind::Help))
     .then(sub("perf", SubKind::Perf))
     .then(sub("dump", SubKind::Dump))
+    .then(
+        CommandNode::literal("flags")
+            .then(
+                CommandNode::argument("flag", &ArgumentType::String(StringType::SingleWord))
+                    .execute(GrimSub(SubKind::Flags)),
+            )
+            .execute(GrimSub(SubKind::Flags)),
+    )
     .then(sub("stopspectating", SubKind::StopSpectating))
     .then(sub("testwebhook", SubKind::TestWebhook))
     .then(

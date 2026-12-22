@@ -177,11 +177,14 @@ impl PredictionChecks {
         }
     }
 
-    /// `OffsetHandler.onPredictionComplete`.
+    /// `OffsetHandler.onPredictionComplete` with clean-tick reward decay and high-ping lenience.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_offset(
         &mut self,
         complete: &mut PredictionComplete,
         ps: &mut PhysicsState,
+        smoothed_ping_ms: i64,
+        high_ping_threshold_ms: i64,
         flags: &mut Vec<FlagEvent>,
         disable_grim: bool,
         exp_enabled: bool,
@@ -192,7 +195,15 @@ impl PredictionChecks {
         }
         let mut need_setback = false;
         let offset = complete.offset;
-        if offset >= self.sim_threshold || offset >= self.sim_immediate_setback {
+        let ping_extra = if smoothed_ping_ms > high_ping_threshold_ms {
+            ((smoothed_ping_ms - high_ping_threshold_ms) as f64 * 0.000_04).min(0.015)
+        } else {
+            0.0
+        };
+        let eff_threshold = self.sim_threshold + ping_extra;
+        let eff_immediate = self.sim_immediate_setback + ping_extra * 2.0;
+
+        if offset >= eff_threshold || offset >= eff_immediate {
             self.advantage_gained += offset;
             let minimized = offset.min(1.0);
             ps.uncertainty.last_horizontal_offset = minimized;
@@ -202,10 +213,10 @@ impl PredictionChecks {
             if self.simulation.flag(flags, verbose, disable_grim, exp_enabled, false, global_no_setback) {
                 SIM_FLAG_COUNTER.fetch_add(1, Ordering::Relaxed);
                 complete.identifier = flag_id;
-                if (self.advantage_gained >= self.sim_max_advantage
-                    || offset >= self.sim_immediate_setback)
+                if (self.advantage_gained >= self.sim_max_advantage || offset >= eff_immediate)
                     && !global_no_setback
                     && !self.simulation.no_setback_perm
+                    && self.simulation.setback_vl < f64::MAX
                     && self.simulation.violations >= self.sim_setback_vl_threshold
                 {
                     need_setback = true;
@@ -214,6 +225,7 @@ impl PredictionChecks {
             self.advantage_gained = self.advantage_gained.min(self.sim_max_ceiling);
         } else {
             self.advantage_gained *= self.sim_decay_multiplier;
+            self.simulation.reward();
         }
         // Verbatim GrimAC behavior: clears offset lenience at end of same call.
         ps.uncertainty.last_horizontal_offset = 0.0;
@@ -222,6 +234,7 @@ impl PredictionChecks {
     }
 
     /// `GroundSpoof.onPredictionComplete`.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_ground_spoof(
         &mut self,
         complete: &PredictionComplete,
@@ -246,18 +259,20 @@ impl PredictionChecks {
             return;
         }
         let claimed = ps.client_claims_last_on_ground;
-        if claimed != ps.on_ground
-            && self.ground_spoof.flag(
+        if claimed != ps.on_ground {
+            if self.ground_spoof.flag(
                 flags,
                 format!("claimed {claimed}"),
                 disable_grim,
                 exp_enabled,
                 true,
                 global_no_setback,
-            )
-            && self.ground_spoof.should_modify_packets(disable_grim, global_no_modify)
-        {
-            self.flip_player_ground_status = true;
+            ) && self.ground_spoof.should_modify_packets(disable_grim, global_no_modify)
+            {
+                self.flip_player_ground_status = true;
+            }
+        } else {
+            self.ground_spoof.reward();
         }
     }
 
@@ -329,9 +344,13 @@ impl PredictionChecks {
                 || world.is_near_hard_entity_blocks(feet_bb.expand_uniform(4.0));
             if !near {
                 let _ = self.no_fall.flag(flags, "", disable_grim, exp_enabled, true, global_no_setback);
-                if self.no_fall.should_modify_packets(disable_grim, global_no_modify) {
+                if self.no_fall.should_modify_packets(disable_grim, global_no_modify)
+                    && self.no_fall.should_setback(global_no_setback)
+                {
                     rewrite_ground = Some(false);
                 }
+            } else {
+                self.no_fall.reward();
             }
         }
         if self.flip_player_ground_status {
