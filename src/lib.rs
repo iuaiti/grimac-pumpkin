@@ -107,10 +107,9 @@ pub(crate) async fn apply_effects(server: &Server, effects: Vec<SideEffect>) {
                 if log_console {
                     tracing::info!("{message}");
                 }
-                let comp = TextComponent::text(&message);
                 for uuid in targets {
                     if let Some(player) = server.get_player_by_uuid(to_wit_uuid(uuid)) {
-                        player.send_system_message(&comp, false);
+                        player.send_system_message(TextComponent::text(&message), false);
                     }
                 }
             }

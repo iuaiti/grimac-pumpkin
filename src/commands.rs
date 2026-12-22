@@ -86,7 +86,7 @@ fn resolve_data_file(config_path: &Path, raw_name: &str) -> Option<PathBuf> {
 }
 
 fn send_reply(sender: &CommandSender, msg: &str) {
-    sender.send_message(&TextComponent::text(msg));
+    sender.send_message(TextComponent::text(msg));
 }
 
 async fn check_perm(sender: &CommandSender, prefix: &str, node: &str) -> bool {
@@ -481,10 +481,9 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                     if log_console {
                         tracing::info!("{formatted}");
                     }
-                    let comp = TextComponent::text(&formatted);
                     for uuid in targets {
                         if let Some(p) = server.get_player_by_uuid(crate::to_wit_uuid(uuid)) {
-                            p.send_system_message(&comp, false);
+                            p.send_system_message(TextComponent::text(&formatted), false);
                         }
                     }
                     if proxy_send
@@ -542,27 +541,27 @@ pub async fn register_all(context: &Context) {
     .then(
         CommandNode::literal("debug")
             .then(
-                CommandNode::argument("player", ArgumentType::String(StringType::SingleWord))
+                CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
                     .execute(GrimSub(SubKind::Debug)),
             )
             .execute(GrimSub(SubKind::Debug)),
     )
     .then(
         CommandNode::literal("spectate").then(
-            CommandNode::argument("player", ArgumentType::String(StringType::SingleWord))
+            CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
                 .execute(GrimSub(SubKind::Spectate)),
         ),
     )
     .then(
         CommandNode::literal("profile").then(
-            CommandNode::argument("player", ArgumentType::String(StringType::SingleWord))
+            CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
                 .execute(GrimSub(SubKind::Profile)),
         ),
     )
     .then(
         CommandNode::literal("log")
             .then(
-                CommandNode::argument("page", ArgumentType::Integer((Some(1), None)))
+                CommandNode::argument("page", &ArgumentType::Integer((Some(1), None)))
                     .execute(GrimSub(SubKind::Log)),
             )
             .execute(GrimSub(SubKind::Log)),
@@ -571,20 +570,20 @@ pub async fn register_all(context: &Context) {
         CommandNode::literal("history")
             .then(
                 CommandNode::literal("copy").then(
-                    CommandNode::argument("file", ArgumentType::String(StringType::SingleWord))
+                    CommandNode::argument("file", &ArgumentType::String(StringType::SingleWord))
                         .execute(GrimSub(SubKind::HistoryCopy)),
                 ),
             )
             .then(
                 CommandNode::literal("migrate").then(
-                    CommandNode::argument("file", ArgumentType::String(StringType::SingleWord))
+                    CommandNode::argument("file", &ArgumentType::String(StringType::SingleWord))
                         .execute(GrimSub(SubKind::HistoryMigrate)),
                 ),
             )
             .then(
-                CommandNode::argument("player", ArgumentType::String(StringType::SingleWord))
+                CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
                     .then(
-                        CommandNode::argument("page", ArgumentType::Integer((Some(1), None)))
+                        CommandNode::argument("page", &ArgumentType::Integer((Some(1), None)))
                             .execute(GrimSub(SubKind::HistoryPlayer)),
                     )
                     .execute(GrimSub(SubKind::HistoryPlayer)),
@@ -592,7 +591,7 @@ pub async fn register_all(context: &Context) {
     )
     .then(
         CommandNode::literal("sendalert").then(
-            CommandNode::argument("message", ArgumentType::String(StringType::Greedy))
+            CommandNode::argument("message", &ArgumentType::String(StringType::Greedy))
                 .execute(GrimSub(SubKind::SendAlert)),
         ),
     )
