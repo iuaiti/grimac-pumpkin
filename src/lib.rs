@@ -11,6 +11,7 @@ use std::sync::{LazyLock, Mutex};
 
 use grimac_core::config::GrimConfig;
 use grimac_core::flag_config::FlagConfig;
+use grimac_core::protocol_compat;
 use grimac_core::{GrimRuntime, SideEffect, packets};
 use pumpkin_plugin_api::{
     Context, EventHandler, EventPriority, EventRef, Plugin, PluginMetadata, Result, Server,
@@ -22,12 +23,15 @@ use pumpkin_plugin_api::{
     },
     events_wit::RawPacket,
     permission::PermissionLevel,
-    player::{BanPlayerOptions, JavaKickOptions, JavaMinecraftVersion},
+    player::{
+        BanPlayerOptions, JavaKickOptions, JavaMinecraftVersion as WitJavaVersion, Player as WitPlayer,
+    },
     register_plugin,
     server::CommandSender as ServerCommandSender,
     uuid::Uuid as WitUuid,
 };
 use pumpkin_util::GameMode;
+use pumpkin_util::version::JavaMinecraftVersion;
 use uuid::Uuid;
 
 pub(crate) static STATE: LazyLock<Mutex<Option<GrimRuntime>>> = LazyLock::new(|| Mutex::new(None));
@@ -63,55 +67,76 @@ pub(crate) const fn to_wit_gamemode(gm: GameMode) -> WitGameMode {
     }
 }
 
+/// Convert WIT `JavaMinecraftVersion` to `pumpkin_util::version::JavaMinecraftVersion`.
+#[must_use]
+pub(crate) const fn from_wit_java_version(version: WitJavaVersion) -> JavaMinecraftVersion {
+    match version {
+        WitJavaVersion::V1214 => JavaMinecraftVersion::V_1_21_4,
+        WitJavaVersion::V1215 => JavaMinecraftVersion::V_1_21_5,
+        WitJavaVersion::V1216 => JavaMinecraftVersion::V_1_21_6,
+        WitJavaVersion::V1217 => JavaMinecraftVersion::V_1_21_7,
+        WitJavaVersion::V1219 => JavaMinecraftVersion::V_1_21_9,
+        WitJavaVersion::V12111 => JavaMinecraftVersion::V_1_21_11,
+        WitJavaVersion::V261 => JavaMinecraftVersion::V_26_1,
+        WitJavaVersion::V262 => JavaMinecraftVersion::V_26_2,
+        WitJavaVersion::V263 => JavaMinecraftVersion::V_26_3,
+        WitJavaVersion::V264 => JavaMinecraftVersion::V_26_4,
+        WitJavaVersion::V2641 => JavaMinecraftVersion::V_26_4_1,
+        _ => JavaMinecraftVersion::V_26_4_1,
+    }
+}
+
 /// Remap a `26.4.1` host clientbound play packet ID (`PING`, `PLAYER_POSITION`, `CUSTOM_PAYLOAD`)
 /// to the connected client's Java version so raw/extra packets stay valid alongside `pumpkinvia.wasm`.
 /// Returns `None` for unsupported versions to avoid corrupting the client packet stream.
 #[must_use]
-pub(crate) const fn remap_cb_packet_id(
-    version: JavaMinecraftVersion,
-    host_id: i32,
-) -> Option<i32> {
-    match host_id {
-        // clientbound/minecraft:ping (CPlayPing, 4-byte BE i32 across 1.21.4-26.4.1)
-        63 => match version {
-            JavaMinecraftVersion::V1214 => Some(55),
-            JavaMinecraftVersion::V1215
-            | JavaMinecraftVersion::V1216
-            | JavaMinecraftVersion::V1217 => Some(54),
-            JavaMinecraftVersion::V1219 | JavaMinecraftVersion::V12111 => Some(59),
-            JavaMinecraftVersion::V261 | JavaMinecraftVersion::V262 => Some(61),
-            JavaMinecraftVersion::V263 => Some(62),
-            JavaMinecraftVersion::V264 | JavaMinecraftVersion::V2641 => Some(63),
-            _ => None,
-        },
-        // clientbound/minecraft:player_position (CPlayerPosition, unchanged layout across 1.21.4-26.4.1)
-        74 => match version {
-            JavaMinecraftVersion::V1214 => Some(66),
-            JavaMinecraftVersion::V1215
-            | JavaMinecraftVersion::V1216
-            | JavaMinecraftVersion::V1217 => Some(65),
-            JavaMinecraftVersion::V1219 | JavaMinecraftVersion::V12111 => Some(70),
-            JavaMinecraftVersion::V261 | JavaMinecraftVersion::V262 => Some(72),
-            JavaMinecraftVersion::V263 => Some(73),
-            JavaMinecraftVersion::V264 | JavaMinecraftVersion::V2641 => Some(74),
-            _ => None,
-        },
-        // clientbound/minecraft:custom_payload (CCustomPayload, bungeecord:main)
-        25 => match version {
-            JavaMinecraftVersion::V1214 => Some(25),
-            JavaMinecraftVersion::V1215
-            | JavaMinecraftVersion::V1216
-            | JavaMinecraftVersion::V1217
-            | JavaMinecraftVersion::V1219
-            | JavaMinecraftVersion::V12111
-            | JavaMinecraftVersion::V261
-            | JavaMinecraftVersion::V262
-            | JavaMinecraftVersion::V263 => Some(24),
-            JavaMinecraftVersion::V264 | JavaMinecraftVersion::V2641 => Some(25),
-            _ => None,
-        },
-        _ => None,
+pub(crate) const fn remap_cb_packet_id(version: WitJavaVersion, host_id: i32) -> Option<i32> {
+    let supported = matches!(
+        version,
+        WitJavaVersion::V1214
+            | WitJavaVersion::V1215
+            | WitJavaVersion::V1216
+            | WitJavaVersion::V1217
+            | WitJavaVersion::V1219
+            | WitJavaVersion::V12111
+            | WitJavaVersion::V261
+            | WitJavaVersion::V262
+            | WitJavaVersion::V263
+            | WitJavaVersion::V264
+            | WitJavaVersion::V2641
+    );
+    if !supported {
+        return None;
     }
+    protocol_compat::remap_cb_from_host(from_wit_java_version(version), host_id)
+}
+
+fn ensure_player_tracked(
+    rt: &mut GrimRuntime,
+    server: &Server,
+    player: &WitPlayer,
+    core_ver: JavaMinecraftVersion,
+) {
+    let wit_uuid = player.get_id();
+    let uuid = to_uuid(wit_uuid);
+    if rt.players.contains_key(&uuid) {
+        return;
+    }
+    let name = player.get_name();
+    let entity_id = player.as_entity().get_id() as i32;
+    let gm = from_wit_gamemode(player.get_gamemode());
+    let (x, y, z) = player.get_position();
+    let is_op = server.get_op_manager().is_op(wit_uuid)
+        || !matches!(player.get_permission_level(), PermissionLevel::Zero);
+    rt.ensure_player(
+        uuid,
+        name,
+        entity_id,
+        gm,
+        grimac_core::math::Vec3d::new(x, y, z),
+        is_op,
+        core_ver,
+    );
 }
 
 pub(crate) fn with_state<R>(f: impl FnOnce(&mut GrimRuntime) -> R) -> Option<R> {
@@ -206,15 +231,21 @@ impl EventHandler<PacketReceivedEvent> for InboundPacketHandler {
         let Ok(mut ev) = event.get() else {
             return;
         };
-        if ev.cancelled || !packets::is_watched_inbound_packet(ev.packet_id) {
+        if ev.cancelled {
             return;
         }
-        if ev.player.as_java().is_none() {
+        let Some(java) = ev.player.as_java() else {
+            return;
+        };
+        let core_ver = from_wit_java_version(java.get_version());
+        if !packets::is_watched_inbound_packet_for_version(core_ver, ev.packet_id) {
             return;
         }
         let uuid = to_uuid(ev.player.get_id());
-        let Some(res) = with_state(|rt| packets::handle_inbound(rt, uuid, ev.packet_id, &ev.raw_payload))
-        else {
+        let Some(res) = with_state(|rt| {
+            ensure_player_tracked(rt, &server, &ev.player, core_ver);
+            packets::handle_inbound_for_version(rt, uuid, ev.packet_id, &ev.raw_payload, core_ver)
+        }) else {
             return;
         };
         if res.cancelled {
@@ -227,25 +258,31 @@ impl EventHandler<PacketReceivedEvent> for InboundPacketHandler {
 
 struct OutboundPacketHandler;
 impl EventHandler<PacketSentEvent> for OutboundPacketHandler {
-    async fn handle(&self, _server: Server, event: EventRef<'_, PacketSentEvent>) {
+    async fn handle(&self, server: Server, event: EventRef<'_, PacketSentEvent>) {
         let Ok(mut ev) = event.get() else {
             return;
         };
-        if ev.cancelled || !packets::is_watched_outbound_packet(ev.packet_id) {
+        if ev.cancelled {
             return;
         }
         let Some(java) = ev.player.as_java() else {
             return;
         };
         let client_ver = java.get_version();
+        let core_ver = from_wit_java_version(client_ver);
+        if !packets::is_watched_outbound_packet_for_version(core_ver, ev.packet_id) {
+            return;
+        }
         let client_supports_ping = remap_cb_packet_id(client_ver, 63).is_some();
         let uuid = to_uuid(ev.player.get_id());
         let Some(extras) = with_state(|rt| {
-            packets::handle_outbound_with_opts(
+            ensure_player_tracked(rt, &server, &ev.player, core_ver);
+            packets::handle_outbound_for_version(
                 rt,
                 uuid,
                 ev.packet_id,
                 &ev.raw_payload,
+                core_ver,
                 client_supports_ping,
             )
         }) else {
@@ -279,16 +316,23 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         let entity_id = ev.player.as_entity().get_id() as i32;
         let gm = from_wit_gamemode(ev.player.get_gamemode());
         let (x, y, z) = ev.player.get_position();
+        let core_ver = ev
+            .player
+            .as_java()
+            .map_or(JavaMinecraftVersion::V_26_4_1, |j| {
+                from_wit_java_version(j.get_version())
+            });
         let is_op = server.get_op_manager().is_op(wit_uuid)
             || !matches!(ev.player.get_permission_level(), PermissionLevel::Zero);
         let Some(effects) = with_state(|rt| {
-            rt.on_join(
+            rt.on_join_with_version(
                 uuid,
                 name,
                 entity_id,
                 gm,
                 grimac_core::math::Vec3d::new(x, y, z),
                 is_op,
+                core_ver,
             )
         }) else {
             return;
@@ -424,7 +468,12 @@ impl Plugin for GrimWasmPlugin {
             false,
         );
 
+        // Register all `grimac-pumpkin:grim.*` permissions BEFORE registering commands so
+        // PumpkinMC's PermissionManager grants OP level 2+ access in-game (unregistered nodes
+        // return `false` even for OP level 4!).
+        commands::register_permissions(&context);
         commands::register_all(&context).await;
+        context.reload_commands_for_everyone().await;
         tracing::info!("GrimAC-Pumpkin WASM loaded (WIT 0.2.1, target MC 26.4.1)");
         Ok(())
     }

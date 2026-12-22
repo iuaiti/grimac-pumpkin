@@ -330,10 +330,10 @@ impl Default for SimulationSettings {
         Self {
             setback_decay_multiplier: 0.995,
             threshold: 0.005,
-            immediate_setback_threshold: 0.2,
-            max_advantage: 1.5,
+            immediate_setback_threshold: 0.15,
+            max_advantage: 1.0,
             max_ceiling: 4.0,
-            setback_violation_threshold: 4.0,
+            setback_violation_threshold: 3.0,
         }
     }
 }

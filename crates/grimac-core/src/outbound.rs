@@ -278,12 +278,18 @@ fn skip_unnamed_nbt(buf: &mut &[u8]) -> Option<()> {
     skip_nbt_payload(buf, tag_id, 0)
 }
 
-/// Decode a `1.21.5+`/`26.4.1` `PalettedContainer` for block states (4096 entries).
-fn decode_block_section_palette(buf: &mut &[u8]) -> Option<Box<[u16; 4096]>> {
+/// Decode a block `PalettedContainer` (4096 entries) for `1.21.4`..=`26.4.1`.
+fn decode_block_section_palette_versioned(
+    buf: &mut &[u8],
+    is_1_21_4: bool,
+) -> Option<Box<[u16; 4096]>> {
     let bits = buf.get_u8().ok()?;
     let mut blocks = Box::new([0_u16; 4096]);
     if bits == 0 {
         let single = buf.get_var_int().ok()?.0 as u16;
+        if is_1_21_4 {
+            let _long_len = buf.get_var_int().ok()?;
+        }
         if single != 0 {
             blocks.fill(single);
         }
@@ -312,7 +318,16 @@ fn decode_block_section_palette(buf: &mut &[u8]) -> Option<Box<[u16; 4096]>> {
     if entries_per_long == 0 {
         return None;
     }
-    let long_count = 4096_usize.div_ceil(entries_per_long);
+    let expected_longs = 4096_usize.div_ceil(entries_per_long);
+    let long_count = if is_1_21_4 {
+        let declared = buf.get_var_int().ok()?.0;
+        if declared < 0 || declared > 4096 {
+            return None;
+        }
+        declared as usize
+    } else {
+        expected_longs
+    };
     let mask = if bpe >= 64 {
         u64::MAX
     } else {
@@ -339,20 +354,30 @@ fn decode_block_section_palette(buf: &mut &[u8]) -> Option<Box<[u16; 4096]>> {
     Some(blocks)
 }
 
-/// Skip a `1.21.5+`/`26.4.1` biome `PalettedContainer` (64 entries).
-fn skip_biome_palette(buf: &mut &[u8]) -> Option<()> {
+/// Skip a biome `PalettedContainer`:
+/// - `26.4` / `26.4.1` (`biome_is_4096 = true`): 16×16×16 (`4096` entries), indirect when `1..=8`, direct when `> 8`.
+/// - `1.21.4`..=`26.3` (`biome_is_4096 = false`): 4×4×4 (`64` entries), indirect when `1..=3`, direct when `> 3`.
+fn skip_biome_palette_versioned(
+    buf: &mut &[u8],
+    biome_is_4096: bool,
+    is_1_21_4: bool,
+) -> Option<()> {
     let bits = buf.get_u8().ok()?;
     if bits == 0 {
         let _ = buf.get_var_int().ok()?;
+        if is_1_21_4 {
+            let _long_len = buf.get_var_int().ok()?;
+        }
         return Some(());
     }
     let bpe = usize::from(bits);
     if bpe == 0 || bpe > 32 {
         return None;
     }
-    if bits <= 3 {
+    let max_indirect = if biome_is_4096 { 8 } else { 3 };
+    if bits <= max_indirect {
         let len = buf.get_var_int().ok()?.0;
-        if !(0..=1024).contains(&len) {
+        if !(0..=4096).contains(&len) {
             return None;
         }
         for _ in 0..len {
@@ -363,33 +388,52 @@ fn skip_biome_palette(buf: &mut &[u8]) -> Option<()> {
     if entries_per_long == 0 {
         return None;
     }
-    let long_count = 64_usize.div_ceil(entries_per_long);
+    let volume = if biome_is_4096 { 4096_usize } else { 64_usize };
+    let long_count = if is_1_21_4 {
+        let declared = buf.get_var_int().ok()?.0;
+        if declared < 0 || declared > 4096 {
+            return None;
+        }
+        declared as usize
+    } else {
+        volume.div_ceil(entries_per_long)
+    };
     let byte_len = long_count.checked_mul(8)?;
     skip_bytes(buf, byte_len)
 }
 
-/// Decode `LEVEL_CHUNK_WITH_LIGHT` (`26.4.1`) into a `ChunkColumn`.
-pub fn decode_chunk_column(
+/// Decode `LEVEL_CHUNK_WITH_LIGHT` for any supported wire version (`1.21.4`..=`26.4.1`).
+pub fn decode_chunk_column_versioned(
     buf: &mut &[u8],
     min_y: i32,
     max_y: i32,
     tx_id: i32,
+    wire_version: JavaMinecraftVersion,
 ) -> Option<ChunkColumn> {
+    let is_1_21_4 = wire_version <= JavaMinecraftVersion::V_1_21_4;
+    let has_liquid_count = wire_version >= JavaMinecraftVersion::V_26_1;
+    let biome_is_4096 = wire_version >= JavaMinecraftVersion::V_26_4;
+
     let chunk_x = buf.get_i32_be().ok()?;
     let chunk_z = buf.get_i32_be().ok()?;
 
-    // Heightmaps map (1.21.5+): VarInt count, then (index: VarInt, len: VarInt, len * i64_be).
-    let hm_count = buf.get_var_int().ok()?.0;
-    if !(0..=32).contains(&hm_count) {
-        return None;
-    }
-    for _ in 0..hm_count {
-        let _index = buf.get_var_int().ok()?;
-        let len = buf.get_var_int().ok()?.0;
-        if !(0..=4096).contains(&len) {
+    if is_1_21_4 {
+        // 1.21.4: nameless NBT compound of heightmaps.
+        skip_unnamed_nbt(buf)?;
+    } else {
+        // 1.21.5+: VarInt count, then (index: VarInt, len: VarInt, len * i64_be).
+        let hm_count = buf.get_var_int().ok()?.0;
+        if !(0..=32).contains(&hm_count) {
             return None;
         }
-        skip_bytes(buf, (len as usize).checked_mul(8)?)?;
+        for _ in 0..hm_count {
+            let _index = buf.get_var_int().ok()?;
+            let len = buf.get_var_int().ok()?.0;
+            if !(0..=4096).contains(&len) {
+                return None;
+            }
+            skip_bytes(buf, (len as usize).checked_mul(8)?)?;
+        }
     }
 
     let data_len = buf.get_var_int().ok()?.0;
@@ -407,9 +451,11 @@ pub fn decode_chunk_column(
             continue;
         }
         let non_air_count = section_buf.get_i16_be().ok()?;
-        let _liquid_count = section_buf.get_i16_be().ok()?;
-        let blocks = decode_block_section_palette(&mut section_buf)?;
-        skip_biome_palette(&mut section_buf)?;
+        if has_liquid_count {
+            let _liquid_count = section_buf.get_i16_be().ok()?;
+        }
+        let blocks = decode_block_section_palette_versioned(&mut section_buf, is_1_21_4)?;
+        skip_biome_palette_versioned(&mut section_buf, biome_is_4096, is_1_21_4)?;
         if non_air_count <= 0 {
             sections.push(None);
         } else {
@@ -418,6 +464,16 @@ pub fn decode_chunk_column(
     }
 
     Some(ChunkColumn::from_sections(chunk_x, chunk_z, sections, tx_id))
+}
+
+/// Decode `LEVEL_CHUNK_WITH_LIGHT` (`26.4.1`) into a `ChunkColumn`.
+pub fn decode_chunk_column(
+    buf: &mut &[u8],
+    min_y: i32,
+    max_y: i32,
+    tx_id: i32,
+) -> Option<ChunkColumn> {
+    decode_chunk_column_versioned(buf, min_y, max_y, tx_id, VERSION)
 }
 
 /// Decode `SECTION_BLOCKS_UPDATE` (`26.4.1`) into world-space `(x, y, z, state_id)` updates.
@@ -448,19 +504,34 @@ pub fn decode_section_blocks_update(buf: &mut &[u8]) -> Option<Vec<(i32, i32, i3
     Some(out)
 }
 
-/// Decode `ADD_ENTITY` (`26.4.1`).
-pub fn decode_spawn_entity(buf: &mut &[u8]) -> Option<DecodedSpawnEntity> {
+/// Decode `ADD_ENTITY` for `1.21.4`..=`26.4.1`.
+pub fn decode_spawn_entity_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<DecodedSpawnEntity> {
     let entity_id = buf.get_var_int().ok()?.0;
     let uuid = buf.get_uuid().ok()?;
     let entity_type_id = buf.get_var_int().ok()?.0;
     let x = buf.get_f64_be().ok()?;
     let y = buf.get_f64_be().ok()?;
     let z = buf.get_f64_be().ok()?;
-    let velocity = Vec3d::from_pumpkin(LpVector3d::read(buf).ok()?.0);
-    let pitch = byte_angle_to_deg(buf.get_u8().ok()?);
-    let yaw = byte_angle_to_deg(buf.get_u8().ok()?);
-    let _head_yaw = buf.get_u8().ok()?;
-    let data = buf.get_var_int().ok()?.0;
+    let (velocity, pitch, yaw, data) = if wire_version >= JavaMinecraftVersion::V_1_21_9 {
+        let velocity = Vec3d::from_pumpkin(LpVector3d::read(buf).ok()?.0);
+        let pitch = byte_angle_to_deg(buf.get_u8().ok()?);
+        let yaw = byte_angle_to_deg(buf.get_u8().ok()?);
+        let _head_yaw = buf.get_u8().ok()?;
+        let data = buf.get_var_int().ok()?.0;
+        (velocity, pitch, yaw, data)
+    } else {
+        let pitch = byte_angle_to_deg(buf.get_u8().ok()?);
+        let yaw = byte_angle_to_deg(buf.get_u8().ok()?);
+        let _head_yaw = buf.get_u8().ok()?;
+        let data = buf.get_var_int().ok()?.0;
+        let vx = f64::from(buf.get_i16_be().ok()?) / 8000.0;
+        let vy = f64::from(buf.get_i16_be().ok()?) / 8000.0;
+        let vz = f64::from(buf.get_i16_be().ok()?) / 8000.0;
+        (Vec3d::new(vx, vy, vz), pitch, yaw, data)
+    };
     let (kind, width, height) = classify_entity_type(entity_type_id);
     Some(DecodedSpawnEntity {
         entity_id,
@@ -477,42 +548,96 @@ pub fn decode_spawn_entity(buf: &mut &[u8]) -> Option<DecodedSpawnEntity> {
     })
 }
 
+/// Decode `ADD_ENTITY` (`26.4.1`).
+pub fn decode_spawn_entity(buf: &mut &[u8]) -> Option<DecodedSpawnEntity> {
+    decode_spawn_entity_versioned(buf, VERSION)
+}
+
+/// Decode `MOVE_ENTITY_POS` / `MOVE_ENTITY_POS_ROT` across `1.21.4`..=`26.4.1`.
+pub fn decode_entity_pos_delta_versioned(
+    buf: &mut &[u8],
+    has_rot: bool,
+    wire_version: JavaMinecraftVersion,
+) -> Option<DecodedEntityMove> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    if wire_version >= JavaMinecraftVersion::V_26_3 {
+        let props = buf.get_var_int().ok()?.0;
+        let on_ground = (props & 1) != 0;
+        let steps = props >> 1;
+        let dx = f64::from(buf.get_i16_be().ok()?) / 4096.0;
+        let dy = f64::from(buf.get_i16_be().ok()?) / 4096.0;
+        let dz = f64::from(buf.get_i16_be().ok()?) / 4096.0;
+        let (yaw, pitch) = if has_rot {
+            (
+                Some(byte_angle_to_deg(buf.get_u8().ok()?)),
+                Some(byte_angle_to_deg(buf.get_u8().ok()?)),
+            )
+        } else {
+            (None, None)
+        };
+        Some(DecodedEntityMove {
+            entity_id,
+            dx,
+            dy,
+            dz,
+            yaw,
+            pitch,
+            on_ground,
+            steps,
+        })
+    } else {
+        let dx = f64::from(buf.get_i16_be().ok()?) / 4096.0;
+        let dy = f64::from(buf.get_i16_be().ok()?) / 4096.0;
+        let dz = f64::from(buf.get_i16_be().ok()?) / 4096.0;
+        let (yaw, pitch) = if has_rot {
+            (
+                Some(byte_angle_to_deg(buf.get_u8().ok()?)),
+                Some(byte_angle_to_deg(buf.get_u8().ok()?)),
+            )
+        } else {
+            (None, None)
+        };
+        let on_ground = buf.get_bool().ok()?;
+        Some(DecodedEntityMove {
+            entity_id,
+            dx,
+            dy,
+            dz,
+            yaw,
+            pitch,
+            on_ground,
+            steps: 1,
+        })
+    }
+}
+
 /// Decode `MOVE_ENTITY_POS` (`has_rot = false`) or `MOVE_ENTITY_POS_ROT` (`has_rot = true`) for `26.4.1`.
 pub fn decode_entity_pos_delta(buf: &mut &[u8], has_rot: bool) -> Option<DecodedEntityMove> {
+    decode_entity_pos_delta_versioned(buf, has_rot, VERSION)
+}
+
+/// Decode `MOVE_ENTITY_ROT` across `1.21.4`..=`26.4.1`.
+pub fn decode_entity_rot_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, f32, f32, bool)> {
     let entity_id = buf.get_var_int().ok()?.0;
-    let props = buf.get_var_int().ok()?.0;
-    let on_ground = (props & 1) != 0;
-    let steps = props >> 1;
-    let dx = f64::from(buf.get_i16_be().ok()?) / 4096.0;
-    let dy = f64::from(buf.get_i16_be().ok()?) / 4096.0;
-    let dz = f64::from(buf.get_i16_be().ok()?) / 4096.0;
-    let (yaw, pitch) = if has_rot {
-        (
-            Some(byte_angle_to_deg(buf.get_u8().ok()?)),
-            Some(byte_angle_to_deg(buf.get_u8().ok()?)),
-        )
+    if wire_version >= JavaMinecraftVersion::V_26_3 {
+        let on_ground = buf.get_bool().ok()?;
+        let yaw = byte_angle_to_deg(buf.get_u8().ok()?);
+        let pitch = byte_angle_to_deg(buf.get_u8().ok()?);
+        Some((entity_id, yaw, pitch, on_ground))
     } else {
-        (None, None)
-    };
-    Some(DecodedEntityMove {
-        entity_id,
-        dx,
-        dy,
-        dz,
-        yaw,
-        pitch,
-        on_ground,
-        steps,
-    })
+        let yaw = byte_angle_to_deg(buf.get_u8().ok()?);
+        let pitch = byte_angle_to_deg(buf.get_u8().ok()?);
+        let on_ground = buf.get_bool().ok()?;
+        Some((entity_id, yaw, pitch, on_ground))
+    }
 }
 
 /// Decode `MOVE_ENTITY_ROT` (`26.3+`/`26.4.1`: `on_ground` precedes `yaw`/`pitch`).
 pub fn decode_entity_rot(buf: &mut &[u8]) -> Option<(i32, f32, f32, bool)> {
-    let entity_id = buf.get_var_int().ok()?.0;
-    let on_ground = buf.get_bool().ok()?;
-    let yaw = byte_angle_to_deg(buf.get_u8().ok()?);
-    let pitch = byte_angle_to_deg(buf.get_u8().ok()?);
-    Some((entity_id, yaw, pitch, on_ground))
+    decode_entity_rot_versioned(buf, VERSION)
 }
 
 /// Decode `TELEPORT_ENTITY` (`26.4.1`).
@@ -811,8 +936,28 @@ pub fn decode_initialize_border(buf: &mut &[u8]) -> Option<DecodedInitBorder> {
     })
 }
 
-/// Decode `LOGIN` (`26.4.1`) returning `(entity_id, min_y, height, gamemode)`.
-pub fn decode_login_dimension(buf: &mut &[u8]) -> Option<(i32, i32, i32, GameMode)> {
+/// Decode `SET_ENTITY_MOTION` across `1.21.4`..=`26.4.1`.
+pub fn decode_set_entity_motion_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, Vec3d)> {
+    let entity_id = buf.get_var_int().ok()?.0;
+    let vel = if wire_version >= JavaMinecraftVersion::V_1_21_9 {
+        Vec3d::from_pumpkin(LpVector3d::read(buf).ok()?.0)
+    } else {
+        let vx = f64::from(buf.get_i16_be().ok()?) / 8000.0;
+        let vy = f64::from(buf.get_i16_be().ok()?) / 8000.0;
+        let vz = f64::from(buf.get_i16_be().ok()?) / 8000.0;
+        Vec3d::new(vx, vy, vz)
+    };
+    Some((entity_id, vel))
+}
+
+/// Decode `LOGIN` across `1.21.4`..=`26.4.1` returning `(entity_id, min_y, height, gamemode)`.
+pub fn decode_login_dimension_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, i32, i32, GameMode)> {
     let entity_id = buf.get_i32_be().ok()?;
     let _is_hardcore = buf.get_bool().ok()?;
     let dim_count = buf.get_var_int().ok()?.0;
@@ -830,15 +975,30 @@ pub fn decode_login_dimension(buf: &mut &[u8]) -> Option<(i32, i32, i32, GameMod
     let _limited_crafting = buf.get_bool().ok()?;
     let dim_id = buf.get_var_int().ok()?.0;
     let dim_name = buf.get_str_borrowed().ok()?;
-    let gm_id = buf.get_var_int().ok()?.0 as u8;
+    if wire_version <= JavaMinecraftVersion::V_26_3 {
+        let _hashed_seed = buf.get_i64_be().ok()?;
+    }
+    let gm_id = if wire_version >= JavaMinecraftVersion::V_26_3 {
+        buf.get_var_int().ok()?.0 as u8
+    } else {
+        buf.get_u8().ok()?
+    };
     let (min_y, height) = Dimension::from_name(dim_name)
         .map_or_else(|| dimension_bounds_by_id(dim_id), |d| (d.min_y, d.height));
     Some((entity_id, min_y, height, gamemode_from_id(gm_id)))
 }
 
-/// Decode `RESPAWN` (`26.4.1`) using Pumpkin's own `CRespawn::read`.
-pub fn decode_respawn(buf: &mut &[u8]) -> Option<(i32, i32, GameMode, u8)> {
-    let pkt = CRespawn::read(buf, &VERSION).ok()?;
+/// Decode `LOGIN` (`26.4.1`) returning `(entity_id, min_y, height, gamemode)`.
+pub fn decode_login_dimension(buf: &mut &[u8]) -> Option<(i32, i32, i32, GameMode)> {
+    decode_login_dimension_versioned(buf, VERSION)
+}
+
+/// Decode `RESPAWN` across `1.21.4`..=`26.4.1` using Pumpkin's own `CRespawn::read`.
+pub fn decode_respawn_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, i32, GameMode, u8)> {
+    let pkt = CRespawn::read(buf, &wire_version).ok()?;
     let dim = &pkt.player_spawn_info.dimension;
     Some((
         dim.min_y,
@@ -846,6 +1006,11 @@ pub fn decode_respawn(buf: &mut &[u8]) -> Option<(i32, i32, GameMode, u8)> {
         gamemode_from_id(pkt.player_spawn_info.game_mode),
         pkt.data_kept,
     ))
+}
+
+/// Decode `RESPAWN` (`26.4.1`) using Pumpkin's own `CRespawn::read`.
+pub fn decode_respawn(buf: &mut &[u8]) -> Option<(i32, i32, GameMode, u8)> {
+    decode_respawn_versioned(buf, VERSION)
 }
 
 /// Decode `SET_CAMERA`.

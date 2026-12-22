@@ -138,19 +138,19 @@ impl Default for FlagCommandsConfig {
 impl Default for PingOptimizationConfig {
     fn default() -> Self {
         Self {
-            join_grace_ms: 6_000,
-            respawn_grace_ms: 4_000,
+            join_grace_ms: 3_500,
+            respawn_grace_ms: 3_000,
             post_teleport_grace_ticks: 5,
             high_ping_threshold_ms: 150,
             max_ping_timer_compensation_ms: 800,
-            lag_spike_gap_ms: 250,
-            lag_spike_grace_ticks: 12,
+            lag_spike_gap_ms: 350,
+            lag_spike_grace_ticks: 8,
             high_ping_reach_lenience: 0.15,
             max_ping_for_auto_ban_ms: 350,
             high_ping_vl_multiplier: 1.5,
             min_ping_interval_ms: 50,
             ping_heartbeat_ms: 250,
-            setback_cooldown_ms: 600,
+            setback_cooldown_ms: 500,
             exempt_unloaded_chunks: true,
         }
     }
@@ -244,15 +244,15 @@ impl Default for FlagConfig {
         // Movement / Physics checks (allowed to setback once sustained VL is reached)
         flags.insert(
             "Simulation".to_owned(),
-            FlagRule::preset(true, 3, 3, 8, true, 4, 25, 45, true, 1),
+            FlagRule::preset(true, 2, 2, 6, true, 3, 20, 35, true, 1),
         );
         flags.insert(
             "GroundSpoof".to_owned(),
-            FlagRule::preset(true, 4, 4, 10, true, 6, 25, 50, true, 1),
+            FlagRule::preset(true, 3, 3, 8, true, 4, 20, 40, true, 1),
         );
         flags.insert(
             "NoFall".to_owned(),
-            FlagRule::preset(true, 3, 3, 8, true, 5, 20, 40, true, 1),
+            FlagRule::preset(true, 2, 2, 6, true, 3, 18, 35, true, 1),
         );
         flags.insert(
             "Phase".to_owned(),
@@ -264,7 +264,7 @@ impl Default for FlagConfig {
         );
         flags.insert(
             "Timer".to_owned(),
-            FlagRule::preset(true, 5, 4, 12, true, 8, 30, 55, true, 1),
+            FlagRule::preset(true, 4, 4, 10, true, 6, 25, 45, true, 1),
         );
         // TickTimer: monitor-only by default (no setback/ban false positives on high ping or Via)
         flags.insert(
@@ -618,20 +618,20 @@ repeat_ban_vl = 15
 # Toi uu cho PING CAO lan PING THAP & giam toi da False Ban / Giat khung nham
 # ==============================================================================
 [ping_optimization]
-# Mien flag trong 6 giay dau khi moi vao server (cho chunk & ping on dinh)
-join_grace_ms = 6000
-# Mien flag trong 4 giay sau khi hoi sinh / doi chieu
-respawn_grace_ms = 4000
+# Mien flag nhay ping trong 3.5 giay dau khi moi vao server (cho chunk & ping on dinh)
+join_grace_ms = 3500
+# Mien flag nhay ping trong 3 giay sau khi hoi sinh / doi chieu
+respawn_grace_ms = 3000
 # Mien flag 5 tick sau moi lan teleport / giat khung (tranh vong lap giat lien tuc)
 post_teleport_grace_ticks = 5
 # Moc ping (ms) duoc coi la ping cao de bat che do bu do tre
 high_ping_threshold_ms = 150
 # Bu drift toi da (ms) cho Timer khi mang ping cao hoac giat cuc bo
 max_ping_timer_compensation_ms = 800
-# Neu khong nhan duoc goi di chuyen >= 250ms roi xa don cuc -> xem la lag spike
-lag_spike_gap_ms = 250
+# Neu ca movement lan CLIENT_TICK_END deu im lang >= 350ms -> xem la lag spike that
+lag_spike_gap_ms = 350
 # So tick ha nhiet sau lag spike de goi ton dong khong bi flag Timer/Simulation
-lag_spike_grace_ticks = 12
+lag_spike_grace_ticks = 8
 # Noi hitbox toi da (block) khi PvP o ping cao de tranh false flag Reach/Hitboxes
 high_ping_reach_lenience = 0.15
 # Bao ve chong False Ban khi lag: neu ping >= 350ms, cac flag nhay ping (ping_sensitive=true)
@@ -645,7 +645,7 @@ min_ping_interval_ms = 50
 # Chu ky ping kiem tra do tre khi ranh (250ms = 4 goi/giay thay vi spam)
 ping_heartbeat_ms = 250
 # Thoi gian nghi toi thieu giua 2 lan giat khung (tu dong tang theo ping*2 + 300ms)
-setback_cooldown_ms = 600
+setback_cooldown_ms = 500
 # Khong flag Simulation/GroundSpoof/NoFall/Phase khi chunk duoi chan chua load xong
 exempt_unloaded_chunks = true
 
@@ -690,14 +690,14 @@ check_ops = true
 [flags.Simulation]
 enabled = true
 alert = true
-alert_vl = 3
-alert_interval = 3
-warn_vl = 8
+alert_vl = 2
+alert_interval = 2
+warn_vl = 6
 warn_interval = 5
 setback = true
-setback_vl = 4
-kick_vl = 25
-ban_vl = 45
+setback_vl = 3
+kick_vl = 20
+ban_vl = 35
 kick_command = ""
 ban_command = ""
 ping_sensitive = true
@@ -706,14 +706,14 @@ vl_weight = 1
 [flags.GroundSpoof]
 enabled = true
 alert = true
-alert_vl = 4
-alert_interval = 4
-warn_vl = 10
+alert_vl = 3
+alert_interval = 3
+warn_vl = 8
 warn_interval = 5
 setback = true
-setback_vl = 6
-kick_vl = 25
-ban_vl = 50
+setback_vl = 4
+kick_vl = 20
+ban_vl = 40
 kick_command = ""
 ban_command = ""
 ping_sensitive = true
@@ -722,14 +722,14 @@ vl_weight = 1
 [flags.NoFall]
 enabled = true
 alert = true
-alert_vl = 3
-alert_interval = 3
-warn_vl = 8
+alert_vl = 2
+alert_interval = 2
+warn_vl = 6
 warn_interval = 5
 setback = true
-setback_vl = 5
-kick_vl = 20
-ban_vl = 40
+setback_vl = 3
+kick_vl = 18
+ban_vl = 35
 kick_command = ""
 ban_command = ""
 ping_sensitive = true
@@ -770,14 +770,14 @@ vl_weight = 1
 [flags.Timer]
 enabled = true
 alert = true
-alert_vl = 5
+alert_vl = 4
 alert_interval = 4
-warn_vl = 12
+warn_vl = 10
 warn_interval = 5
 setback = true
-setback_vl = 8
-kick_vl = 30
-ban_vl = 55
+setback_vl = 6
+kick_vl = 25
+ban_vl = 45
 kick_command = ""
 ban_command = ""
 ping_sensitive = true

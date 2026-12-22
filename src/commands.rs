@@ -10,7 +10,125 @@ use pumpkin_plugin_api::command::{
 };
 use pumpkin_plugin_api::command_wit::Number;
 use pumpkin_plugin_api::common::GameMode as WitGameMode;
+use pumpkin_plugin_api::permission::{Permission, PermissionDefault, PermissionLevel};
 use pumpkin_plugin_api::{Context, Server, TextComponent};
+
+const PERM_NS: &str = "grimac-pumpkin";
+
+/// Register every `grimac-pumpkin:grim.*` permission node in PumpkinMC's `PermissionRegistry`.
+/// Without explicit registration, PumpkinMC denies even OP level 4 players from seeing or running `/grim`.
+pub fn register_permissions(context: &Context) {
+    let defs: &[(&str, &str, PermissionDefault)] = &[
+        (
+            "grim.help",
+            "Allows viewing GrimAC help and version",
+            PermissionDefault::Allow,
+        ),
+        (
+            "grim.alerts",
+            "Allows toggling GrimAC anticheat alerts",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.verbose",
+            "Allows toggling GrimAC verbose alerts",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.brand",
+            "Allows viewing client brand notifications",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.list",
+            "Allows listing tracked players",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.reload",
+            "Allows reloading GrimAC config.toml and flags.toml",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.debug",
+            "Allows inspecting player anticheat debug state",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.spectate",
+            "Allows spectating suspected cheaters",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.profile",
+            "Allows viewing player anticheat profiles",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.perf",
+            "Allows viewing GrimAC performance statistics",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.log",
+            "Allows viewing recent violation logs",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.history",
+            "Allows viewing and exporting player violation history",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.dump",
+            "Allows dumping GrimAC runtime configuration",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.flags",
+            "Allows inspecting flags.toml rules in-game",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.sendalert",
+            "Allows broadcasting manual GrimAC alerts",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.testwebhook",
+            "Allows testing the Discord webhook configuration",
+            PermissionDefault::Op(PermissionLevel::Two),
+        ),
+        (
+            "grim.exempt",
+            "Exempts a player from GrimAC checks when granted",
+            PermissionDefault::Deny,
+        ),
+        (
+            "grim.nosetback",
+            "Prevents GrimAC from setting back a player when granted",
+            PermissionDefault::Deny,
+        ),
+        (
+            "grim.nomodifypacket",
+            "Prevents GrimAC from cancelling packets when granted",
+            PermissionDefault::Deny,
+        ),
+    ];
+
+    for (node, description, default) in defs {
+        let full = format!("{PERM_NS}:{node}");
+        let perm = Permission {
+            node: full.clone(),
+            description: (*description).to_owned(),
+            default: *default,
+            children: Vec::new(),
+        };
+        if let Err(err) = context.register_permission(&perm) {
+            tracing::warn!("Could not register permission {full}: {err}");
+        }
+    }
+}
 
 use crate::{from_wit_gamemode, to_uuid, to_wit_gamemode, with_state};
 
@@ -91,10 +209,15 @@ fn send_reply(sender: &CommandSender, msg: &str) {
 }
 
 async fn check_perm(sender: &CommandSender, prefix: &str, node: &str) -> bool {
-    if sender.is_console() || sender.has_permission(node.to_owned()).await {
+    let full = if node.contains(':') {
+        node.to_owned()
+    } else {
+        format!("{PERM_NS}:{node}")
+    };
+    if sender.is_console() || sender.has_permission(full.clone()).await {
         true
     } else {
-        send_reply(sender, &format!("{prefix} Missing permission: {node}"));
+        send_reply(sender, &format!("{prefix} Missing permission: {full}"));
         false
     }
 }
@@ -221,7 +344,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                         .or_else(|| self_id.and_then(|id| rt.players.get(&id)));
                     if let Some(gp) = gp {
                         format!(
-                            "{prefix} Debug {}: pos=({:.3},{:.3},{:.3}) vel=({:.3},{:.3},{:.3}) ground={} ping={}ms(smooth={}ms,jitter={}ms) tx={}/{} chunks={} brand={} tick={} global_vl={} checks={}",
+                            "{prefix} Debug {}: pos=({:.3},{:.3},{:.3}) vel=({:.3},{:.3},{:.3}) ground={} ping={}ms(smooth={}ms,jitter={}ms) tx={}/{} chunks={} ver={:?} via={:?} brand={} tick={} global_vl={} checks={}",
                             gp.name,
                             gp.physics.x,
                             gp.physics.y,
@@ -236,6 +359,8 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                             gp.tx.last_received_id(),
                             gp.tx.last_sent_id(),
                             gp.world.chunks.len(),
+                            gp.client_version,
+                            gp.via_order,
                             gp.brand,
                             gp.current_tick,
                             gp.flag_tracker.global_vl(),
@@ -489,7 +614,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::Flags => {
-                if !check_perm(&sender, &prefix, "grim.dump").await {
+                if !check_perm(&sender, &prefix, "grim.flags").await {
                     return Ok(0);
                 }
                 let filter = get_string(&args, "flag");
@@ -681,5 +806,7 @@ pub async fn register_all(context: &Context) {
     )
     .execute(GrimSub(SubKind::Help));
 
-    context.register_command(root, "grim.help".to_owned()).await;
+    context
+        .register_command(root, format!("{PERM_NS}:grim.help"))
+        .await;
 }

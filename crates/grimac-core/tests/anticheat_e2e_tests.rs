@@ -1,0 +1,1158 @@
+//! Comprehensive dual-scenario (Legit vs Cheat) packet-level E2E test suite
+//! covering native Java `26.4.1` AND `1.21.11` via PumpkinVia (in BOTH load orders:
+//! `GrimBeforeVia` and `ViaBeforeGrim`).
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+
+use grimac_core::config::GrimConfig;
+use grimac_core::flag_config::FlagConfig;
+use grimac_core::math::Vec3d;
+use grimac_core::outbound::{decode_chunk_column, decode_chunk_column_versioned};
+use grimac_core::packets::{
+    handle_inbound_for_version, handle_outbound_for_version,
+    is_watched_inbound_packet_for_version, is_watched_outbound_packet_for_version,
+};
+use grimac_core::protocol_compat::{ViaOrder, remap_cb_from_host, remap_sb_to_host};
+use grimac_core::{GrimRuntime, SideEffect};
+use pumpkin_data::Block;
+use pumpkin_data::entity::EntityType;
+use pumpkin_data::item::Item;
+use pumpkin_data::item_stack::ItemStack;
+use pumpkin_data::packet::{clientbound, serverbound};
+use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
+use pumpkin_protocol::java::client::play::{
+    CPlayerAbilities, CPlayerPosition, CSpawnEntity,
+};
+use pumpkin_protocol::java::server::play::{
+    Action as PlayerCmdAction, SAttack, SConfirmTeleport, SInteract, SPlayPong, SPlayerAbilities,
+    SPlayerCommand, SPlayerInput, SPlayerPosition, SPlayerPositionRotation, SSetPlayerGround,
+    SUseItem,
+};
+use pumpkin_protocol::ser::{NetworkReadExt, NetworkWriteExt};
+use pumpkin_protocol::{ClientPacket, VarInt};
+use pumpkin_util::GameMode;
+use pumpkin_util::math::vector3::Vector3;
+use pumpkin_util::version::JavaMinecraftVersion;
+use uuid::Uuid;
+
+const V2641: JavaMinecraftVersion = JavaMinecraftVersion::V_26_4_1;
+const V12111: JavaMinecraftVersion = JavaMinecraftVersion::V_1_21_11;
+const V1214: JavaMinecraftVersion = JavaMinecraftVersion::V_1_21_4;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "grimac_e2e_{tag}_{}_{}",
+        std::process::id(),
+        grimac_core::latency::now_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn enc(pkt: &impl ClientPacket, ver: JavaMinecraftVersion) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let res = pkt.write_packet_data(&mut buf, &ver);
+    assert!(res.is_ok(), "encode failed: {res:?}");
+    buf
+}
+
+/// Find the client wire serverbound ID that maps to `host_sb_id` for `version`.
+fn client_sb_id(version: JavaMinecraftVersion, host_sb_id: i32) -> i32 {
+    if version >= JavaMinecraftVersion::V_26_4 {
+        return host_sb_id;
+    }
+    for raw in 0..80 {
+        if remap_sb_to_host(version, raw) == Some(host_sb_id) {
+            return raw;
+        }
+    }
+    host_sb_id
+}
+
+/// Encode a `LEVEL_CHUNK_WITH_LIGHT` packet for `(cx, cz)` with a flat solid stone layer at `y = 63`
+/// (and optional solid stone wall at `x = 10, y = 64..66`) using a REAL multi-biome palette!
+/// Supports `26.4.1` (4096-entry 16×16×16 biome palette + `liquid_count`),
+/// `1.21.11` (64-entry 4×4×4 biome palette, no `liquid_count`),
+/// and `1.21.4` (NBT heightmap + `VarInt` long count prefix).
+fn encode_flat_chunk_packet(
+    cx: i32,
+    cz: i32,
+    wall_at_local_x: Option<usize>,
+    wire_ver: JavaMinecraftVersion,
+) -> Vec<u8> {
+    let stone = Block::STONE.default_state.id.as_u16();
+    let is_1_21_4 = wire_ver <= V1214;
+    let has_liquid = wire_ver >= JavaMinecraftVersion::V_26_1;
+    let biome_4096 = wire_ver >= JavaMinecraftVersion::V_26_4;
+
+    // Overworld -64..320 => 24 sections; section 7 covers y = 48..63, section 8 covers y = 64..79.
+    let mut sections = Vec::new();
+    for sec in 0..24_usize {
+        if sec == 7 {
+            // Top layer (ly = 15 => world y = 63) is solid stone across the entire 16x16 chunk!
+            let non_air = 256_i16;
+            assert!(sections.write_i16_be(non_air).is_ok());
+            if has_liquid {
+                assert!(sections.write_i16_be(0).is_ok());
+            }
+            // Indirect 4-bit block palette: [0 = air, 1 = stone]
+            assert!(sections.write_u8(4).is_ok());
+            assert!(sections.write_var_int(&VarInt(2)).is_ok());
+            assert!(sections.write_var_int(&VarInt(0)).is_ok());
+            assert!(sections.write_var_int(&VarInt(i32::from(stone))).is_ok());
+            if is_1_21_4 {
+                assert!(sections.write_var_int(&VarInt(256)).is_ok());
+            }
+            // 4096 entries at 4 bits => 16 entries/long => 256 longs.
+            // Indices 0..3840 (ly=0..14) are air (0); indices 3840..4096 (ly=15) are stone (1).
+            for long_idx in 0..256_usize {
+                let word: u64 = if long_idx >= 240 {
+                    0x1111_1111_1111_1111_u64
+                } else {
+                    0_u64
+                };
+                assert!(sections.write_i64_be(word as i64).is_ok());
+            }
+        } else if sec == 8 && let Some(wx) = wall_at_local_x {
+            // Solid stone wall at local x = wx, ly = 0..=2 (world y = 64..=66), all lz = 0..16
+            let non_air = (3 * 16) as i16;
+            assert!(sections.write_i16_be(non_air).is_ok());
+            if has_liquid {
+                assert!(sections.write_i16_be(0).is_ok());
+            }
+            assert!(sections.write_u8(4).is_ok());
+            assert!(sections.write_var_int(&VarInt(2)).is_ok());
+            assert!(sections.write_var_int(&VarInt(0)).is_ok());
+            assert!(sections.write_var_int(&VarInt(i32::from(stone))).is_ok());
+            if is_1_21_4 {
+                assert!(sections.write_var_int(&VarInt(256)).is_ok());
+            }
+            for long_idx in 0..256_usize {
+                let mut word = 0_u64;
+                for slot in 0..16_usize {
+                    let idx = long_idx * 16 + slot;
+                    let ly = (idx >> 8) & 0xF;
+                    let lx = idx & 0xF;
+                    if ly <= 2 && lx == wx {
+                        word |= 1_u64 << (slot * 4);
+                    }
+                }
+                assert!(sections.write_i64_be(word as i64).is_ok());
+            }
+        } else {
+            // Empty air section
+            assert!(sections.write_i16_be(0).is_ok());
+            if has_liquid {
+                assert!(sections.write_i16_be(0).is_ok());
+            }
+            assert!(sections.write_u8(0).is_ok());
+            assert!(sections.write_var_int(&VarInt(0)).is_ok());
+            if is_1_21_4 {
+                assert!(sections.write_var_int(&VarInt(0)).is_ok());
+            }
+        }
+
+        // Write a REAL heterogeneous multi-biome palette on section 7 (2 bits/entry, 3 biomes)
+        // to stress-test 4096-entry (26.4.1) vs 64-entry (<=26.3) biome skipping!
+        if sec == 7 {
+            assert!(sections.write_u8(2).is_ok());
+            assert!(sections.write_var_int(&VarInt(3)).is_ok());
+            assert!(sections.write_var_int(&VarInt(1)).is_ok());
+            assert!(sections.write_var_int(&VarInt(2)).is_ok());
+            assert!(sections.write_var_int(&VarInt(3)).is_ok());
+            let entries = if biome_4096 { 4096_usize } else { 64_usize };
+            let long_count = entries.div_ceil(32); // 64 / 2 = 32 entries per long
+            if is_1_21_4 {
+                assert!(sections.write_var_int(&VarInt(long_count as i32)).is_ok());
+            }
+            for _ in 0..long_count {
+                assert!(sections.write_i64_be(0).is_ok());
+            }
+        } else {
+            assert!(sections.write_u8(0).is_ok());
+            assert!(sections.write_var_int(&VarInt(1)).is_ok());
+            if is_1_21_4 {
+                assert!(sections.write_var_int(&VarInt(0)).is_ok());
+            }
+        }
+    }
+
+    let mut raw = Vec::new();
+    assert!(raw.write_i32_be(cx).is_ok());
+    assert!(raw.write_i32_be(cz).is_ok());
+    if is_1_21_4 {
+        // Empty nameless NBT compound (tag_id=10, end=0)
+        assert!(raw.write_u8(10).is_ok());
+        assert!(raw.write_u8(0).is_ok());
+    } else {
+        assert!(raw.write_var_int(&VarInt(1)).is_ok());
+        assert!(raw.write_var_int(&VarInt(4)).is_ok());
+        assert!(raw.write_var_int(&VarInt(1)).is_ok());
+        assert!(raw.write_i64_be(0).is_ok());
+    }
+    assert!(raw.write_var_int(&VarInt(sections.len() as i32)).is_ok());
+    raw.extend_from_slice(&sections);
+    raw
+}
+
+/// Encode a minimal valid `LOGIN` packet for `wire_ver` (Overworld `-64..320`, Survival).
+fn encode_login_packet(entity_id: i32, wire_ver: JavaMinecraftVersion) -> Vec<u8> {
+    let mut buf = Vec::new();
+    assert!(buf.write_i32_be(entity_id).is_ok());
+    assert!(buf.write_bool(false).is_ok()); // hardcore
+    assert!(buf.write_var_int(&VarInt(1)).is_ok());
+    assert!(buf.write_string("minecraft:overworld").is_ok());
+    assert!(buf.write_var_int(&VarInt(20)).is_ok()); // max_players
+    assert!(buf.write_var_int(&VarInt(8)).is_ok()); // view_distance
+    assert!(buf.write_var_int(&VarInt(8)).is_ok()); // sim_distance
+    assert!(buf.write_bool(false).is_ok()); // reduced_debug
+    assert!(buf.write_bool(true).is_ok()); // respawn_screen
+    assert!(buf.write_bool(false).is_ok()); // limited_crafting
+    assert!(buf.write_var_int(&VarInt(0)).is_ok()); // dim_id
+    assert!(buf.write_string("minecraft:overworld").is_ok());
+    if wire_ver <= JavaMinecraftVersion::V_26_3 {
+        assert!(buf.write_i64_be(0).is_ok()); // hashed_seed
+    }
+    if wire_ver >= JavaMinecraftVersion::V_26_3 {
+        assert!(buf.write_var_int(&VarInt(0)).is_ok()); // gamemode Survival
+    } else {
+        assert!(buf.write_u8(0).is_ok()); // gamemode Survival
+    }
+    buf
+}
+
+/// Simulated packet harness exercising GrimRuntime end-to-end for any `(version, via_order)`.
+struct SessionHarness {
+    dir: PathBuf,
+    rt: GrimRuntime,
+    uuid: Uuid,
+    client_ver: JavaMinecraftVersion,
+    via_order: ViaOrder,
+    pending_pings: Vec<i32>,
+}
+
+impl SessionHarness {
+    fn new(
+        tag: &str,
+        name: &str,
+        client_ver: JavaMinecraftVersion,
+        via_order: ViaOrder,
+        is_op: bool,
+        wall_at_local_x: Option<usize>,
+        mut customize_flags: impl FnMut(&mut FlagConfig),
+    ) -> Self {
+        let dir = temp_dir(tag);
+        let cfg_path = dir.join("config.toml");
+        let flags_path = dir.join("flags.toml");
+        let cfg = GrimConfig::default();
+        let mut fc = FlagConfig::default();
+        // Zero join grace so tests run instantaneously without sleeping 3.5 seconds!
+        fc.ping_optimization.join_grace_ms = 0;
+        fc.ping_optimization.respawn_grace_ms = 0;
+        customize_flags(&mut fc);
+
+        let mut rt = GrimRuntime::with_flag_config(cfg_path, flags_path, cfg, fc);
+        let uuid = Uuid::from_u128(0xABCD_0001);
+        let spawn = Vec3d::new(8.5, 64.0, 8.5);
+        // Simulate real PumpkinMC order: `ensure_player` on first outbound `CLogin` BEFORE `PlayerJoinEvent`!
+        rt.ensure_player(
+            uuid,
+            name.to_owned(),
+            100,
+            GameMode::Survival,
+            spawn,
+            is_op,
+            client_ver,
+        );
+
+        let mut h = Self {
+            dir,
+            rt,
+            uuid,
+            client_ver,
+            via_order,
+            pending_pings: Vec::new(),
+        };
+
+        // 1. Outbound LOGIN
+        let out_ver = h.outbound_wire_version();
+        let login_bytes = encode_login_packet(100, out_ver);
+        h.send_outbound(clientbound::play::LOGIN.0, &login_bytes);
+
+        // 2. Outbound spawn CPlayerPosition (tp_id = 1, pos = 8.5, 64.0, 8.5)
+        let tp_pkt = CPlayerPosition::new(
+            VarInt(1),
+            Vector3::new(8.5, 64.0, 8.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_pkt, V2641));
+
+        // 3. Outbound CPlayerAbilities (Survival: cannot fly)
+        let abil = CPlayerAbilities::new(0, 0.05, 0.1);
+        h.send_outbound(clientbound::play::PLAYER_ABILITIES.0, &enc(&abil, V2641));
+
+        // 4. Outbound LEVEL_CHUNK_WITH_LIGHT (0, 0) & (1, 0) with multi-biome stone floor at y=63
+        let c00 = encode_flat_chunk_packet(0, 0, wall_at_local_x, out_ver);
+        h.send_outbound(clientbound::play::LEVEL_CHUNK_WITH_LIGHT.0, &c00);
+        let c10 = encode_flat_chunk_packet(1, 0, None, out_ver);
+        h.send_outbound(clientbound::play::LEVEL_CHUNK_WITH_LIGHT.0, &c10);
+
+        // 5. PlayerJoinEvent fires AFTER spawn packets (exact PumpkinMC lifecycle!)
+        let join_fx = h.rt.on_join_with_version(
+            uuid,
+            name.to_owned(),
+            100,
+            GameMode::Survival,
+            spawn,
+            is_op,
+            client_ver,
+        );
+        h.capture_pings_from_effects(&join_fx);
+
+        // 6. Client replies to all queued PINGs and confirms spawn teleport (tp_id = 1)
+        h.ack_all_pings();
+        let _ = h.confirm_teleport(1, 8.5, 64.0, 8.5, 0.0, 0.0);
+
+        // Clear post-teleport settle ticks by standing cleanly on spawn ground for 6 ticks
+        for _ in 0..6 {
+            let _ = h.send_pos_ground(8.5, 64.0, 8.5, true);
+            let _ = h.send_tick_end();
+        }
+        h
+    }
+
+    const fn outbound_wire_version(&self) -> JavaMinecraftVersion {
+        match self.via_order {
+            ViaOrder::ViaBeforeGrim => self.client_ver,
+            ViaOrder::Native | ViaOrder::GrimBeforeVia | ViaOrder::Unknown => V2641,
+        }
+    }
+
+    const fn inbound_wire_version(&self) -> JavaMinecraftVersion {
+        match self.via_order {
+            ViaOrder::GrimBeforeVia => self.client_ver,
+            ViaOrder::Native | ViaOrder::ViaBeforeGrim | ViaOrder::Unknown => V2641,
+        }
+    }
+
+    fn capture_pings_from_effects(&mut self, fx: &[SideEffect]) {
+        for e in fx {
+            if let SideEffect::SendRawPacket {
+                packet_id, payload, ..
+            } = e
+                && *packet_id == clientbound::play::PING.0
+                && payload.len() == 4
+            {
+                let id = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                self.pending_pings.push(id);
+            }
+        }
+    }
+
+    fn send_outbound(&mut self, host_cb_id: i32, payload: &[u8]) {
+        let raw_id = match self.via_order {
+            ViaOrder::ViaBeforeGrim => {
+                remap_cb_from_host(self.client_ver, host_cb_id).unwrap_or(host_cb_id)
+            }
+            _ => host_cb_id,
+        };
+        assert!(
+            is_watched_outbound_packet_for_version(self.client_ver, raw_id),
+            "outbound packet host={host_cb_id} raw={raw_id} must be watched for {:?}",
+            self.client_ver
+        );
+        let extras = handle_outbound_for_version(
+            &mut self.rt,
+            self.uuid,
+            raw_id,
+            payload,
+            self.client_ver,
+            true,
+        );
+        for (pid, pbytes) in extras {
+            if pid == clientbound::play::PING.0 && pbytes.len() == 4 {
+                let id = i32::from_be_bytes([pbytes[0], pbytes[1], pbytes[2], pbytes[3]]);
+                self.pending_pings.push(id);
+            }
+        }
+    }
+
+    fn send_inbound_raw(&mut self, host_sb_id: i32, payload: &[u8]) -> (bool, Vec<SideEffect>) {
+        let raw_id = match self.via_order {
+            ViaOrder::GrimBeforeVia => client_sb_id(self.client_ver, host_sb_id),
+            _ => host_sb_id,
+        };
+        assert!(
+            is_watched_inbound_packet_for_version(self.client_ver, raw_id),
+            "inbound packet host={host_sb_id} raw={raw_id} must be watched for {:?}",
+            self.client_ver
+        );
+        let res = handle_inbound_for_version(
+            &mut self.rt,
+            self.uuid,
+            raw_id,
+            payload,
+            self.client_ver,
+        );
+        self.capture_pings_from_effects(&res.effects);
+        (res.cancelled, res.effects)
+    }
+
+    fn ack_all_pings(&mut self) {
+        let pings = std::mem::take(&mut self.pending_pings);
+        let ver = self.inbound_wire_version();
+        for id in pings {
+            let pkt = SPlayPong { id };
+            let _ = self.send_inbound_raw(serverbound::play::PONG.0, &enc(&pkt, ver));
+        }
+    }
+
+    fn confirm_teleport(
+        &mut self,
+        tp_id: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    ) -> Vec<SideEffect> {
+        let ver = self.inbound_wire_version();
+        if ver <= JavaMinecraftVersion::V_26_2 {
+            // Pre-26.3 clients (e.g. 1.21.11) send ACCEPT_TELEPORTATION(tp_id) then MOVE_PLAYER_POS_ROT.
+            let mut tp_buf = Vec::new();
+            assert!(tp_buf.write_var_int(&VarInt(tp_id)).is_ok());
+            let (_, mut fx) =
+                self.send_inbound_raw(serverbound::play::ACCEPT_TELEPORTATION.0, &tp_buf);
+            let pos_rot = SPlayerPositionRotation {
+                position: Vector3::new(x, y, z),
+                yaw,
+                pitch,
+                collision: 0,
+            };
+            let (_, fx2) =
+                self.send_inbound_raw(serverbound::play::MOVE_PLAYER_POS_ROT.0, &enc(&pos_rot, ver));
+            fx.extend(fx2);
+            fx
+        } else {
+            let pkt = SConfirmTeleport {
+                teleport_id: VarInt(tp_id),
+                position: Vector3::new(x, y, z),
+                yaw,
+                pitch,
+            };
+            let (_, fx) =
+                self.send_inbound_raw(serverbound::play::ACCEPT_TELEPORTATION.0, &enc(&pkt, ver));
+            fx
+        }
+    }
+
+    fn send_pos_ground(&mut self, x: f64, y: f64, z: f64, ground: bool) -> (bool, Vec<SideEffect>) {
+        let ver = self.inbound_wire_version();
+        let pkt = SPlayerPosition {
+            position: Vector3::new(x, y, z),
+            collision: u8::from(ground),
+        };
+        self.send_inbound_raw(serverbound::play::MOVE_PLAYER_POS.0, &enc(&pkt, ver))
+    }
+
+    fn send_pos_rot(
+        &mut self,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        ground: bool,
+    ) -> (bool, Vec<SideEffect>) {
+        let ver = self.inbound_wire_version();
+        let pkt = SPlayerPositionRotation {
+            position: Vector3::new(x, y, z),
+            yaw,
+            pitch,
+            collision: u8::from(ground),
+        };
+        self.send_inbound_raw(serverbound::play::MOVE_PLAYER_POS_ROT.0, &enc(&pkt, ver))
+    }
+
+    fn send_tick_end(&mut self) -> (bool, Vec<SideEffect>) {
+        self.send_inbound_raw(serverbound::play::CLIENT_TICK_END.0, &[])
+    }
+
+    fn send_input(&mut self, forward: bool, jump: bool, sprint: bool) {
+        let ver = self.inbound_wire_version();
+        let mut bits = 0_u8;
+        if forward {
+            bits |= 1 << 0;
+        }
+        if jump {
+            bits |= 1 << 4;
+        }
+        if sprint {
+            bits |= 1 << 6;
+        }
+        let pkt = SPlayerInput { input: bits as i8 };
+        let _ = self.send_inbound_raw(serverbound::play::PLAYER_INPUT.0, &enc(&pkt, ver));
+    }
+
+    fn set_sprinting(&mut self, sprinting: bool) {
+        let ver = self.inbound_wire_version();
+        let pkt = SPlayerCommand {
+            entity_id: VarInt(100),
+            action: if sprinting {
+                PlayerCmdAction::StartSprinting
+            } else {
+                PlayerCmdAction::StopSprinting
+            },
+            jump_boost: VarInt(0),
+        };
+        let _ = self.send_inbound_raw(serverbound::play::PLAYER_COMMAND.0, &enc(&pkt, ver));
+    }
+}
+
+impl Drop for SessionHarness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn decode_setback_pos(payload: &[u8]) -> Option<(i32, Vec3d)> {
+    let mut s = payload;
+    let tp_id = s.get_var_int().ok()?.0;
+    let x = s.get_f64_be().ok()?;
+    let y = s.get_f64_be().ok()?;
+    let z = s.get_f64_be().ok()?;
+    Some((tp_id, Vec3d::new(x, y, z)))
+}
+
+// ============================================================================
+// TEST 1: Multi-biome 26.4.1 (4096-entry) + 1.21.11 + 1.21.4 chunk decoding
+// ============================================================================
+#[test]
+fn chunk_decoding_multi_biome_26_4_1_and_legacy_versions() {
+    let stone = Block::STONE.default_state.id.as_u16();
+    for ver in [V2641, V12111, V1214] {
+        let raw = encode_flat_chunk_packet(0, 0, Some(10), ver);
+        let mut slice = raw.as_slice();
+        let col = if ver == V2641 {
+            decode_chunk_column(&mut slice, -64, 320, 1)
+        } else {
+            decode_chunk_column_versioned(&mut slice, -64, 320, 1, ver)
+        };
+        let Some(col) = col else {
+            assert!(col.is_some(), "decode_chunk_column failed for {ver:?}");
+            return;
+        };
+        assert_eq!(col.sections.len(), 24);
+        // Section 7 ly=15 (y=63) must be stone; section 8 lx=10 ly=0..=2 (y=64..=66) must be stone!
+        assert_eq!(
+            col.sections[7].as_ref().map(|s| s.get(8, 15, 8).as_u16()),
+            Some(stone),
+            "stone floor missing for {ver:?}"
+        );
+        assert_eq!(
+            col.sections[8].as_ref().map(|s| s.get(10, 0, 8).as_u16()),
+            Some(stone),
+            "stone wall AFTER multi-biome section 7 missing for {ver:?} (biome skip desync!)"
+        );
+        assert_eq!(
+            col.sections[8].as_ref().map(|s| s.get(8, 0, 8).as_u16()),
+            Some(0),
+            "air beside wall wrong for {ver:?}"
+        );
+    }
+}
+
+// ============================================================================
+// TEST 2: LEGIT low-ping player (walk, sprint, jump, idle 20 ticks, resume, sword right-click)
+// ============================================================================
+#[test]
+fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
+    let mut h = SessionHarness::new(
+        "legit_low",
+        "LegitLow",
+        V2641,
+        ViaOrder::Native,
+        true,
+        None,
+        |_| {},
+    );
+
+    // Ensure chunk (0,0) actually loaded and pong acknowledged!
+    let gp = h.rt.players.get(&h.uuid);
+    assert!(gp.is_some_and(|p| p.world.is_chunk_loaded(0, 0)));
+    assert!(gp.is_some_and(|p| p.tx.last_received_id() >= 1));
+
+    let mut x = 8.5_f64;
+    let mut y = 64.0_f64;
+    let mut z = 8.5_f64;
+    let mut vx = 0.0_f64;
+    let mut vy = 0.0_f64;
+    let mut vz = 0.0_f64;
+    let mut all_fx = Vec::new();
+
+    // Phase A: Walk forward (+Z, yaw=0) on stone for 15 ticks using exact vanilla physics
+    h.send_input(true, false, false);
+    for _ in 0..15 {
+        // Friction on stone: 0.6 * 0.91 = 0.546; accel = 0.1 * (0.216 / 0.6^3) = 0.1
+        vz += 0.1_f64 * 0.98_f32 as f64;
+        z += vz;
+        let (_, fx) = h.send_pos_rot(x, y, z, 0.0, 0.0, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
+        if vz.abs() < 0.003 {
+            vz = 0.0;
+        }
+    }
+
+    // Phase B: Sprint forward for 12 ticks
+    h.set_sprinting(true);
+    h.send_input(true, false, true);
+    for _ in 0..12 {
+        vz += (0.1_f64 * 1.3_f64) * 0.98_f32 as f64;
+        z += vz;
+        let (_, fx) = h.send_pos_ground(x, y, z, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
+    }
+
+    // Phase C: Full vanilla jump arc (vy = 0.42) landing cleanly back at y = 64.0
+    h.set_sprinting(false);
+    h.send_input(false, true, false);
+    vy = 0.42_f32 as f64;
+    vx = 0.0;
+    vz = 0.0;
+    for tick in 0..14 {
+        let next_y = y + vy;
+        let landed = next_y <= 64.0;
+        y = if landed { 64.0 } else { next_y };
+        let (_, fx) = h.send_pos_ground(x, y, z, landed);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        if tick == 0 {
+            h.send_input(false, false, false);
+        }
+        if landed {
+            vy = 0.0;
+            break;
+        }
+        vy = (vy - 0.08) * (0.98_f32 as f64);
+        if vy.abs() < 0.003 {
+            vy = 0.0;
+        }
+    }
+
+    // Phase D: Stand idle for 20 ticks (1.21.2+ sends only CLIENT_TICK_END), then right-click non-food item
+    for _ in 0..20 {
+        let (_, fx) = h.send_tick_end();
+        all_fx.extend(fx);
+    }
+    let use_pkt = SUseItem {
+        hand: VarInt(0),
+        sequence: VarInt(1),
+        yaw: 0.0,
+        pitch: 0.0,
+    };
+    let (use_cancel, fx_use) =
+        h.send_inbound_raw(serverbound::play::USE_ITEM.0, &enc(&use_pkt, V2641));
+    assert!(!use_cancel, "Legit right-click with empty hand must not cancel");
+    all_fx.extend(fx_use);
+
+    // Phase E: Resume walking cleanly after idle pause
+    h.send_input(true, false, false);
+    for _ in 0..8 {
+        vz += 0.1_f64 * 0.98_f32 as f64;
+        z += vz;
+        let (_, fx) = h.send_pos_ground(x, y, z, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
+    }
+    let _ = (vx, x);
+
+    assert_eq!(
+        h.rt.datastore.total_count(),
+        0,
+        "Legit low-ping player must have 0 recorded flags, effects={all_fx:?}"
+    );
+    assert!(
+        !all_fx.iter().any(|e| matches!(
+            e,
+            SideEffect::WarnPlayer { .. }
+                | SideEffect::Kick { .. }
+                | SideEffect::Ban { .. }
+                | SideEffect::PunishmentCommand { .. }
+                | SideEffect::SendRawPacket { packet_id: 74, .. }
+        )),
+        "Legit low-ping player must never be warned, setback, kicked, or banned: {all_fx:?}"
+    );
+}
+
+// ============================================================================
+// TEST 3: LEGIT high-ping (260ms + jitter + lag spike) on 1.21.11 in BOTH ViaOrders
+// ============================================================================
+#[test]
+fn legit_high_ping_1_21_11_both_via_orders_zero_false_flags() {
+    for order in [ViaOrder::GrimBeforeVia, ViaOrder::ViaBeforeGrim] {
+        let mut h = SessionHarness::new(
+            &format!("legit_hp_{order:?}"),
+            "HighPingVia",
+            V12111,
+            order,
+            false,
+            None,
+            |_| {},
+        );
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            assert_eq!(gp.via_order, order, "ViaOrder must auto-detect {order:?}");
+            assert!(gp.world.is_chunk_loaded(0, 0), "1.21.11 chunk must load in {order:?}");
+            assert!(gp.tx.last_received_id() >= 1, "1.21.11 pong must ack in {order:?}");
+            // Simulate 260ms smoothed ping + 55ms jitter
+            gp.tx.smoothed_ping_nanos.store(260_000_000, Ordering::Relaxed);
+            gp.tx.transaction_ping_nanos.store(260_000_000, Ordering::Relaxed);
+            gp.tx.ping_jitter_nanos.store(55_000_000, Ordering::Relaxed);
+        }
+
+        let mut z = 8.5_f64;
+        let mut vz = 0.0_f64;
+        let mut all_fx = Vec::new();
+
+        // Walk cleanly before lag spike
+        h.send_input(true, false, false);
+        for _ in 0..8 {
+            vz += 0.1_f64 * 0.98_f32 as f64;
+            z += vz;
+            let (_, fx) = h.send_pos_ground(8.5, 64.0, z, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
+        }
+
+        // Simulate genuine 450ms network freeze (silence on BOTH movement & tick_end)
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.last_client_tick_ms = gp.last_client_tick_ms.saturating_sub(450);
+        }
+        // Burst of 5 normal catch-up packets arriving back-to-back after freeze
+        for _ in 0..5 {
+            vz += 0.1_f64 * 0.98_f32 as f64;
+            z += vz;
+            let (_, fx) = h.send_pos_ground(8.5, 64.0, z, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
+        }
+
+        assert_eq!(
+            h.rt.datastore.total_count(),
+            0,
+            "High-ping 1.21.11 ({order:?}) must have 0 false flags after lag spike, fx={all_fx:?}"
+        );
+        assert!(
+            !all_fx.iter().any(|e| matches!(
+                e,
+                SideEffect::WarnPlayer { .. }
+                    | SideEffect::Kick { .. }
+                    | SideEffect::Ban { .. }
+                    | SideEffect::SendRawPacket { packet_id: 74, .. }
+            )),
+            "High-ping 1.21.11 ({order:?}) must never false-rubberband or punish: {all_fx:?}"
+        );
+    }
+}
+
+// ============================================================================
+// TEST 4: CHEAT FLY caught on 26.4.1 AND 1.21.11 (BOTH ViaOrders!)
+//         with real setback snapping BACK to ground Y (NOT cheated air Y!),
+//         OP alert, player warning, kick, and repeat-offender ban!
+// ============================================================================
+#[test]
+fn cheat_fly_detected_on_26_4_1_and_1_21_11_both_via_orders_with_real_setback() {
+    for (ver, order) in [
+        (V2641, ViaOrder::Native),
+        (V12111, ViaOrder::GrimBeforeVia),
+        (V12111, ViaOrder::ViaBeforeGrim),
+    ] {
+        let mut h = SessionHarness::new(
+            &format!("cheat_fly_{ver:?}_{order:?}"),
+            "FlyHacker",
+            ver,
+            order,
+            true, // OP is ALSO checked & alerted!
+            None,
+            |fc| {
+                // Shorten setback cooldown so we can test full escalation quickly in unit test
+                fc.ping_optimization.setback_cooldown_ms = 100;
+                if let Some(sim) = fc.flags.get_mut("Simulation") {
+                    sim.alert_vl = 2;
+                    sim.setback_vl = 3;
+                    sim.warn_vl = 5;
+                    sim.kick_vl = 12;
+                    sim.ban_vl = 25;
+                }
+            },
+        );
+
+        let mut y = 64.0_f64;
+        let mut saw_alert = false;
+        let mut saw_warn = false;
+        let mut saw_kick = false;
+        let mut setback_target_y: Option<f64> = None;
+
+        // Blatant Survival Fly: climb +0.5 blocks every tick with no fly permission!
+        for _ in 0..25 {
+            y += 0.5;
+            let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+            let _ = h.send_tick_end();
+            for e in &fx {
+                match e {
+                    SideEffect::BroadcastAlert { message, .. } if message.contains("Simulation") => {
+                        saw_alert = true;
+                    }
+                    SideEffect::WarnPlayer { message, .. } if message.contains("Canh cao") => {
+                        saw_warn = true;
+                    }
+                    SideEffect::Kick { .. } => {
+                        saw_kick = true;
+                    }
+                    SideEffect::SendRawPacket {
+                        packet_id: 74,
+                        payload,
+                        ..
+                    } => {
+                        if let Some((tp_id, pos)) = decode_setback_pos(payload) {
+                            assert!(tp_id < 0, "Setback teleport_id must be negative");
+                            if setback_target_y.is_none() {
+                                setback_target_y = Some(pos.y);
+                            }
+                            // Simulate client accepting setback & clearing grace to continue cheating
+                            h.ack_all_pings();
+                            let _ = h.confirm_teleport(tp_id, pos.x, pos.y, pos.z, 0.0, 0.0);
+                            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                                gp.setback.post_teleport_grace_ticks = 0;
+                                gp.last_snap_setback_ms = 0;
+                                gp.setback.last_world_resync_ms = 0;
+                            }
+                            y = pos.y;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if saw_kick {
+                break;
+            }
+        }
+
+        assert!(saw_alert, "Fly cheat must alert OP/console on ({ver:?}, {order:?})");
+        assert!(saw_warn, "Fly cheat must warn player on ({ver:?}, {order:?})");
+        assert!(saw_kick, "Sustained Fly cheat must kick player on ({ver:?}, {order:?})");
+        let Some(sb_y) = setback_target_y else {
+            assert!(
+                setback_target_y.is_some(),
+                "Fly cheat must send CPlayerPosition setback on ({ver:?}, {order:?})"
+            );
+            return;
+        };
+        assert!(
+            sb_y <= 64.5,
+            "Setback must snap FlyHacker BACK to clean ground (~64.0), NOT cheated air! got y={sb_y:.3} on ({ver:?}, {order:?})"
+        );
+    }
+}
+
+// ============================================================================
+// TEST 5: CHEAT Speed, HighJump, Phase, GroundSpoof/NoFall, NoSlow, Timer all caught
+// ============================================================================
+#[test]
+fn cheat_speed_highjump_phase_groundspoof_noslow_timer_all_detected() {
+    // 5A. Speed hack (moving 1.2 blocks/tick horizontally on ground)
+    {
+        let mut h = SessionHarness::new("cheat_speed", "Speeder", V2641, ViaOrder::Native, false, None, |_| {});
+        let mut z = 8.5_f64;
+        let mut saw_sim = false;
+        let mut saw_sb = false;
+        for _ in 0..8 {
+            z += 1.2;
+            let (_, fx) = h.send_pos_ground(8.5, 64.0, z, true);
+            let _ = h.send_tick_end();
+            for e in &fx {
+                if matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Simulation")) {
+                    saw_sim = true;
+                }
+                if matches!(e, SideEffect::SendRawPacket { packet_id: 74, .. }) {
+                    saw_sb = true;
+                }
+            }
+        }
+        assert!(saw_sim, "Speed hack must flag Simulation");
+        assert!(saw_sb, "Speed hack must trigger movement setback");
+    }
+
+    // 5B. HighJump / Step hack (+1.6 blocks up in one tick)
+    {
+        let mut h = SessionHarness::new("cheat_highjump", "HighJumper", V2641, ViaOrder::Native, false, None, |_| {});
+        let mut saw_sim = false;
+        let mut y = 64.0_f64;
+        for _ in 0..6 {
+            y += 1.6;
+            let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+            let _ = h.send_tick_end();
+            if fx.iter().any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Simulation"))) {
+                saw_sim = true;
+            }
+        }
+        assert!(saw_sim, "HighJump hack must flag Simulation");
+    }
+
+    // 5C. Phase hack (clipping straight into solid stone wall at x = 10, y = 64..=66)
+    {
+        let mut h = SessionHarness::new("cheat_phase", "Phaser", V2641, ViaOrder::Native, false, Some(10), |_| {});
+        let mut saw_phase = false;
+        // Walk to edge of wall, then clip directly inside x = 10.5
+        for &nx in &[9.5, 10.5, 10.5, 10.5] {
+            let (_, fx) = h.send_pos_ground(nx, 64.0, 8.5, true);
+            let _ = h.send_tick_end();
+            if fx.iter().any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Phase"))) {
+                saw_phase = true;
+            }
+        }
+        assert!(saw_phase, "Phase into solid stone wall must flag Phase");
+    }
+
+    // 5D. GroundSpoof / NoFall (claiming on_ground=true while floating in air at y=75)
+    {
+        let mut h = SessionHarness::new("cheat_nofall", "NoFaller", V2641, ViaOrder::Native, false, None, |_| {});
+        // Server teleports player to y=75 in midair, player confirms teleport
+        let tp_pkt = CPlayerPosition::new(
+            VarInt(99),
+            Vector3::new(8.5, 75.0, 8.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_pkt, V2641));
+        h.ack_all_pings();
+        let _ = h.confirm_teleport(99, 8.5, 75.0, 8.5, 0.0, 0.0);
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.setback.post_teleport_grace_ticks = 0;
+        }
+
+        // Send non-position ground=true packets in midair => NoFall must flag!
+        let mut saw_nofall = false;
+        for _ in 0..5 {
+            let pkt = SSetPlayerGround {
+                on_ground: true,
+                horizontal_collision: false,
+            };
+            let (_, fx) = h.send_inbound_raw(serverbound::play::MOVE_PLAYER_STATUS_ONLY.0, &enc(&pkt, V2641));
+            let _ = h.send_tick_end();
+            if fx.iter().any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("NoFall"))) {
+                saw_nofall = true;
+            }
+        }
+        assert!(saw_nofall, "Spoofing on_ground=true in midair must flag NoFall");
+    }
+
+    // 5E. NoSlow (sprinting at full speed while drawing a bow)
+    {
+        let mut h = SessionHarness::new("cheat_noslow", "NoSlower", V2641, ViaOrder::Native, false, None, |_| {});
+        // Equip bow in hotbar slot 0 (inventory slot 36) via SET_PLAYER_INVENTORY
+        let bow = ItemStack::new(1, &Item::BOW);
+        let mut inv_buf = Vec::new();
+        assert!(inv_buf.write_var_int(&VarInt(0)).is_ok()); // hotbar slot 0
+        assert!(ItemStackSerializer::from(bow).write_with_version(&mut inv_buf, &V2641).is_ok());
+        h.send_outbound(clientbound::play::SET_PLAYER_INVENTORY.0, &inv_buf);
+        h.ack_all_pings();
+
+        let use_pkt = SUseItem {
+            hand: VarInt(0),
+            sequence: VarInt(1),
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let _ = h.send_inbound_raw(serverbound::play::USE_ITEM.0, &enc(&use_pkt, V2641));
+        h.set_sprinting(true);
+        h.send_input(true, false, true);
+
+        let mut z = 8.5_f64;
+        let mut saw_flag = false;
+        for _ in 0..8 {
+            z += 0.28; // full sprint speed while pulling bow!
+            let (_, fx) = h.send_pos_ground(8.5, 64.0, z, true);
+            let _ = h.send_tick_end();
+            if fx.iter().any(|e| {
+                matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("NoSlow") || message.contains("Simulation"))
+            }) {
+                saw_flag = true;
+            }
+        }
+        assert!(saw_flag, "Sprinting while pulling bow must flag NoSlow or Simulation");
+    }
+
+    // 5F. Timer hack (blasting 25 ticks instantly with zero elapsed wall time)
+    {
+        let mut h = SessionHarness::new("cheat_timer", "TimerHacker", V2641, ViaOrder::Native, false, None, |_| {});
+        let mut saw_timer = false;
+        for _ in 0..25 {
+            let (_, fx) = h.send_pos_ground(8.5, 64.0, 8.5, true);
+            let _ = h.send_tick_end();
+            if fx.iter().any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Timer"))) {
+                saw_timer = true;
+            }
+        }
+        assert!(saw_timer, "Sending 25 ticks instantly must flag Timer");
+    }
+}
+
+// ============================================================================
+// TEST 6: CHEAT Reach (both 26.4.1 SAttack & 1.21.11 SInteract action=1)
+//         AND blatant exploits (BadPacketsI, BadPacketsD, CrashA) even at 450ms ping!
+// ============================================================================
+#[test]
+fn cheat_reach_and_blatant_exploits_caught_on_26_4_1_and_1_21_11() {
+    for (ver, order) in [(V2641, ViaOrder::Native), (V12111, ViaOrder::GrimBeforeVia)] {
+        let mut h = SessionHarness::new(
+            &format!("cheat_combat_{ver:?}"),
+            "CombatCheater",
+            ver,
+            order,
+            false,
+            None,
+            |fc| {
+                fc.commands.ban_command = "ban %player% [Grim] Hack %check% x%vl%".to_owned();
+            },
+        );
+        // Spawn target player (entity_id = 200) at (8.5, 64.0, 14.5) => 6.0 blocks ahead (+Z, yaw=0)
+        let spawn = CSpawnEntity::new(
+            VarInt(200),
+            Uuid::from_u128(200),
+            VarInt(i32::from(EntityType::PLAYER.id)),
+            Vector3::new(8.5, 64.0, 14.5),
+            0.0,
+            0.0,
+            0.0,
+            VarInt(0),
+            Vector3::new(0.0, 0.0, 0.0),
+        );
+        h.send_outbound(clientbound::play::ADD_ENTITY.0, &enc(&spawn, V2641));
+        h.ack_all_pings();
+
+        // Face target (+Z => yaw=0, pitch=0) and attack from 6.0 blocks away!
+        let _ = h.send_pos_rot(8.5, 64.0, 8.5, 0.0, 0.0, true);
+        let _ = h.send_tick_end();
+
+        let mut saw_reach = false;
+        for _ in 0..3 {
+            let (cancelled, fx) = if ver == V2641 {
+                let atk = SAttack { entity_id: VarInt(200) };
+                h.send_inbound_raw(serverbound::play::ATTACK.0, &enc(&atk, V2641))
+            } else {
+                // 1.21.11 raw SInteract with action=1 (Attack)
+                let atk = SInteract {
+                    entity_id: VarInt(200),
+                    r#type: VarInt(1),
+                    target_position: None,
+                    hand: None,
+                    sneaking: false,
+                };
+                h.send_inbound_raw(serverbound::play::INTERACT.0, &enc(&atk, V12111))
+            };
+            let (_, fx2) = h.send_pos_rot(8.5, 64.0, 8.5, 0.0, 0.0, true);
+            let _ = h.send_tick_end();
+            if cancelled
+                || fx.iter().chain(&fx2).any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Reach")))
+            {
+                saw_reach = true;
+            }
+        }
+        assert!(saw_reach, "6.0-block Reach must be detected on ({ver:?}, {order:?})");
+    }
+
+    // Blatant exploits at 450ms ping: BadPacketsI (fly spoof), BadPacketsD (pitch=120), CrashA (1e8)
+    let mut h = SessionHarness::new(
+        "cheat_exploits_hp",
+        "ExploitLag",
+        V2641,
+        ViaOrder::Native,
+        false,
+        None,
+        |fc| {
+            fc.commands.ban_command = "ban %player% [Grim] Exploit %check% x%vl%".to_owned();
+            if let Some(bp) = fc.flags.get_mut("BadPacketsI") {
+                bp.kick_vl = 0;
+                bp.ban_vl = 2;
+            }
+        },
+    );
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.tx.smoothed_ping_nanos.store(450_000_000, Ordering::Relaxed);
+    }
+
+    // BadPacketsD: illegal pitch = 120.0 -> immediately cancelled + flagged
+    let (pitch_cancel, pitch_fx) = h.send_pos_rot(8.5, 64.0, 8.5, 0.0, 120.0, true);
+    assert!(pitch_cancel, "Pitch > 90 must be cancelled immediately");
+    assert!(
+        pitch_fx.iter().any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("BadPacketsD"))),
+        "Pitch > 90 must alert BadPacketsD immediately even at 450ms ping: {pitch_fx:?}"
+    );
+
+    // BadPacketsI: claiming fly in survival without can_fly -> immediately cancelled + custom ban command!
+    let mut saw_ban_cmd = false;
+    for _ in 0..2 {
+        let abil = SPlayerAbilities::new(0x02, None, None);
+        let (c, fx) = h.send_inbound_raw(serverbound::play::PLAYER_ABILITIES.0, &enc(&abil, V2641));
+        assert!(c, "Fly spoof without permission must be cancelled");
+        if fx.iter().any(|e| {
+            matches!(e, SideEffect::PunishmentCommand { command, .. } if command.starts_with("ban ExploitLag [Grim] Exploit BadPacketsI"))
+        }) {
+            saw_ban_cmd = true;
+        }
+    }
+    assert!(saw_ban_cmd, "BadPacketsI must trigger custom ban_command even at 450ms ping");
+}
+
+// ============================================================================
+// TEST 7: Idle pause (`CLIENT_TICK_END` every 50ms) does NOT grant cheat immunity!
+// ============================================================================
+#[test]
+fn idle_pause_with_tick_end_does_not_bypass_fly_detection() {
+    let mut h = SessionHarness::new(
+        "idle_no_bypass",
+        "IdleFlyer",
+        V2641,
+        ViaOrder::Native,
+        false,
+        None,
+        |_| {},
+    );
+    // Simulate player standing idle for 1 second while sending CLIENT_TICK_END (1.21.2+ vanilla!)
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.last_move_packet_ms = gp.last_move_packet_ms.saturating_sub(1_200);
+        // `last_client_tick_ms` stays fresh because CLIENT_TICK_END arrived 50ms ago!
+        gp.last_client_tick_ms = grimac_core::latency::now_millis().saturating_sub(50);
+    }
+    let _ = h.send_tick_end();
+
+    // Now immediately cheat-fly upward -> lag_spike_grace_ticks MUST be 0 and Fly MUST flag!
+    let mut y = 64.0_f64;
+    let mut saw_sim = false;
+    for _ in 0..4 {
+        y += 0.5;
+        let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+        let _ = h.send_tick_end();
+        if fx.iter().any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Simulation"))) {
+            saw_sim = true;
+        }
+    }
+    assert!(
+        h.rt.players.get(&h.uuid).is_some_and(|gp| gp.lag_spike_grace_ticks == 0),
+        "Idle pause with CLIENT_TICK_END must not activate lag_spike_grace_ticks"
+    );
+    assert!(saw_sim, "Fly right after standing idle must be caught immediately");
+}

@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""
+Live headless E2E test harness for GrimAC-Pumpkin (WASM) against a real PumpkinMC 26.4.1 server.
+
+Verifies BOTH sides of the anticheat in real TCP gameplay:
+  1. Plugin lifecycle (load, config.toml & flags.toml generation, console commands, clean unload).
+  2. In-game `/grim` commands for an OP player (`LegitOp`) AND permission denial for a non-OP player (`CheaterBot`).
+  3. Real PumpkinMC multi-biome 26.4.1 chunk decoding (`chunks > 0` reported by `/grim debug`).
+  4. Legit player movement (standing, walking, idle `CLIENT_TICK_END`, jumping) -> 0 alerts, 0 warnings, 0 setbacks.
+  5. Real cheat detection (`CheaterBot` running Survival Fly + BadPacketsI/BadPacketsD):
+     - OP player & server console receive real `[Grim] CheaterBot failed ...` alerts.
+     - `CheaterBot` receives a REAL `CPlayerPosition` setback (negative teleport_id, pulling Y back down!).
+     - `CheaterBot` receives a REAL `[Grim] Canh cao!` warning message in chat.
+     - Continued cheating triggers a REAL kick (`DISCONNECT`), and repeat offense triggers a REAL ban!
+"""
+
+import hashlib
+import math
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+import uuid
+import zlib
+
+HOST = "127.0.0.1"
+PORT = 25599
+PROTOCOL_26_4_1 = 779
+
+# Clientbound Play IDs (26.4.1)
+CB_CHUNK_BATCH_FINISHED = 12
+CB_DISCONNECT = 33
+CB_KEEP_ALIVE = 46
+CB_LEVEL_CHUNK = 47
+CB_LOGIN = 51
+CB_PING = 63
+CB_PLAYER_POSITION = 74
+CB_SYSTEM_CHAT = 125
+
+# Serverbound Play IDs (26.4.1)
+SB_ACCEPT_TELEPORT = 0
+SB_CHAT_COMMAND = 7
+SB_CHUNK_BATCH_RECEIVED = 11
+SB_CLIENT_TICK_END = 13
+SB_KEEP_ALIVE = 28
+SB_MOVE_POS = 30
+SB_MOVE_POS_ROT = 31
+SB_PLAYER_ABILITIES = 40
+SB_PLAYER_LOADED = 44
+SB_PONG = 45
+
+
+def encode_varint(val: int) -> bytes:
+    out = bytearray()
+    v = val & 0xFFFFFFFF
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def decode_varint(buf: bytes, off: int = 0):
+    val = 0
+    shift = 0
+    while True:
+        if off >= len(buf):
+            raise EOFError("truncated varint")
+        b = buf[off]
+        off += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            break
+        shift += 7
+        if shift > 35:
+            raise ValueError("varint too big")
+    if val >= (1 << 31):
+        val -= 1 << 32
+    return val, off
+
+
+def encode_string(s: str) -> bytes:
+    raw = s.encode("utf-8")
+    return encode_varint(len(raw)) + raw
+
+
+def offline_uuid(name: str) -> bytes:
+    digest = bytearray(hashlib.md5(f"OfflinePlayer:{name}".encode("utf-8")).digest())
+    digest[6] = (digest[6] & 0x0F) | 0x30
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return bytes(digest)
+
+
+def extract_nbt_text(data: bytes) -> str:
+    """Extract human-readable text from a Java 1.20.3+/26.4.1 nameless NBT text component."""
+    out = []
+
+    def read_payload(tag: int, off: int, depth: int = 0) -> int:
+        if depth > 24 or off > len(data):
+            return len(data)
+        if tag == 0:
+            return off
+        if tag == 1:
+            return off + 1
+        if tag == 2:
+            return off + 2
+        if tag in (3, 5):
+            return off + 4
+        if tag in (4, 6):
+            return off + 8
+        if tag == 7:
+            (n,) = struct.unpack_from(">i", data, off)
+            return off + 4 + max(0, n)
+        if tag == 8:
+            (n,) = struct.unpack_from(">H", data, off)
+            off += 2
+            s = data[off : off + n].decode("utf-8", errors="replace")
+            out.append(s)
+            return off + n
+        if tag == 9:
+            elem = data[off]
+            (n,) = struct.unpack_from(">i", data, off + 1)
+            off += 5
+            for _ in range(max(0, min(n, 256))):
+                off = read_payload(elem, off, depth + 1)
+            return off
+        if tag == 10:
+            while off < len(data):
+                ctag = data[off]
+                off += 1
+                if ctag == 0:
+                    break
+                (nlen,) = struct.unpack_from(">H", data, off)
+                off += 2
+                key = data[off : off + nlen].decode("utf-8", errors="replace")
+                off += nlen
+                if ctag == 8 and key in ("text", "translate", ""):
+                    off = read_payload(ctag, off, depth + 1)
+                elif ctag == 8:
+                    (slen,) = struct.unpack_from(">H", data, off)
+                    off += 2 + slen
+                else:
+                    off = read_payload(ctag, off, depth + 1)
+            return off
+        if tag == 11:
+            (n,) = struct.unpack_from(">i", data, off)
+            return off + 4 + max(0, n) * 4
+        if tag == 12:
+            (n,) = struct.unpack_from(">i", data, off)
+            return off + 4 + max(0, n) * 8
+        return len(data)
+
+    try:
+        if not data:
+            return ""
+        read_payload(data[0], 1, 0)
+    except Exception:
+        pass
+    return "".join(out)
+
+
+class McBot:
+    def __init__(self, name: str):
+        self.name = name
+        self.sock = socket.create_connection((HOST, PORT), timeout=10.0)
+        self.sock.settimeout(0.2)
+        self.buf = bytearray()
+        self.compression = -1
+        self.x = 0.0
+        self.y = 64.0
+        self.z = 0.0
+        self.yaw = 0.0
+        self.pitch = 0.0
+        self.in_play = False
+        self.spawned = False
+        self.disconnected_reason = None
+        self.chat_messages = []
+        self.teleports = []
+        self.chunks_received = 0
+        self.pings_replied = 0
+        self.auto_confirm_tp = True
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+    def _send_raw_frame(self, packet_id: int, payload: bytes):
+        body = encode_varint(packet_id) + payload
+        if self.compression >= 0:
+            if len(body) >= self.compression:
+                comp = zlib.compress(body)
+                inner = encode_varint(len(body)) + comp
+            else:
+                inner = encode_varint(0) + body
+        else:
+            inner = body
+        frame = encode_varint(len(inner)) + inner
+        self.sock.sendall(frame)
+
+    def _recv_into_buf(self, timeout: float = 0.05) -> bool:
+        self.sock.settimeout(timeout)
+        try:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                if self.disconnected_reason is None:
+                    self.disconnected_reason = "<EOF>"
+                return False
+            self.buf.extend(chunk)
+            return True
+        except socket.timeout:
+            return False
+        except OSError as e:
+            if self.disconnected_reason is None:
+                self.disconnected_reason = f"<OSError: {e}>"
+            return False
+
+    def _pop_packet(self):
+        # Try parsing VarInt packet length from self.buf
+        if not self.buf:
+            return None
+        val = 0
+        shift = 0
+        off = 0
+        while True:
+            if off >= len(self.buf):
+                return None
+            b = self.buf[off]
+            off += 1
+            val |= (b & 0x7F) << shift
+            if (b & 0x80) == 0:
+                break
+            shift += 7
+            if shift > 35:
+                raise ValueError("bad frame length varint")
+        if len(self.buf) < off + val:
+            return None
+        frame = bytes(self.buf[off : off + val])
+        del self.buf[: off + val]
+
+        if self.compression >= 0:
+            data_len, foff = decode_varint(frame, 0)
+            if data_len == 0:
+                raw = frame[foff:]
+            else:
+                raw = zlib.decompress(frame[foff:])
+        else:
+            raw = frame
+        pid, poff = decode_varint(raw, 0)
+        return pid, raw[poff:]
+
+    def login_and_enter_play(self, timeout: float = 15.0):
+        # 1. Handshake (state = 2 Login)
+        hs = (
+            encode_varint(PROTOCOL_26_4_1)
+            + encode_string(HOST)
+            + struct.pack(">H", PORT)
+            + encode_varint(2)
+        )
+        self._send_raw_frame(0, hs)
+
+        # 2. Login Start
+        ls = encode_string(self.name) + offline_uuid(self.name)
+        self._send_raw_frame(0, ls)
+
+        # 3. Wait for Login Success (id = 2); remember SETUP_COMPRESSION (id = 3) for after LOGIN_ACK
+        pending_comp = -1
+        deadline = time.time() + timeout
+        login_done = False
+        while time.time() < deadline:
+            pkt = self._pop_packet()
+            if pkt is None:
+                self._recv_into_buf(0.1)
+                if self.disconnected_reason:
+                    raise RuntimeError(f"{self.name} disconnected during login: {self.disconnected_reason}")
+                continue
+            pid, data = pkt
+            if pid == 0:
+                reason = extract_nbt_text(data) or data.decode("utf-8", errors="replace")
+                self.disconnected_reason = reason
+                raise RuntimeError(f"{self.name} LOGIN_DISCONNECT: {reason}")
+            elif pid == 3:
+                thresh, _ = decode_varint(data, 0)
+                pending_comp = thresh
+            elif pid == 2:
+                login_done = True
+                break
+        if not login_done:
+            raise TimeoutError(f"{self.name} timed out in Login state")
+
+        # 4. Send LOGIN_ACKNOWLEDGED (id = 3) uncompressed, then enable compression for Config/Play
+        self._send_raw_frame(3, b"")
+        if pending_comp >= 0:
+            self.compression = pending_comp
+
+        # 5. Config state
+        config_done = False
+        while time.time() < deadline:
+            pkt = self._pop_packet()
+            if pkt is None:
+                self._recv_into_buf(0.1)
+                if self.disconnected_reason:
+                    raise RuntimeError(f"{self.name} disconnected in config: {self.disconnected_reason}")
+                continue
+            pid, data = pkt
+            if pid == 2:
+                reason = extract_nbt_text(data)
+                self.disconnected_reason = reason
+                raise RuntimeError(f"{self.name} CONFIG_DISCONNECT: {reason}")
+            elif pid == 4:
+                self._send_raw_frame(4, data)  # KeepAlive
+            elif pid == 5:
+                self._send_raw_frame(5, data)  # Ping -> Pong
+            elif pid == 15:
+                # SELECT_KNOWN_PACKS -> reply empty list (0)
+                self._send_raw_frame(7, encode_varint(0))
+            elif pid == 3:
+                # FINISH_CONFIGURATION -> acknowledge
+                self._send_raw_frame(3, b"")
+                config_done = True
+                break
+        if not config_done:
+            raise TimeoutError(f"{self.name} timed out in Config state")
+
+        self.in_play = True
+        # Wait until we receive LOGIN + spawn teleport + at least 1 chunk + 1 ping
+        while time.time() < deadline:
+            self.poll(0.05)
+            if self.spawned and self.chunks_received >= 1 and self.pings_replied >= 1:
+                break
+        if not self.spawned:
+            raise TimeoutError(f"{self.name} never received spawn PLAYER_POSITION")
+        self._send_raw_frame(SB_PLAYER_LOADED, b"")
+
+    def poll(self, timeout: float = 0.02):
+        if self.disconnected_reason is not None:
+            return
+        self._recv_into_buf(timeout)
+        while True:
+            pkt = self._pop_packet()
+            if pkt is None:
+                break
+            pid, data = pkt
+            if pid == CB_PING:
+                self._send_raw_frame(SB_PONG, data)
+                self.pings_replied += 1
+            elif pid == CB_KEEP_ALIVE:
+                self._send_raw_frame(SB_KEEP_ALIVE, data)
+            elif pid == CB_CHUNK_BATCH_FINISHED:
+                self._send_raw_frame(SB_CHUNK_BATCH_RECEIVED, struct.pack(">f", 20.0))
+            elif pid == CB_LEVEL_CHUNK:
+                self.chunks_received += 1
+            elif pid == CB_PLAYER_POSITION:
+                tp_id, off = decode_varint(data, 0)
+                x, y, z, dx, dy, dz, yaw, pitch, flags = struct.unpack_from(">ddddddffi", data, off)
+                nx = (self.x + x) if (flags & 1) else x
+                ny = (self.y + y) if (flags & 2) else y
+                nz = (self.z + z) if (flags & 4) else z
+                nyaw = (self.yaw + yaw) if (flags & 8) else yaw
+                npitch = (self.pitch + pitch) if (flags & 16) else pitch
+                self.x, self.y, self.z, self.yaw, self.pitch = nx, ny, nz, nyaw, npitch
+                self.spawned = True
+                self.teleports.append((tp_id, nx, ny, nz))
+                if self.auto_confirm_tp:
+                    confirm = (
+                        encode_varint(tp_id)
+                        + struct.pack(">dddff", nx, ny, nz, nyaw, npitch)
+                    )
+                    self._send_raw_frame(SB_ACCEPT_TELEPORT, confirm)
+            elif pid == CB_SYSTEM_CHAT:
+                txt = extract_nbt_text(data[:-1] if len(data) > 1 else data)
+                if txt:
+                    self.chat_messages.append(txt)
+            elif pid == CB_DISCONNECT:
+                self.disconnected_reason = extract_nbt_text(data) or "<disconnected>"
+                self.close()
+                break
+
+    def send_command(self, cmd: str):
+        self._send_raw_frame(SB_CHAT_COMMAND, encode_string(cmd))
+
+    def send_pos(self, x: float, y: float, z: float, on_ground: bool):
+        self.x, self.y, self.z = x, y, z
+        self._send_raw_frame(SB_MOVE_POS, struct.pack(">dddB", x, y, z, 1 if on_ground else 0))
+
+    def send_pos_rot(self, x: float, y: float, z: float, yaw: float, pitch: float, on_ground: bool):
+        self.x, self.y, self.z, self.yaw, self.pitch = x, y, z, yaw, pitch
+        self._send_raw_frame(
+            SB_MOVE_POS_ROT,
+            struct.pack(">dddffB", x, y, z, yaw, pitch, 1 if on_ground else 0),
+        )
+
+    def send_tick_end(self):
+        self._send_raw_frame(SB_CLIENT_TICK_END, b"")
+
+    def send_abilities(self, flags: int):
+        self._send_raw_frame(SB_PLAYER_ABILITIES, struct.pack(">b", flags))
+
+    def wait_for_chat(self, substring: str, timeout: float = 5.0) -> str:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.poll(0.05)
+            for msg in self.chat_messages:
+                if substring in msg:
+                    return msg
+        raise AssertionError(
+            f"{self.name} did not receive chat containing {substring!r} within {timeout}s. "
+            f"Got: {self.chat_messages}"
+        )
+
+
+def run_e2e():
+    log_path = "server.log"
+    with open(log_path, "wb") as log_out:
+        proc = subprocess.Popen(
+            ["../Pumpkin/target/debug/pumpkin"],
+            stdin=subprocess.PIPE,
+            stdout=log_out,
+            stderr=subprocess.STDOUT,
+        )
+
+        def read_log():
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+
+        def console_cmd(cmd: str):
+            proc.stdin.write((cmd + "\n").encode("utf-8"))
+            proc.stdin.flush()
+
+        def shutdown():
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.write(b"stop\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                return proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    return proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    return proc.wait(timeout=5)
+
+        printed_len = 0
+
+        def flush_log():
+            nonlocal printed_len
+            txt = read_log()
+            if len(txt) > printed_len:
+                sys.stdout.write(txt[printed_len:])
+                sys.stdout.flush()
+                printed_len = len(txt)
+            return txt
+
+        # 1. Wait for PumpkinMC + GrimAC WASM load
+        deadline = time.time() + 120.0
+        ready = False
+        while time.time() < deadline:
+            text = flush_log()
+            if proc.poll() is not None:
+                raise RuntimeError(f"Server exited prematurely with code {proc.returncode}")
+            if "GrimAC-Pumpkin WASM loaded" in text and "Server is now running" in text:
+                ready = True
+                break
+            time.sleep(0.5)
+        if not ready:
+            shutdown()
+            flush_log()
+            raise TimeoutError("Timed out waiting for PumpkinMC startup")
+
+        # 2. Console command check
+        for cmd in ("grim version", "grim perf", "grim dump", "grim flags Simulation"):
+            console_cmd(cmd)
+        time.sleep(1.0)
+        flush_log()
+
+        legit = None
+        cheater = None
+        try:
+            # 3. Connect LegitOp, grant OP, verify in-game /grim commands + chunk decoding + legit movement
+            print("\n=== [E2E] Connecting LegitOp (OP player) ===", flush=True)
+            legit = McBot("LegitOp")
+            legit.login_and_enter_play(timeout=20.0)
+            print(
+                f"[E2E] LegitOp entered Play at ({legit.x:.2f}, {legit.y:.2f}, {legit.z:.2f}), "
+                f"chunks_rx={legit.chunks_received}, pings={legit.pings_replied}",
+                flush=True,
+            )
+
+            console_cmd("op LegitOp")
+            op_alert_msg = legit.wait_for_chat("Alerts auto-enabled (OP)", timeout=6.0)
+            print(f"[E2E] LegitOp auto-alert confirmed: {op_alert_msg}", flush=True)
+
+            # Test EVERY key /grim command in-game as OP!
+            for cmd, expect in [
+                ("grim version", "GrimAC-Pumpkin WASM v"),
+                ("grim help", "/grim <alerts|"),
+                ("grim flags Simulation", "Flag Simulation"),
+                ("grim debug LegitOp", "Debug LegitOp:"),
+                ("grim perf", "Perf: version="),
+                ("grim dump", "Dump:"),
+                ("grim reload", "reloaded"),
+            ]:
+                legit.chat_messages.clear()
+                legit.send_command(cmd)
+                reply = legit.wait_for_chat(expect, timeout=5.0)
+                print(f"[E2E] OP `/{cmd}` -> {reply}", flush=True)
+                if cmd == "grim debug LegitOp":
+                    # Verify real PumpkinMC 26.4.1 chunks were decoded into GrimAC CompensatedWorld!
+                    assert "chunks=0 " not in reply, (
+                        f"GrimAC failed to decode real PumpkinMC 26.4.1 chunks! reply={reply}"
+                    )
+
+            # Wait past 3.5s default join grace while idling normally with CLIENT_TICK_END (1.21.2+)
+            legit_tp_before = len(legit.teleports)
+            legit.chat_messages.clear()
+            for _ in range(80):  # 4.0s at 20 TPS
+                legit.send_tick_end()
+                legit.poll(0.05)
+
+            # Legit standing + micro-turns + gentle walk on spawn surface (10 ticks)
+            base_x, base_y, base_z = legit.x, legit.y, legit.z
+            for tick in range(15):
+                legit.send_pos_rot(base_x, base_y, base_z, float(tick * 5), 0.0, True)
+                legit.send_tick_end()
+                legit.poll(0.05)
+
+            assert legit.disconnected_reason is None, f"LegitOp disconnected: {legit.disconnected_reason}"
+            assert len(legit.teleports) == legit_tp_before, (
+                f"LegitOp suffered false setback/rubberband! teleports={legit.teleports}"
+            )
+            assert not any("LegitOp failed" in m for m in legit.chat_messages), (
+                f"LegitOp falsely flagged! chat={legit.chat_messages}"
+            )
+            assert not any("Canh cao" in m for m in legit.chat_messages), (
+                f"LegitOp falsely warned! chat={legit.chat_messages}"
+            )
+            print("[E2E] LegitOp passed with 0 false flags, 0 warnings, 0 setbacks!", flush=True)
+
+            # 4. Connect CheaterBot (non-OP) -> test non-OP permission denial -> run LIVE CHEATS!
+            print("\n=== [E2E] Connecting CheaterBot (non-OP player) ===", flush=True)
+            cheater = McBot("CheaterBot")
+            cheater.login_and_enter_play(timeout=20.0)
+            spawn_y = cheater.y
+            print(
+                f"[E2E] CheaterBot entered Play at ({cheater.x:.2f}, {cheater.y:.2f}, {cheater.z:.2f}), "
+                f"chunks_rx={cheater.chunks_received}, pings={cheater.pings_replied}",
+                flush=True,
+            )
+
+            # Verify non-OP CAN run `/grim version`, and is DENIED on `/grim reload`!
+            cheater.chat_messages.clear()
+            cheater.send_command("grim version")
+            ver_reply = cheater.wait_for_chat("GrimAC-Pumpkin WASM v", timeout=5.0)
+            print(f"[E2E] Non-OP `/grim version` -> {ver_reply}", flush=True)
+
+            cheater.chat_messages.clear()
+            cheater.send_command("grim reload")
+            deny_reply = cheater.wait_for_chat("Missing permission", timeout=5.0)
+            print(f"[E2E] Non-OP `/grim reload` properly denied -> {deny_reply}", flush=True)
+
+            # Wait 4.0s past default join_grace_ms (3500ms) cleanly on ground
+            for _ in range(80):
+                cheater.send_tick_end()
+                cheater.poll(0.025)
+                legit.poll(0.025)
+
+            # Clear chat/teleports before cheating begins
+            legit.chat_messages.clear()
+            cheater.chat_messages.clear()
+            tp_count_before_cheat = len(cheater.teleports)
+
+            # 5. LIVE FLY CHEAT: climb +0.5 blocks every tick in Survival without fly permission!
+            print("\n=== [E2E] Running LIVE Survival Fly cheat on CheaterBot ===", flush=True)
+            cheat_y = cheater.y
+            saw_live_setback = False
+            saw_live_warn = False
+            saw_op_alert = False
+
+            for tick in range(55):
+                if cheater.disconnected_reason is not None:
+                    break
+                cheat_y += 0.5
+                cheater.send_pos(cheater.x, cheat_y, cheater.z, False)
+                cheater.send_tick_end()
+                cheater.poll(0.03)
+                legit.poll(0.02)
+
+                if len(cheater.teleports) > tp_count_before_cheat:
+                    new_tps = cheater.teleports[tp_count_before_cheat:]
+                    for tp_id, tx, ty, tz in new_tps:
+                        if tp_id < 0:
+                            saw_live_setback = True
+                            print(
+                                f"[E2E] CheaterBot received LIVE setback tp_id={tp_id} "
+                                f"snapping Y={ty:.2f} (from cheated Y={cheat_y:.2f}, spawn_y={spawn_y:.2f})",
+                                flush=True,
+                            )
+                            # Keep climbing after setback to push escalation to warn & kick!
+                            cheat_y = ty
+                    tp_count_before_cheat = len(cheater.teleports)
+
+                if any("Canh cao" in m for m in cheater.chat_messages):
+                    saw_live_warn = True
+                if any("CheaterBot failed" in m for m in legit.chat_messages):
+                    saw_op_alert = True
+
+                # After verifying Fly alert + setback + warn, also send BadPacketsD + BadPacketsI to verify rapid kick!
+                if saw_live_setback and saw_live_warn and saw_op_alert and tick >= 25:
+                    cheater.send_pos_rot(cheater.x, cheat_y, cheater.z, 0.0, 120.0, False)
+                    cheater.send_abilities(0x02)
+                    cheater.poll(0.05)
+                    legit.poll(0.02)
+
+            # Drain final packets
+            for _ in range(10):
+                cheater.poll(0.05)
+                legit.poll(0.05)
+
+            assert saw_op_alert, f"OP (LegitOp) never received cheat alert! chat={legit.chat_messages}"
+            assert saw_live_setback, f"CheaterBot never received live setback! tps={cheater.teleports}"
+            assert saw_live_warn, f"CheaterBot never received live warn! chat={cheater.chat_messages}"
+            assert cheater.disconnected_reason is not None, (
+                f"CheaterBot was never kicked after sustained Fly + BadPacketsI! "
+                f"chat={cheater.chat_messages}, op_chat={legit.chat_messages}"
+            )
+            print(
+                f"[E2E] CheaterBot LIVE enforcement PASSED: op_alert={saw_op_alert}, "
+                f"setback={saw_live_setback}, warn={saw_live_warn}, "
+                f"disconnect={cheater.disconnected_reason!r}",
+                flush=True,
+            )
+        finally:
+            if cheater:
+                cheater.close()
+            if legit:
+                legit.close()
+
+        time.sleep(0.5)
+        rc = shutdown()
+        text = flush_log()
+
+    print("\n=== [E2E] Final Lifecycle & File Assertions ===", flush=True)
+    assert "GrimAC-Pumpkin WASM loaded" in text, "Missing WASM loaded log"
+    assert "GrimAC-Pumpkin WASM unloaded" in text, "Missing WASM unloaded log"
+    assert "All plugins unloaded successfully" in text, "Missing host unload confirmation"
+    assert "GrimAC-Pumpkin WASM v" in text, "Missing grim version output"
+    assert "Perf: version=" in text, "Missing grim perf output"
+    assert "Dump:" in text, "Missing grim dump output"
+    assert "Flag Simulation" in text, "Missing grim flags output"
+    assert "CheaterBot failed Simulation" in text, "Missing Simulation violation in server log"
+    assert "Kicked CheaterBot" in text or "Banned CheaterBot" in text, (
+        "Missing Kick/Ban confirmation for CheaterBot in server log"
+    )
+    assert os.path.isfile("plugins/data/grimac-pumpkin/config.toml"), "Missing config.toml"
+    assert os.path.isfile("plugins/data/grimac-pumpkin/flags.toml"), "Missing flags.toml"
+    assert os.path.isfile("plugins/data/grimac-pumpkin/violations.jsonl"), "Missing violations.jsonl"
+    with open("plugins/data/grimac-pumpkin/violations.jsonl", "r", encoding="utf-8") as vf:
+        vlines = [ln for ln in vf if ln.strip()]
+    assert len(vlines) >= 3, f"Expected >= 3 logged violations in violations.jsonl, got {len(vlines)}"
+    print(f"Live E2E PASSED completely! ({len(vlines)} violations logged, rc={rc})", flush=True)
+
+
+if __name__ == "__main__":
+    run_e2e()

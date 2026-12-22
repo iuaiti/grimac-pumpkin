@@ -19,6 +19,7 @@ pub mod outbound;
 pub mod packets;
 pub mod player;
 pub mod prediction;
+pub mod protocol_compat;
 pub mod punishment;
 pub mod setback;
 pub mod world;
@@ -140,7 +141,11 @@ impl GrimRuntime {
         }
     }
 
-    pub fn on_join(
+    /// Ensure a `GrimPlayer` exists before `PlayerJoinEvent` fires (PumpkinMC sends `CLogin`,
+    /// spawn `CPlayerPosition`, `CPlayerAbilities`, and initial chunks during `spawn_java_player`
+    /// BEFORE firing `PlayerJoinEvent`). Preserves existing state if already tracked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_player(
         &mut self,
         uuid: Uuid,
         name: String,
@@ -148,7 +153,17 @@ impl GrimRuntime {
         gamemode: GameMode,
         pos: crate::math::Vec3d,
         is_op: bool,
-    ) -> Vec<SideEffect> {
+        client_version: pumpkin_util::version::JavaMinecraftVersion,
+    ) {
+        if let Some(gp) = self.players.get_mut(&uuid) {
+            if gp.client_version != client_version {
+                gp.client_version = client_version;
+                if crate::protocol_compat::is_native_host_version(client_version) {
+                    gp.via_order = crate::protocol_compat::ViaOrder::Native;
+                }
+            }
+            return;
+        }
         let mut gp = GrimPlayer::new(
             uuid,
             name,
@@ -157,6 +172,12 @@ impl GrimRuntime {
             &self.config,
             &self.flag_config,
         );
+        gp.client_version = client_version;
+        gp.via_order = if crate::protocol_compat::is_native_host_version(client_version) {
+            crate::protocol_compat::ViaOrder::Native
+        } else {
+            crate::protocol_compat::ViaOrder::Unknown
+        };
         gp.physics.x = pos.x;
         gp.physics.y = pos.y;
         gp.physics.z = pos.z;
@@ -177,15 +198,65 @@ impl GrimRuntime {
             pos,
             vector: crate::math::Vec3d::ZERO,
         });
-        let mut effects = Vec::new();
-        if let Some((packet_id, payload)) = gp.build_raw_ping_packet() {
-            effects.push(SideEffect::SendRawPacket {
-                uuid,
-                packet_id,
-                payload,
-            });
-        }
         self.players.insert(uuid, gp);
+    }
+
+    pub fn on_join(
+        &mut self,
+        uuid: Uuid,
+        name: String,
+        entity_id: i32,
+        gamemode: GameMode,
+        pos: crate::math::Vec3d,
+        is_op: bool,
+    ) -> Vec<SideEffect> {
+        self.on_join_with_version(
+            uuid,
+            name,
+            entity_id,
+            gamemode,
+            pos,
+            is_op,
+            pumpkin_util::version::JavaMinecraftVersion::V_26_4_1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_join_with_version(
+        &mut self,
+        uuid: Uuid,
+        name: String,
+        entity_id: i32,
+        gamemode: GameMode,
+        pos: crate::math::Vec3d,
+        is_op: bool,
+        client_version: pumpkin_util::version::JavaMinecraftVersion,
+    ) -> Vec<SideEffect> {
+        self.ensure_player(uuid, name.clone(), entity_id, gamemode, pos, is_op, client_version);
+        let mut effects = Vec::new();
+        if let Some(gp) = self.players.get_mut(&uuid) {
+            gp.name = name;
+            gp.entity_id = entity_id;
+            gp.entities.self_entity.entity_id = entity_id;
+            gp.camera.self_id = entity_id;
+            gp.gamemode = gamemode;
+            gp.disable_grim = is_op && !self.flag_config.global.check_ops;
+            if gp.setback.last_known_good_position.is_none() {
+                gp.setback.last_known_good_position = Some(crate::setback::SetbackPosWithVector {
+                    pos,
+                    vector: crate::math::Vec3d::ZERO,
+                });
+            }
+            if gp.tx.last_sent_id() == 0
+                && let Some((packet_id, payload)) = gp.build_raw_ping_packet()
+            {
+                effects.push(SideEffect::SendRawPacket {
+                    uuid,
+                    packet_id,
+                    payload,
+                });
+            }
+        }
         effects.extend(self.sync_op_status(uuid, is_op));
         effects
     }

@@ -152,7 +152,12 @@ pub struct GrimPlayer {
     pub last_snap_setback_ms: u64,
     pub enforcement_punished: bool,
     pub last_move_packet_ms: u64,
+    pub last_client_tick_ms: u64,
     pub lag_spike_grace_ticks: i32,
+    pub client_version: JavaMinecraftVersion,
+    pub via_order: crate::protocol_compat::ViaOrder,
+    pub pending_via_teleport_id: Option<i32>,
+    pub outbound_packets_seen: u64,
     pub flag_tracker: RollingVlTracker,
 
     pub tx: TransactionTracker,
@@ -205,7 +210,12 @@ impl GrimPlayer {
             last_snap_setback_ms: 0,
             enforcement_punished: false,
             last_move_packet_ms: 0,
+            last_client_tick_ms: 0,
             lag_spike_grace_ticks: 0,
+            client_version: JavaMinecraftVersion::V_26_4_1,
+            via_order: crate::protocol_compat::ViaOrder::Native,
+            pending_via_teleport_id: None,
+            outbound_packets_seen: 0,
             flag_tracker: RollingVlTracker::default(),
             tx: TransactionTracker::new(),
             latency: LatencyQueue::default(),
@@ -236,18 +246,37 @@ impl GrimPlayer {
         self.max_transaction_time_secs = cfg.max_transaction_time;
     }
 
-    /// Detect network freeze bursts (`>= lag_spike_gap_ms` silence followed by queued catch-up packets)
-    /// and grant a short timer/simulation settle window.
+    /// Detect real network freeze bursts (`>= lag_spike_gap_ms` with NEITHER movement NOR
+    /// `CLIENT_TICK_END` packets) and grant a short timer/simulation settle window.
+    ///
+    /// In Minecraft 1.21.2+ (`26.4.1`), idle clients still send `CLIENT_TICK_END` every 50ms
+    /// while sending position packets only every 20 ticks (1000ms), so tracking
+    /// `last_client_tick_ms` prevents idle pauses from granting false lag-spike immunity.
     pub fn record_move_timing(&mut self, lag_spike_gap_ms: u64, grace_ticks: i32) {
         let now = now_millis();
-        if self.last_move_packet_ms != 0
+        if self.last_client_tick_ms != 0
             && lag_spike_gap_ms > 0
-            && now.saturating_sub(self.last_move_packet_ms) >= lag_spike_gap_ms
+            && now.saturating_sub(self.last_client_tick_ms) >= lag_spike_gap_ms
         {
             self.lag_spike_grace_ticks = self.lag_spike_grace_ticks.max(grace_ticks);
             self.checks.timer.on_lag_spike_recover();
         }
         self.last_move_packet_ms = now;
+        self.last_client_tick_ms = now;
+    }
+
+    /// Update client tick liveness on `CLIENT_TICK_END` so standing still does not
+    /// trigger `lag_spike_gap_ms` when the player starts moving again.
+    pub fn record_client_tick_end(&mut self, lag_spike_gap_ms: u64, grace_ticks: i32) {
+        let now = now_millis();
+        if self.last_client_tick_ms != 0
+            && lag_spike_gap_ms > 0
+            && now.saturating_sub(self.last_client_tick_ms) >= lag_spike_gap_ms
+        {
+            self.lag_spike_grace_ticks = self.lag_spike_grace_ticks.max(grace_ticks);
+            self.checks.timer.on_lag_spike_recover();
+        }
+        self.last_client_tick_ms = now;
     }
 
     pub const fn tick_grace_windows(&mut self) {
@@ -605,8 +634,8 @@ impl GrimPlayer {
                     }
                     self.entities.self_entity.is_dead = false;
                     self.checks.badpackets.on_respawn();
+                    self.tx.mark_respawn_now();
                 }
-                self.tx.mark_respawn_now();
                 self.checks.timer.reset_for_teleport();
                 self.checks.badpackets.on_world_change();
             }
@@ -792,10 +821,7 @@ impl GrimPlayer {
         if flags.is_empty() {
             return;
         }
-        // Join / respawn grace: ignore false flags while chunks, teleports, and first pong settle.
-        if self.in_join_or_respawn_grace(flag_cfg) {
-            return;
-        }
+        let in_join_grace = self.in_join_or_respawn_grace(flag_cfg);
 
         let now_ms = now_millis();
         let expire_ms = flag_cfg.global.vl_expire_seconds.saturating_mul(1_000);
@@ -815,9 +841,10 @@ impl GrimPlayer {
             if !rule.enabled {
                 continue;
             }
-            // During in-flight teleports, post-teleport settle, or lag-spike packet bursts,
-            // drop ping-sensitive flags so lagging players never spiral into rubberband/ban loops.
-            if rule.ping_sensitive && (inflight_tp || post_tp || in_spike) {
+            // During join/respawn settle, in-flight teleports, post-teleport settle, or real
+            // lag-spike bursts, drop ping-sensitive flags so lagging players never spiral into
+            // rubberband/ban loops. Blatant non-ping exploits (Crash, BadPacketsI/D) still flag!
+            if rule.ping_sensitive && (in_join_grace || inflight_tp || post_tp || in_spike) {
                 continue;
             }
 

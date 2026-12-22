@@ -56,8 +56,8 @@ jobs:
       - name: Cargo clippy (grimac-core)
         run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --all-targets
 
-      - name: Cargo test (grimac-core)
-        run: cargo test --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --no-fail-fast
+      - name: Cargo test (grimac-core: unit + outbound + dual legit/cheat E2E)
+        run: cargo test --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --no-fail-fast -- --nocapture
 
   build-wasm:
     name: Build WASM Component (wasm32-wasip3)
@@ -111,11 +111,16 @@ jobs:
           if-no-files-found: error
 
   smoke-test:
-    name: Headless PumpkinMC WASM Load/Unload Smoke Test
+    name: Live Headless PumpkinMC WASM E2E (Commands + Legit + Cheat Bot)
     needs: [core-tests, build-wasm]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      - name: Checkout grimac-pumpkin (for live E2E bot script)
+        uses: actions/checkout@v4
+        with:
+          path: grimac-pumpkin
+
       - name: Checkout PumpkinMC (pinned commit)
         run: |
           mkdir -p Pumpkin
@@ -148,8 +153,8 @@ jobs:
           name: grimac_pumpkin-wasm32-wasip3
           path: smoke-run/plugins
 
-      - name: Boot PumpkinMC, verify WASM load, commands, and clean unload
-        timeout-minutes: 6
+      - name: Boot PumpkinMC & run Live TCP E2E (OP commands + Legit bot + Cheat bot)
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           cd smoke-run
@@ -182,93 +187,4 @@ jobs:
           EOF
 
           ls -lh plugins/grimac_pumpkin.wasm
-          python3 -u - <<'PY'
-          import os, subprocess, sys, time
-
-          log_path = "server.log"
-          with open(log_path, "wb") as log_out:
-              proc = subprocess.Popen(
-                  ["../Pumpkin/target/debug/pumpkin"],
-                  stdin=subprocess.PIPE,
-                  stdout=log_out,
-                  stderr=subprocess.STDOUT,
-              )
-
-              def read_log():
-                  with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                      return f.read()
-
-              def shutdown():
-                  try:
-                      if proc.stdin and not proc.stdin.closed:
-                          proc.stdin.write(b"stop\n")
-                          proc.stdin.flush()
-                          proc.stdin.close()
-                  except Exception:
-                      pass
-                  try:
-                      return proc.wait(timeout=20)
-                  except subprocess.TimeoutExpired:
-                      print("Server did not exit after 'stop'; sending SIGTERM", flush=True)
-                      proc.terminate()
-                      try:
-                          return proc.wait(timeout=5)
-                      except subprocess.TimeoutExpired:
-                          print("Server ignored SIGTERM; sending SIGKILL", flush=True)
-                          proc.kill()
-                          return proc.wait(timeout=5)
-
-              deadline = time.time() + 120.0
-              printed_len = 0
-              ready = False
-              while time.time() < deadline:
-                  text = read_log()
-                  if len(text) > printed_len:
-                      sys.stdout.write(text[printed_len:])
-                      sys.stdout.flush()
-                      printed_len = len(text)
-                  if proc.poll() is not None:
-                      print(f"Server exited prematurely with code {proc.returncode}", flush=True)
-                      sys.exit(1)
-                  if "GrimAC-Pumpkin WASM loaded" in text and "Server is now running" in text:
-                      ready = True
-                      break
-                  time.sleep(1.0)
-
-              if not ready:
-                  print("Timed out waiting for server startup and WASM plugin load!", flush=True)
-                  rc = shutdown()
-                  text = read_log()
-                  if len(text) > printed_len:
-                      sys.stdout.write(text[printed_len:])
-                      sys.stdout.flush()
-                  print(f"Final return code after timeout shutdown: {rc}", flush=True)
-                  sys.exit(1)
-
-              for cmd in (b"grim version\n", b"grim perf\n", b"grim dump\n", b"grim flags Simulation\n"):
-                  proc.stdin.write(cmd)
-                  proc.stdin.flush()
-              time.sleep(2.0)
-
-              rc = shutdown()
-              text = read_log()
-              if len(text) > printed_len:
-                  sys.stdout.write(text[printed_len:])
-                  sys.stdout.flush()
-
-          print("=== assertions ===", flush=True)
-          assert "GrimAC-Pumpkin WASM loaded" in text, "Missing WASM loaded log"
-          assert "GrimAC-Pumpkin WASM unloaded" in text, "Missing WASM unloaded log"
-          assert "All plugins unloaded successfully" in text, "Missing host unload confirmation"
-          assert "GrimAC-Pumpkin WASM v" in text, "Missing grim version output"
-          assert "Perf: version=" in text, "Missing grim perf output"
-          assert "Dump:" in text, "Missing grim dump output"
-          assert "Flag Simulation" in text, "Missing grim flags output"
-          assert "wasm32-wasip3" in text, "Missing wasm runtime marker in dump"
-          assert os.path.isfile("plugins/data/grimac-pumpkin/config.toml"), "Missing generated config.toml"
-          assert os.path.isfile("plugins/data/grimac-pumpkin/flags.toml"), "Missing generated flags.toml"
-          if rc == 0:
-              print(f"Smoke test PASSED (clean exit code {rc}).", flush=True)
-          else:
-              print(f"Smoke test PASSED plugin lifecycle assertions (load, commands, unload, config.toml); upstream PumpkinMC hung during post-unload 'Starting save.' (rc={rc}).", flush=True)
-          PY
+          python3 -u ../grimac-pumpkin/tests/e2e_live_bot.py

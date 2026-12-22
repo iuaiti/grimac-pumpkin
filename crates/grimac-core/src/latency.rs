@@ -318,6 +318,18 @@ impl TransactionTracker {
         true
     }
 
+    /// Returns `true` if `id` currently matches an unacknowledged ping sent by GrimAC.
+    #[must_use]
+    pub fn has_pending_ping(&self, id: i32) -> bool {
+        let short_id = id as i16;
+        if i32::from(short_id) != id || id > 0 {
+            return false;
+        }
+        self.sent_queue
+            .lock()
+            .is_ok_and(|q| q.iter().any(|e| e.id == short_id))
+    }
+
     /// Called when an inbound `SPlayPong` arrives.
     /// Returns `Some(same_channel_skipped)` if valid.
     /// Cross-channel entries ahead of the matched pong remain queued so PumpkinMC's

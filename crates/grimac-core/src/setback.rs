@@ -349,6 +349,7 @@ impl SetbackTeleportUtil {
     pub fn on_prediction_complete(
         &mut self,
         has_setback_in_data: bool,
+        clean_tick: bool,
         after_tick_pos: Vec3d,
         after_tick_vel: Vec3d,
     ) {
@@ -360,10 +361,11 @@ impl SetbackTeleportUtil {
                 pos: after_tick_pos,
                 vector: after_tick_vel,
             });
-        } else if self
-            .required_setback
-            .as_ref()
-            .is_none_or(|r| r.is_complete)
+        } else if clean_tick
+            && self
+                .required_setback
+                .as_ref()
+                .is_none_or(|r| r.is_complete)
         {
             if self.cheat_vehicle_interpolation_delay > 0 {
                 self.cheat_vehicle_interpolation_delay -= 1;
