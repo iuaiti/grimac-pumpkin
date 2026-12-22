@@ -550,16 +550,33 @@ def run_e2e():
                 print(f"[E2E] OP `/{cmd}` -> {reply}", flush=True)
                 if cmd == "grim debug LegitOp":
                     # Verify real PumpkinMC 26.4.1 chunks were decoded into GrimAC CompensatedWorld!
-                    assert "chunks=0 " not in reply, (
+                    assert "chunks=0(" not in reply and "chunks=0 " not in reply, (
                         f"GrimAC failed to decode real PumpkinMC 26.4.1 chunks! reply={reply}"
                     )
+
+            # Place a real stone block directly beneath LegitOp so random worldgen seeds
+            # (e.g. spawning over ocean water at y=63 or tall grass) still give solid ground!
+            bx, by, bz = math.floor(legit.x), math.floor(legit.y), math.floor(legit.z)
+            legit.send_command(f"setblock {bx} {by - 1} {bz} stone")
+            legit.send_command(f"setblock {bx} {by} {bz} air")
+            legit.send_command(f"setblock {bx} {by + 1} {bz} air")
 
             # Wait 4.25s real wall-clock time past 3.5s default join grace at exact 20 TPS
             legit_tp_before = len(legit.teleports)
             legit.chat_messages.clear()
             pace_ticks([legit], 85, 0.05, lambda _i: legit.send_tick_end())
 
-            # Legit standing + looking around (varying yaw each tick) at exact 20 TPS
+            # Confirm LegitOp's stone block & spawn chunk are synced in GrimAC CompensatedWorld
+            legit.chat_messages.clear()
+            legit.send_command("grim debug LegitOp")
+            post_dbg = legit.wait_for_chat("Debug LegitOp:", timeout=5.0)
+            print(f"[E2E] Post-warmup LegitOp -> {post_dbg}", flush=True)
+            assert "here=true" in post_dbg and "below=stone" in post_dbg, (
+                f"Expected LegitOp standing on decoded stone block! reply={post_dbg}"
+            )
+            legit.chat_messages.clear()
+
+            # Legit standing on stone + looking around (varying yaw each tick) at exact 20 TPS
             def legit_look_tick(tick: int):
                 legit.send_rot(float((tick + 1) * 7), 0.0, True)
                 legit.send_tick_end()
@@ -568,7 +585,7 @@ def run_e2e():
 
             assert legit.disconnected_reason is None, f"LegitOp disconnected: {legit.disconnected_reason}"
             assert len(legit.teleports) == legit_tp_before, (
-                f"LegitOp suffered false setback/rubberband! teleports={legit.teleports}"
+                f"LegitOp suffered false setback/rubberband! teleports={legit.teleports} chat={legit.chat_messages}"
             )
             assert not any("LegitOp failed" in m for m in legit.chat_messages), (
                 f"LegitOp falsely flagged! chat={legit.chat_messages}"
@@ -612,7 +629,7 @@ def run_e2e():
             legit.send_command("grim debug CheaterBot")
             cheat_dbg = legit.wait_for_chat("Debug CheaterBot:", timeout=5.0)
             print(f"[E2E] OP `/grim debug CheaterBot` -> {cheat_dbg}", flush=True)
-            assert "chunks=0 " not in cheat_dbg, (
+            assert "chunks=0(" not in cheat_dbg and "here=true" in cheat_dbg, (
                 f"GrimAC failed to decode CheaterBot spawn chunk! reply={cheat_dbg}"
             )
 

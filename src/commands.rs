@@ -343,8 +343,13 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                         .and_then(|n| rt.find_player_by_name(n))
                         .or_else(|| self_id.and_then(|id| rt.players.get(&id)));
                     if let Some(gp) = gp {
+                        let bx = gp.physics.x.floor() as i32;
+                        let by = (gp.physics.y - 0.01).floor() as i32;
+                        let bz = gp.physics.z.floor() as i32;
+                        let chunk_here = gp.world.is_chunk_loaded(bx >> 4, bz >> 4);
+                        let below_name = gp.world.get_block(bx, by, bz).name;
                         format!(
-                            "{prefix} Debug {}: pos=({:.3},{:.3},{:.3}) vel=({:.3},{:.3},{:.3}) ground={} ping={}ms(smooth={}ms,jitter={}ms) tx={}/{} chunks={} ver={:?} via={:?} brand={} tick={} global_vl={} checks={}",
+                            "{prefix} Debug {}: pos=({:.3},{:.3},{:.3}) vel=({:.3},{:.3},{:.3}) ground={} ping={}ms(smooth={}ms,jitter={}ms) tx={}/{} chunks={}(here={},below={}) ver={:?} via={:?} brand={} tick={} global_vl={} checks={}",
                             gp.name,
                             gp.physics.x,
                             gp.physics.y,
@@ -359,6 +364,8 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                             gp.tx.last_received_id(),
                             gp.tx.last_sent_id(),
                             gp.world.chunks.len(),
+                            chunk_here,
+                            below_name,
                             gp.client_version,
                             gp.via_order,
                             gp.brand,
