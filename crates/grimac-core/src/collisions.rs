@@ -565,13 +565,24 @@ impl Collisions {
                     if block.name == "icicle" && client_version < JavaMinecraftVersion::V_26_4 {
                         // GrimAC `CollisionData.java:991-993`: pre-26.4 clients receive `icicle` as
                         // `pointed_dripstone` with its `±0.125` XZ coordinate offset.
-                        let offset = Block::POINTED_DRIPSTONE.shape_offset_delta(&pos);
+                        let (off_x, off_z) = match (
+                            Block::POINTED_DRIPSTONE.default_state.get_block_collision_shapes().next(),
+                            Block::POINTED_DRIPSTONE
+                                .default_state
+                                .get_block_collision_shapes_at(&pos)
+                                .next(),
+                        ) {
+                            (Some(base), Some(shifted)) => (
+                                shifted.min.x - base.min.x - 0.125,
+                                shifted.min.z - base.min.z - 0.125,
+                            ),
+                            _ => (0.0, 0.0),
+                        };
                         for shape in st.get_block_collision_shapes() {
-                            let shifted = shape.shift(offset);
-                            let b = Aabb::from_pumpkin(shifted).offset(
-                                f64::from(x),
+                            let b = Aabb::from_pumpkin(shape).offset(
+                                f64::from(x) + off_x,
                                 f64::from(y),
-                                f64::from(z),
+                                f64::from(z) + off_z,
                             );
                             if only_check_collide {
                                 if b.is_collided(wanted) {

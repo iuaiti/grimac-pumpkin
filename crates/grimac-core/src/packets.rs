@@ -1772,7 +1772,7 @@ fn tick_player_world_in_vehicle(gp: &mut GrimPlayer) {
         if client_controlled {
             return;
         }
-        gp.world.tick_piston_area();
+        let _ = gp.world.tick_pistons_and_shulkers(gp.physics.bounding_box);
         gp.entities.tick_interpolations(false, gp.tx.last_received_id());
         gp.entities.tick_dashables();
         gp.vehicle_data.last_dummy = true;
@@ -1784,8 +1784,7 @@ fn tick_player_world_in_vehicle(gp: &mut GrimPlayer) {
         if let Some(ref kb) = gp.checks.velocity.likely_kb {
             gp.physics.client_velocity = kb.vector;
         }
-        gp.checks.velocity.kb_exempt = true;
-        gp.checks.velocity.exp_exempt = true;
+        gp.checks.velocity.force_exempt();
 
         gp.physics.last_x = gp.physics.x;
         gp.physics.last_y = gp.physics.y;
