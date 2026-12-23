@@ -196,7 +196,15 @@ fn dynamic_scaffolding_chorus_and_fence_gate_collisions() {
     assert!(!boxes.is_empty());
     assert!((boxes[0].max_y - (10.0 + 2.0 / 16.0)).abs() < 1e-6);
 
-    // Sneaking removes scaffolding collision
+    // Overhanging scaffolding (`bottom=true, distance=1`) keeps its bottom 2px slab EVEN WHEN SNEAKING
+    // (verbatim GrimAC `CollisionData.java:334-336`), while supported scaffolding (`bottom=false, distance=0`)
+    // becomes empty when sneaking.
+    boxes.clear();
+    let _ = Collisions::get_collision_boxes(&world, query, 1.5, 11.5, 1.5, true, false, 0.0, false, false, &mut boxes);
+    assert_eq!(boxes.len(), 1);
+    assert!((boxes[0].max_y - (10.0 + 2.0 / 16.0)).abs() < 1e-6);
+
+    let _ = world.update_block(1, 10, 1, s0, pos);
     boxes.clear();
     let _ = Collisions::get_collision_boxes(&world, query, 1.5, 11.5, 1.5, true, false, 0.0, false, false, &mut boxes);
     assert!(boxes.is_empty());

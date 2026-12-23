@@ -988,8 +988,9 @@ fn cheat_speed_highjump_phase_groundspoof_noslow_timer_all_detected() {
             gp.setback.post_teleport_grace_ticks = 0;
         }
 
-        // Send non-position ground=true packets in midair => NoFall must flag!
+        // Send non-position ground=true packets in midair => force-resync + NoFall must flag!
         let mut saw_nofall = false;
+        let mut saw_resync = false;
         for _ in 0..5 {
             let pkt = SSetPlayerGround {
                 on_ground: true,
@@ -997,10 +998,30 @@ fn cheat_speed_highjump_phase_groundspoof_noslow_timer_all_detected() {
             };
             let (_, fx) = h.send_inbound_raw(serverbound::play::MOVE_PLAYER_STATUS_ONLY.0, &enc(&pkt, V2641));
             let _ = h.send_tick_end();
-            if fx.iter().any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("NoFall"))) {
-                saw_nofall = true;
+            for e in &fx {
+                if matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("NoFall")) {
+                    saw_nofall = true;
+                }
+                if let SideEffect::SendRawPacket {
+                    packet_id: 74,
+                    payload,
+                    ..
+                } = e
+                    && let Some((tp_id, pos)) = decode_setback_pos(payload)
+                {
+                    saw_resync = true;
+                    // Real client confirms the force-resync teleport (`CheckManagerListener.java:838`)
+                    // and then continues spoofing on_ground=true in midair.
+                    h.ack_all_pings();
+                    let _ = h.confirm_teleport(tp_id, pos.x, pos.y, pos.z, 0.0, 0.0);
+                    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                        gp.setback.post_teleport_grace_ticks = 0;
+                        gp.last_snap_setback_ms = 0;
+                    }
+                }
             }
         }
+        assert!(saw_resync, "Spoofing on_ground=true in midair must trigger force-resync");
         assert!(saw_nofall, "Spoofing on_ground=true in midair must flag NoFall");
     }
 
@@ -3317,7 +3338,11 @@ fn parity_1_swimming_water_still_pool_shallow_jump_dolphins_grace_and_surface() 
             }
             z += vz;
             y += vy;
-            let (_, fx) = h.send_pos_rot(8.5, y, z, 0.0, 0.0, false);
+            let (_, fx) = if tick == 0 {
+                h.send_pos_rot(8.5, y, z, 0.0, 0.0, false)
+            } else {
+                h.send_pos_ground(8.5, y, z, false)
+            };
             all_fx.extend(fx);
             let _ = h.send_tick_end();
             vz *= 0.96_f32 as f64; // Dolphin's Grace!
@@ -3505,21 +3530,27 @@ fn parity_2_fall_damage_blocks_bed_hay_slime_honey_cobweb_scaffolding() {
             gp.setback.post_teleport_grace_ticks = 0;
         }
         let mut cz = 12.6_f64;
-        for _ in 0..10 {
+        let mut cvz = 0.0_f64;
+        let mut stuck_active = true;
+        let ground_fric = 0.6_f32 as f64 * 0.91_f32 as f64;
+        for _ in 0..45 {
             reset_timer(&mut h);
-            // Inside cobweb: `stuckSpeedMultiplier.z = 0.25`, velocity resets to 0 after each tick
-            let in_web = cz - 0.3 < 13.0;
-            let step = if in_web {
-                (0.1_f32 as f64 * 0.98_f32 as f64) * 0.25
-            } else {
-                0.1_f32 as f64 * 0.98_f32 as f64
-            };
+            let prev_z = cz;
+            cvz += 0.1_f32 as f64 * 0.98_f32 as f64;
+            let step = if stuck_active { cvz * 0.25 } else { cvz };
             cz += step;
             let (_, fx) = h.send_pos_ground(8.5, 64.0, cz, true);
             all_fx.extend(fx);
             let _ = h.send_tick_end();
+            // Vanilla `Entity.move`: if `stuckSpeedMultiplier` was active, velocity resets to 0;
+            // then `applyEffectsFromBlocks` checks if travel `[prev_z, cz]` still overlapped cobweb at z=12..13.
+            cvz = if stuck_active { 0.0 } else { cvz * ground_fric };
+            stuck_active = (prev_z - 0.3) < 13.0 || (cz - 0.3) < 13.0;
+            if cz > 13.55 {
+                break;
+            }
         }
-        assert!(cz > 13.4, "Player must have exited cobweb cleanly (cz={cz:.3})");
+        assert!(cz > 13.5, "Player must have exited cobweb cleanly (cz={cz:.3})");
         assert_no_false_flags(&h, &all_fx, "parity_2_cobweb_enter_and_exit");
     }
 
@@ -3741,7 +3772,7 @@ fn parity_4_elytra_equip_takeoff_firework_boost_and_vine_glide() {
     for _ in 0..2 {
         reset_timer(&mut h);
         y += vy;
-        let (_, fx) = h.send_pos_rot(8.5, y, z, 0.0, 0.0, false);
+        let (_, fx) = h.send_pos_ground(8.5, y, z, false);
         all_fx.extend(fx);
         let _ = h.send_tick_end();
         vy = (vy - 0.08_f64) * (0.98_f32 as f64);
@@ -3776,7 +3807,7 @@ fn parity_4_elytra_equip_takeoff_firework_boost_and_vine_glide() {
         vz = vel.z;
         y += vy;
         z += vz;
-        let (_, fx) = h.send_pos_rot(8.5, y, z, 0.0, 0.0, false);
+        let (_, fx) = h.send_pos_ground(8.5, y, z, false);
         all_fx.extend(fx);
         let _ = h.send_tick_end();
     }
@@ -3826,7 +3857,7 @@ fn parity_4_elytra_equip_takeoff_firework_boost_and_vine_glide() {
         vz = vel.z;
         y += vy;
         z += vz;
-        let (_, fx) = h.send_pos_rot(8.5, y, z, 0.0, 0.0, false);
+        let (_, fx) = h.send_pos_ground(8.5, y, z, false);
         all_fx.extend(fx);
         let _ = h.send_tick_end();
     }
@@ -3897,7 +3928,7 @@ fn parity_5_step_up_step_down_1_block_slabs_and_fences() {
     // 5B. Step UP 0.5 blocks onto slab at z=10, then step UP 0.5 more onto stone at z=11, then step DOWN 1 block off z=12!
     let tp2 = CPlayerPosition::new(
         VarInt(51),
-        Vector3::new(8.5, 64.0, 9.65),
+        Vector3::new(8.5, 64.0, 9.4),
         Vector3::new(0.0, 0.0, 0.0),
         0.0,
         0.0,
@@ -3905,16 +3936,22 @@ fn parity_5_step_up_step_down_1_block_slabs_and_fences() {
     );
     h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp2, V2641));
     h.ack_all_pings();
-    let _ = h.confirm_teleport(51, 8.5, 64.0, 9.65, 0.0, 0.0);
+    let _ = h.confirm_teleport(51, 8.5, 64.0, 9.4, 0.0, 0.0);
     if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
         gp.setback.post_teleport_grace_ticks = 0;
     }
 
+    // Establish grounded state on stone floor before approaching the slab (vanilla cannot step up while `last_on_ground == false` and `vy == 0`).
+    reset_timer(&mut h);
+    let (_, fx0) = h.send_pos_ground(8.5, 64.0, 9.4, true);
+    all_fx.extend(fx0);
+    let _ = h.send_tick_end();
+
     let mut y = 64.0_f64;
-    z = 9.65_f64;
+    z = 9.4_f64;
     vz = 0.0_f64;
-    let mut vy = 0.0_f64;
-    for _ in 0..24 {
+    let mut vy = -0.08 * (0.98_f32 as f64);
+    for _ in 0..32 {
         reset_timer(&mut h);
         let on_g = y <= 64.0 + 1e-6
             || (z + 0.3 > 10.0 && z - 0.3 < 11.0 && (y - 64.5).abs() < 1e-5)
@@ -4033,13 +4070,34 @@ fn parity_6_corner_lag_sneak_edge_and_door_open() {
     }
 
     h.send_input(true, false, false);
-    for _ in 0..6 {
+    let trig = grimac_core::math::TrigHandler::default();
+    let rad = grimac_core::math::GrimMath::radians(-45.0_f32);
+    let s = f64::from(trig.sin(rad));
+    let c = f64::from(trig.cos(rad));
+    let accel = 0.1_f32 as f64 * 0.98_f32 as f64;
+    let ground_fric = 0.6_f32 as f64 * 0.91_f32 as f64;
+    let mut cx = 9.5_f64;
+    let mut cz = 9.5_f64;
+    let mut cvx = 0.0_f64;
+    let mut cvz = 0.0_f64;
+    for _ in 0..8 {
         reset_timer(&mut h);
-        // Moving into corner clamps position cleanly at (9.7, 64.0, 9.7)
-        let (_, fx) = h.send_pos_rot(9.7, 64.0, 9.7, -45.0, 0.0, true);
+        // Vanilla horizontal movement at yaw=-45.0: `dx = -sin(yaw)*fwd`, `dz = cos(yaw)*fwd`
+        cvx += -s * accel;
+        cvz += c * accel;
+        let next_x = (cx + cvx).min(9.7);
+        let next_z = (cz + cvz).min(9.7);
+        let hit_x = (cx + cvx) > 9.7;
+        let hit_z = (cz + cvz) > 9.7;
+        cx = next_x;
+        cz = next_z;
+        let (_, fx) = h.send_pos_ground(cx, 64.0, cz, true);
         all_fx.extend(fx);
         let _ = h.send_tick_end();
+        cvx = if hit_x { 0.0 } else { cvx * ground_fric };
+        cvz = if hit_z { 0.0 } else { cvz * ground_fric };
     }
+    assert!((cx - 9.7).abs() < 1e-6 && (cz - 9.7).abs() < 1e-6, "Must have pressed cleanly into L-corner");
 
     // 6B. Right-click closed oak door at (8, 64, 6) (`USE_ITEM_ON`) and walk through BEFORE server `BLOCK_UPDATE`!
     let tp_door = CPlayerPosition::new(
@@ -4088,9 +4146,9 @@ fn parity_6_corner_lag_sneak_edge_and_door_open() {
         .players
         .get(&h.uuid)
         .map_or(Vec3d::ZERO, |gp| Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z));
-    // Walk slightly away first
+    // Walk slightly away first (exact 1-tick vanilla walk step `0.098`, no duplicate rot)
     reset_timer(&mut h);
-    let (_, fx) = h.send_pos_rot(8.5, 64.0, 7.3, 180.0, 0.0, true);
+    let (_, fx) = h.send_pos_ground(8.5, 64.0, 7.298, true);
     all_fx.extend(fx);
     let _ = h.send_tick_end();
     h.send_outbound(clientbound::play::BLOCK_CHANGED_ACK.0, &ack_buf);
@@ -4101,7 +4159,7 @@ fn parity_6_corner_lag_sneak_edge_and_door_open() {
         .get(&h.uuid)
         .map_or(Vec3d::ZERO, |gp| Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z));
     assert!(
-        (after_pos.z - 7.3).abs() < 1e-6 && (after_pos.z - before_pos.z).abs() > 0.05,
+        (after_pos.z - 7.298).abs() < 1e-6 && (after_pos.z - before_pos.z).abs() > 0.05,
         "ConfirmPrediction on non-colliding block must NOT snap physics.z backwards! got {after_pos:?}"
     );
 
