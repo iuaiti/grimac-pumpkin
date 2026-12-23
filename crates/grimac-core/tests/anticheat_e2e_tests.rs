@@ -4372,7 +4372,12 @@ fn send_player_rot(
     ground: bool,
 ) -> (bool, Vec<SideEffect>) {
     let ver = h.inbound_wire_version();
-    let pkt = SPlayerRotation { yaw, pitch, ground };
+    let pkt = SPlayerRotation {
+        yaw,
+        pitch,
+        ground,
+        horizontal_collision: false,
+    };
     h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&pkt, ver))
 }
 
@@ -4583,7 +4588,7 @@ fn m47_happy_ghast_mount_fly_and_dismount() {
             h.rt.players
                 .get(&h.uuid)
                 .and_then(|gp| gp.entities.entity_map.get(&301))
-                .is_some_and(|e| e.kind == EntityKind::HappyGhast
+                .is_some_and(|e| e.kind == grimac_core::entities::EntityKind::HappyGhast
                     && (e.attributes.flying_speed.get() - 0.05).abs() < 1e-6
                     && (e.scaled_dimensions().0 - 4.0).abs() < 0.05),
             "HappyGhast must initialize with flying_speed=0.05 and 4x4 scaled dims"
@@ -4968,6 +4973,7 @@ fn m50_pointed_dripstone_land_jump_and_exit() {
         item_id: drip_item,
         is_block: true,
         cancelled: false,
+        replace_clicked: false,
     };
     let placed = grimac_core::block_place::predict_placement_versioned(
         &h.rt.players[&h.uuid].world,
