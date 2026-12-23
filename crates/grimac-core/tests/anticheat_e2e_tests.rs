@@ -2712,7 +2712,6 @@ fn legit_jump_attack_mobs_zero_false_flags() {
             let _ = h.send_tick_end();
             vz *= ground_fric;
         }
-        vz = 0.0;
 
         // --- Scenario B: Sprint-jump hit on Zombie + delayed-RTT sideways knockback ---
         let zombie2_id = 304;
@@ -2812,7 +2811,6 @@ fn legit_jump_attack_mobs_zero_false_flags() {
             let _ = h.send_tick_end();
             vz *= ground_fric;
         }
-        vz = 0.0;
 
         // --- Scenario C: Large Slime (size = 4, hitbox 2.08 x 2.08) hit on outer edge ---
         let slime_id = 302;
@@ -3123,7 +3121,7 @@ fn cheat_jump_reach_and_keepsprint_still_flagged() {
                 .recent_logs(1, 10)
                 .0
                 .iter()
-                .any(|r| r.check == "Simulation"));
+                .any(|r| r.check_name == "Simulation"));
         assert!(
             saw_sim,
             "PvP KeepSprint cheat (sprint-hitting Player without 0.6x slowdown) must STILL flag Simulation (sim_vl={sim_vl}); fx={fx_all:?}, logs={:?}",
