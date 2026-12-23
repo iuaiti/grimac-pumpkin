@@ -3592,13 +3592,19 @@ fn parity_2_fall_damage_blocks_bed_hay_slime_honey_cobweb_scaffolding() {
         let mut vy = 0.0_f64;
         for _ in 0..8 {
             reset_timer(&mut h);
-            let next_y = y + vy;
+            // Scaffolding is climbable: vanilla `LivingEntity.handleOnClimbable` clamps downward `vy` to `-0.15`.
+            let eff_vy = vy.max(-0.15);
+            let next_y = y + eff_vy;
             let landed = next_y <= 65.125;
             y = next_y.max(65.125);
             let (_, fx) = h.send_pos_ground(8.5, y, 8.5, landed);
             all_fx.extend(fx);
             let _ = h.send_tick_end();
-            vy = if landed { -0.08 * (0.98_f32 as f64) } else { (vy - 0.08) * (0.98_f32 as f64) };
+            vy = if landed {
+                -0.08 * (0.98_f32 as f64)
+            } else {
+                (eff_vy - 0.08) * (0.98_f32 as f64)
+            };
         }
         assert_no_false_flags(&h, &all_fx, "parity_2_scaffolding_bottom_sneak");
     }
@@ -3947,52 +3953,60 @@ fn parity_5_step_up_step_down_1_block_slabs_and_fences() {
     all_fx.extend(fx0);
     let _ = h.send_tick_end();
 
+    let floor_at = |pz: f64| -> f64 {
+        if pz + 0.3 > 11.0 && pz - 0.3 < 13.0 {
+            65.0
+        } else if pz + 0.3 > 10.0 && pz - 0.3 < 11.0 {
+            64.5
+        } else {
+            64.0
+        }
+    };
     let mut y = 64.0_f64;
     z = 9.4_f64;
     vz = 0.0_f64;
     let mut vy = -0.08 * (0.98_f32 as f64);
-    for _ in 0..32 {
+    let mut was_on_g = true;
+    let mut landed_after_ledge = false;
+    for _ in 0..40 {
         reset_timer(&mut h);
-        let on_g = y <= 64.0 + 1e-6
-            || (z + 0.3 > 10.0 && z - 0.3 < 11.0 && (y - 64.5).abs() < 1e-5)
-            || (z + 0.3 > 11.0 && z - 0.3 < 13.0 && (y - 65.0).abs() < 1e-5);
-        let accel = if on_g {
+        let accel = if was_on_g {
             0.1_f32 as f64 * 0.98_f32 as f64
         } else {
             0.02_f32 as f64 * 0.98_f32 as f64
         };
         vz += accel;
+        // Exact vanilla Y-first collision order: collide Y at current Z (coyote tick!), then Z + step-up!
+        let cur_floor = floor_at(z);
+        let hit_ground_y = (y + vy <= cur_floor) && vy < 0.0;
+        let y_after_y = if hit_ground_y { cur_floor } else { y + vy };
         let next_z = z + vz;
-        // Step up smoothly onto slab (64.5) and full block (65.0), or fall down 1 block past z=13.3!
-        let floor_y = if next_z + 0.3 > 11.0 && next_z - 0.3 < 13.0 {
-            65.0
-        } else if next_z + 0.3 > 10.0 && next_z - 0.3 < 11.0 {
-            64.5
-        } else {
-            64.0
-        };
-        let (next_y, next_g) = if y >= floor_y - 0.6 && y <= floor_y + 1e-6 && on_g {
-            (floor_y, true)
-        } else if y + vy <= floor_y {
-            (floor_y, true)
-        } else {
-            (y + vy, false)
-        };
+        let next_floor = floor_at(next_z);
+        let (next_y, next_g) =
+            if next_floor > y_after_y && (was_on_g || hit_ground_y) && next_floor - y_after_y <= 0.6
+            {
+                (next_floor, true)
+            } else {
+                (y_after_y, hit_ground_y)
+            };
         z = next_z;
         y = next_y;
         let (_, fx) = h.send_pos_ground(8.5, y, z, next_g);
         all_fx.extend(fx);
         let _ = h.send_tick_end();
-        vz *= if on_g { ground_fric } else { 0.91_f32 as f64 };
+        vz *= if was_on_g { ground_fric } else { 0.91_f32 as f64 };
         vy = if next_g {
             -0.08 * (0.98_f32 as f64)
         } else {
             (vy - 0.08) * (0.98_f32 as f64)
         };
+        was_on_g = next_g;
         if z > 13.8 && next_g && (y - 64.0).abs() < 1e-6 {
+            landed_after_ledge = true;
             break;
         }
     }
+    assert!(landed_after_ledge, "Must have stepped up slab+ledge and dropped cleanly back to y=64");
 
     // 5C. Verify `MainSupportingBlockPosFinder` finds 1.5-block-tall `oak_fence` at y=64 when standing at y=65.5!
     let fence_support = h.rt.players.get(&h.uuid).map(|gp| {
@@ -4099,10 +4113,10 @@ fn parity_6_corner_lag_sneak_edge_and_door_open() {
     }
     assert!((cx - 9.7).abs() < 1e-6 && (cz - 9.7).abs() < 1e-6, "Must have pressed cleanly into L-corner");
 
-    // 6B. Right-click closed oak door at (8, 64, 6) (`USE_ITEM_ON`) and walk through BEFORE server `BLOCK_UPDATE`!
+    // 6B. Right-click closed oak door at (8, 64, 6) (`USE_ITEM_ON`) from outside (`z=7.4`, `min_z=7.1 > 7.0`)!
     let tp_door = CPlayerPosition::new(
         VarInt(61),
-        Vector3::new(8.5, 64.0, 7.2),
+        Vector3::new(8.5, 64.0, 7.4),
         Vector3::new(0.0, 0.0, 0.0),
         180.0,
         0.0,
@@ -4110,7 +4124,7 @@ fn parity_6_corner_lag_sneak_edge_and_door_open() {
     );
     h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_door, V2641));
     h.ack_all_pings();
-    let _ = h.confirm_teleport(61, 8.5, 64.0, 7.2, 180.0, 0.0);
+    let _ = h.confirm_teleport(61, 8.5, 64.0, 7.4, 180.0, 0.0);
     if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
         gp.setback.post_teleport_grace_ticks = 0;
     }
@@ -4146,9 +4160,9 @@ fn parity_6_corner_lag_sneak_edge_and_door_open() {
         .players
         .get(&h.uuid)
         .map_or(Vec3d::ZERO, |gp| Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z));
-    // Walk slightly away first (exact 1-tick vanilla walk step `0.098`, no duplicate rot)
+    // Walk slightly away first (`z=7.498`, `min_z=7.198 > 7.0`, NOT intersecting door at `z=6..7`)
     reset_timer(&mut h);
-    let (_, fx) = h.send_pos_ground(8.5, 64.0, 7.298, true);
+    let (_, fx) = h.send_pos_ground(8.5, 64.0, 7.498, true);
     all_fx.extend(fx);
     let _ = h.send_tick_end();
     h.send_outbound(clientbound::play::BLOCK_CHANGED_ACK.0, &ack_buf);
@@ -4159,7 +4173,7 @@ fn parity_6_corner_lag_sneak_edge_and_door_open() {
         .get(&h.uuid)
         .map_or(Vec3d::ZERO, |gp| Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z));
     assert!(
-        (after_pos.z - 7.298).abs() < 1e-6 && (after_pos.z - before_pos.z).abs() > 0.05,
+        (after_pos.z - 7.498).abs() < 1e-6 && (after_pos.z - before_pos.z).abs() > 0.05,
         "ConfirmPrediction on non-colliding block must NOT snap physics.z backwards! got {after_pos:?}"
     );
 
