@@ -24,14 +24,15 @@ use grimac_core::protocol_compat::{
     remap_entity_type_to_host, remap_item_to_host, remap_sb_from_host, remap_sb_to_host,
 };
 use grimac_core::{GrimRuntime, SideEffect};
-use pumpkin_data::Block;
 use pumpkin_data::attributes::Attributes;
+use pumpkin_data::block_properties::Facing;
 use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::enchantment::Enchantment;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::packet::{clientbound, serverbound};
+use pumpkin_data::{Block, BlockStateId, Property};
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
 use pumpkin_protocol::java::client::play::{
     CPlayerAbilities, CPlayerPosition, CSpawnEntity,
@@ -39,7 +40,7 @@ use pumpkin_protocol::java::client::play::{
 use pumpkin_protocol::java::server::play::{
     Action as PlayerCmdAction, SAttack, SConfirmTeleport, SInteract, SPlayPong, SPlayerAbilities,
     SPlayerAction, SPlayerCommand, SPlayerInput, SPlayerPosition, SPlayerPositionRotation,
-    SSetPlayerGround, SSwingArm, SUseItem,
+    SPlayerRotation, SSetPlayerGround, SSwingArm, SUseItem,
 };
 use pumpkin_protocol::ser::{NetworkReadExt, NetworkWriteExt};
 use pumpkin_protocol::{ClientPacket, VarInt};
@@ -1821,4 +1822,635 @@ fn all_9_pumpkinvia_versions_viabeforegrim_item_and_component_o2n() {
             "NoSlow cheat with ViaBeforeGrim remapped Bow must flag on {ver:?}"
         );
     }
+}
+
+fn encode_block_update_host(pos: BlockPos, state_id: BlockStateId) -> Vec<u8> {
+    let mut buf = Vec::new();
+    assert!(buf.write_block_pos(&pos, &V2641).is_ok());
+    assert!(buf.write_var_int(&VarInt(i32::from(state_id.as_u16()))).is_ok());
+    buf
+}
+
+fn encode_movement_speed_attr(
+    entity_id: i32,
+    with_sprinting: bool,
+    wire_ver: JavaMinecraftVersion,
+) -> Vec<u8> {
+    let host_attr = i32::from(Attributes::MOVEMENT_SPEED.id);
+    let raw_attr = if wire_ver >= JavaMinecraftVersion::V_26_4 {
+        host_attr
+    } else {
+        (0..40)
+            .find(|&raw| remap_attribute_to_host(wire_ver, raw) == host_attr)
+            .unwrap_or(host_attr)
+    };
+    let mut buf = Vec::new();
+    assert!(buf.write_var_int(&VarInt(entity_id)).is_ok());
+    assert!(buf.write_var_int(&VarInt(1)).is_ok());
+    assert!(buf.write_var_int(&VarInt(raw_attr)).is_ok());
+    assert!(buf.write_f64_be(0.1).is_ok());
+    if with_sprinting {
+        assert!(buf.write_var_int(&VarInt(1)).is_ok());
+        assert!(buf.write_string("minecraft:sprinting").is_ok());
+        assert!(buf.write_f64_be(0.300_000_011_920_928_96).is_ok());
+        assert!(buf.write_u8(2).is_ok()); // MultiplyTotal
+    } else {
+        assert!(buf.write_var_int(&VarInt(0)).is_ok());
+    }
+    buf
+}
+
+fn encode_self_sprinting_metadata(entity_id: i32, sprinting: bool) -> Vec<u8> {
+    let mut buf = Vec::new();
+    assert!(buf.write_var_int(&VarInt(entity_id)).is_ok());
+    assert!(buf.write_u8(0).is_ok()); // shared flags index 0
+    assert!(buf.write_var_int(&VarInt(0)).is_ok()); // MetaDataType::BYTE
+    assert!(buf.write_u8(if sprinting { 1 << 3 } else { 0 }).is_ok());
+    assert!(buf.write_u8(0xFF).is_ok());
+    buf
+}
+
+// ============================================================================
+// TEST 12: LEGIT Ladder Climbing (enter, 20-tick climb, pause/sneak/rotate,
+//          open trapdoor above ladder, controlled descent) has 0 false flags,
+//          while FastClimb cheat (+0.35/tick) STILL flags Simulation!
+// ============================================================================
+#[test]
+fn legit_ladder_and_trapdoor_climbing_zero_false_flags_and_fastclimb_caught() {
+    let ladder_north = Block::LADDER
+        .with_property(Block::LADDER.default_state.id, Property::Facing(Facing::North))
+        .unwrap_or(Block::LADDER.default_state.id);
+    let trapdoor_north_open = Block::OAK_TRAPDOOR
+        .with_property(
+            Block::OAK_TRAPDOOR.default_state.id,
+            Property::Facing(Facing::North),
+        )
+        .and_then(|s| Block::OAK_TRAPDOOR.with_property(s, Property::Open(true)))
+        .unwrap_or(Block::OAK_TRAPDOOR.default_state.id);
+    let stone = Block::STONE.default_state.id;
+
+    for (ver, order) in [
+        (V2641, ViaOrder::Native),
+        (V12111, ViaOrder::GrimBeforeVia),
+        (V1214, ViaOrder::GrimBeforeVia),
+    ] {
+        let mut h = SessionHarness::new(
+            &format!("legit_ladder_{ver:?}"),
+            "LadderBot",
+            ver,
+            order,
+            true,
+            None,
+            |_| {},
+        );
+
+        // Build solid support wall at (8, 64..=69, 10), ladders facing North at (8, 64..=67, 9),
+        // and an open oak trapdoor facing North at (8, 68, 9) directly above the top ladder.
+        for by in 64..=69 {
+            h.send_outbound(
+                clientbound::play::BLOCK_UPDATE.0,
+                &encode_block_update_host(BlockPos::new(8, by, 10), stone),
+            );
+        }
+        for by in 64..=67 {
+            h.send_outbound(
+                clientbound::play::BLOCK_UPDATE.0,
+                &encode_block_update_host(BlockPos::new(8, by, 9), ladder_north),
+            );
+        }
+        h.send_outbound(
+            clientbound::play::BLOCK_UPDATE.0,
+            &encode_block_update_host(BlockPos::new(8, 68, 9), trapdoor_north_open),
+        );
+        h.ack_all_pings();
+
+        let x = 8.5_f64;
+        let mut y = 64.0_f64;
+        let mut z = 8.5_f64;
+        let mut vz = 0.0_f64;
+        let mut all_fx = Vec::new();
+        let climb_dy = (0.2_f64 - 0.08_f64) * (0.98_f32 as f64); // 0.1176 vanilla climb speed
+
+        // Phase A: Walk forward (+Z) from z=8.5 until colliding cleanly against the ladder wall face
+        h.send_input(true, false, false);
+        let max_z = 9.8125_f64 - 0.3_f64;
+        for tick in 0..8 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            vz += 0.1_f64 * 0.98_f32 as f64;
+            if z >= 9.0 {
+                // Inside ladder block: vanilla `handleOnClimbable` clamps horizontal velocity to 0.15
+                vz = vz.min(0.15_f32 as f64);
+            }
+            let next_z = z + vz;
+            if next_z >= max_z {
+                z = max_z;
+                vz = 0.0;
+            } else {
+                z = next_z;
+                vz *= 0.6_f32 as f64 * 0.91_f32 as f64;
+            }
+            let (_, fx) = if tick == 0 {
+                h.send_pos_rot(x, y, z, 0.0, 0.0, true)
+            } else {
+                h.send_pos_ground(x, y, z, true)
+            };
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            if (z - max_z).abs() < 1e-9 {
+                break;
+            }
+        }
+        assert!(
+            (z - max_z).abs() < 1e-9,
+            "Player must have walked cleanly up to the ladder face (z={z})"
+        );
+
+        // Phase B: Climb UP continuously for 20 consecutive ticks at vanilla +0.1176/tick
+        // (regression test: previously every 2nd tick wiped last_was_climbing and flagged Simulation!)
+        h.send_input(true, true, false);
+        for _ in 0..20 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            y += climb_dy;
+            let (_, fx) = h.send_pos_ground(x, y, z, false);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+        }
+
+        // Phase C: Pause mid-ladder holding Sneak (silent CLIENT_TICK_END ticks + head rotation + heartbeat)
+        let ver_in = h.inbound_wire_version();
+        let sneak_pkt = SPlayerInput {
+            input: (1 << 5) as i8, // SNEAK
+        };
+        let _ = h.send_inbound_raw(serverbound::play::PLAYER_INPUT.0, &enc(&sneak_pkt, ver_in));
+        for _ in 0..8 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            let (_, fx) = h.send_tick_end();
+            all_fx.extend(fx);
+        }
+        // Look around while sneaking on the ladder (`MOVE_PLAYER_ROT`)
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.checks.timer.reset_for_teleport();
+        }
+        let rot_pkt = SPlayerRotation {
+            yaw: 25.0,
+            pitch: -15.0,
+            ground: false,
+            horizontal_collision: false,
+        };
+        let (_, fx_rot) =
+            h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&rot_pkt, ver_in));
+        all_fx.extend(fx_rot);
+        let _ = h.send_tick_end();
+        // Heartbeat position packet at the exact same position while sneaking on the ladder
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.checks.timer.reset_for_teleport();
+        }
+        let (_, fx_hb) = h.send_pos_ground(x, y, z, false);
+        all_fx.extend(fx_hb);
+        let _ = h.send_tick_end();
+
+        // Phase D: Release Sneak and resume climbing UP through the open oak trapdoor at y = 68!
+        h.send_input(true, true, false);
+        while y < 68.55 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            y += climb_dy;
+            let (_, fx) = h.send_pos_ground(x, y, z, false);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+        }
+        assert!(
+            y >= 68.55,
+            "Player must have climbed cleanly through open trapdoor above ladder (y={y})"
+        );
+
+        // Phase E: Release keys and slide DOWN the ladder at vanilla terminal descent (-0.15/tick)
+        h.send_input(false, false, false);
+        let mut vy = climb_dy;
+        for _ in 0..14 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            let step_y = vy.max(-(0.15_f32 as f64));
+            y += step_y;
+            let (_, fx) = h.send_pos_ground(x, y, z, false);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vy = (step_y - 0.08_f64) * (0.98_f32 as f64);
+        }
+
+        assert_eq!(
+            h.rt.datastore.total_count(),
+            0,
+            "Legit ladder + open-trapdoor climbing must have 0 flags on {ver:?}, logs={:?}, fx={all_fx:?}",
+            h.rt.datastore.recent_logs(1, 20).0
+        );
+        assert!(
+            !all_fx.iter().any(|e| matches!(
+                e,
+                SideEffect::BroadcastAlert { .. }
+                    | SideEffect::WarnPlayer { .. }
+                    | SideEffect::Kick { .. }
+                    | SideEffect::Ban { .. }
+                    | SideEffect::SendRawPacket { packet_id: 74, .. }
+            )),
+            "Legit ladder climbing must never alert, setback, or punish on {ver:?}: {all_fx:?}"
+        );
+
+        // Phase F (Negative test): FastClimb cheat (+0.35/tick) on the same ladder MUST still flag!
+        h.send_input(true, true, false);
+        let mut saw_sim_alert = false;
+        let mut saw_setback = false;
+        for _ in 0..8 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            y += 0.35;
+            let (_, fx) = h.send_pos_ground(x, y, z, false);
+            let _ = h.send_tick_end();
+            for e in fx {
+                match e {
+                    SideEffect::BroadcastAlert { ref message, .. }
+                        if message.contains("Simulation") =>
+                    {
+                        saw_sim_alert = true;
+                    }
+                    SideEffect::SendRawPacket { packet_id: 74, .. } => {
+                        saw_setback = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_sim_alert && saw_setback,
+            "FastClimb cheat (+0.35/tick) on ladder must STILL trigger Simulation alert + setback on {ver:?}"
+        );
+    }
+}
+
+// ============================================================================
+// TEST 13: LEGIT Run -> Stand Still Repeatedly (with PumpkinMC MC-69459
+//          delayed UPDATE_ATTRIBUTES & SET_ENTITY_DATA, silent CLIENT_TICK_END,
+//          20-tick heartbeats, braking into <0.0002 skipped tick, mouse turns,
+//          ledge step-off after ROT, and sprint-jump after pause) = 0 false flags!
+// ============================================================================
+#[test]
+fn legit_run_then_stand_still_repeatedly_zero_false_flags() {
+    for (ver, order) in [
+        (V2641, ViaOrder::Native),
+        (V12111, ViaOrder::GrimBeforeVia),
+        (V12111, ViaOrder::ViaBeforeGrim),
+        (V1214, ViaOrder::GrimBeforeVia),
+    ] {
+        let mut h = SessionHarness::new(
+            &format!("legit_run_stop_{ver:?}_{order:?}"),
+            "RunStopBot",
+            ver,
+            order,
+            true,
+            None,
+            |_| {},
+        );
+        let out_ver = h.outbound_wire_version();
+        let in_ver = h.inbound_wire_version();
+        // Load extra chunks along +Z so multi-cycle sprinting stays on solid loaded stone floor
+        for cz in 1..=3 {
+            let chunk = encode_flat_chunk_packet(0, cz, None, out_ver);
+            h.send_outbound(clientbound::play::LEVEL_CHUNK_WITH_LIGHT.0, &chunk);
+        }
+        h.ack_all_pings();
+
+        let x = 8.5_f64;
+        let mut y = 64.0_f64;
+        let mut z = 8.5_f64;
+        let mut vz = 0.0_f64;
+        let mut all_fx = Vec::new();
+        let ground_fric = 0.6_f32 as f64 * 0.91_f32 as f64; // 0.546
+
+        // 5 cycles of sprint -> stop -> decelerate -> stand still (1, 5, 19, 25, 45 idle ticks)
+        // interleaved with realistic PumpkinMC outbound SET_ENTITY_DATA + UPDATE_ATTRIBUTES
+        let idle_counts = [1_usize, 5, 19, 25, 45];
+        for (cycle, &idle_ticks) in idle_counts.iter().enumerate() {
+            // Start sprinting!
+            h.set_sprinting(true);
+            h.send_input(true, false, true);
+            // Server emits SET_ENTITY_DATA(sprinting=true) + UPDATE_ATTRIBUTES([minecraft:sprinting])
+            h.send_outbound(
+                clientbound::play::SET_ENTITY_DATA.0,
+                &encode_self_sprinting_metadata(100, true),
+            );
+            h.send_outbound(
+                clientbound::play::UPDATE_ATTRIBUTES.0,
+                &encode_movement_speed_attr(100, true, out_ver),
+            );
+            if cycle % 2 == 0 {
+                // Low-ping case: client acks before moving
+                h.ack_all_pings();
+            }
+
+            for tick in 0..8 {
+                if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                    gp.checks.timer.reset_for_teleport();
+                }
+                if cycle % 2 == 1 && tick == 2 {
+                    // Delayed-RTT case: ack arrives mid-sprint
+                    h.ack_all_pings();
+                }
+                vz += (0.1_f64 * 1.3_f64) * 0.98_f32 as f64;
+                z += vz;
+                let (_, fx) = h.send_pos_ground(x, y, z, true);
+                all_fx.extend(fx);
+                let _ = h.send_tick_end();
+                vz *= ground_fric;
+            }
+
+            // Stop sprinting and release keys!
+            h.set_sprinting(false);
+            h.send_input(false, false, false);
+            h.send_outbound(
+                clientbound::play::SET_ENTITY_DATA.0,
+                &encode_self_sprinting_metadata(100, false),
+            );
+            h.send_outbound(
+                clientbound::play::UPDATE_ATTRIBUTES.0,
+                &encode_movement_speed_attr(100, false, out_ver),
+            );
+
+            if cycle == 2 {
+                // Cycle 2: Brake with S so velocity cancels to < 0.0002 -> client skips position packet!
+                // First decelerate 2 ticks until vz ~ 0.083, then tap S to cancel into skipped tick.
+                for _ in 0..2 {
+                    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                        gp.checks.timer.reset_for_teleport();
+                    }
+                    z += vz;
+                    let (_, fx) = h.send_pos_ground(x, y, z, true);
+                    all_fx.extend(fx);
+                    let _ = h.send_tick_end();
+                    vz *= ground_fric;
+                }
+                h.ack_all_pings();
+                // Client taps backward (S) so net delta is <= 0.0002 -> sends ONLY CLIENT_TICK_END!
+                let back_pkt = SPlayerInput {
+                    input: (1 << 1) as i8, // BACKWARD
+                };
+                let _ =
+                    h.send_inbound_raw(serverbound::play::PLAYER_INPUT.0, &enc(&back_pkt, in_ver));
+                if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                    gp.checks.timer.reset_for_teleport();
+                }
+                let (_, fx_skip) = h.send_tick_end();
+                all_fx.extend(fx_skip);
+                vz = 0.0;
+                h.send_input(false, false, false);
+            } else {
+                // Normal vanilla deceleration to rest
+                while vz.abs() >= 0.003 {
+                    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                        gp.checks.timer.reset_for_teleport();
+                    }
+                    z += vz;
+                    let (_, fx) = h.send_pos_ground(x, y, z, true);
+                    all_fx.extend(fx);
+                    let _ = h.send_tick_end();
+                    vz *= ground_fric;
+                }
+                vz = 0.0;
+                h.ack_all_pings();
+            }
+
+            // Stand completely still for `idle_ticks` (1.21.2+ sends ONLY CLIENT_TICK_END,
+            // with a MOVE_PLAYER_POS heartbeat every 20 ticks, plus an occasional head rotation).
+            for idle in 1..=idle_ticks {
+                if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                    gp.checks.timer.reset_for_teleport();
+                }
+                if idle % 20 == 0 {
+                    let (_, fx_hb) = h.send_pos_ground(x, y, z, true);
+                    all_fx.extend(fx_hb);
+                } else if idle == 7 {
+                    let rot_pkt = SPlayerRotation {
+                        yaw: 0.0,
+                        pitch: 5.0,
+                        ground: true,
+                        horizontal_collision: false,
+                    };
+                    let (_, fx_rot) = h.send_inbound_raw(
+                        serverbound::play::MOVE_PLAYER_ROT.0,
+                        &enc(&rot_pkt, in_ver),
+                    );
+                    all_fx.extend(fx_rot);
+                } else if idle == 13 {
+                    let gnd_pkt = SSetPlayerGround {
+                        on_ground: true,
+                        horizontal_collision: false,
+                    };
+                    let (_, fx_g) = h.send_inbound_raw(
+                        serverbound::play::MOVE_PLAYER_STATUS_ONLY.0,
+                        &enc(&gnd_pkt, in_ver),
+                    );
+                    all_fx.extend(fx_g);
+                }
+                let (_, fx_te) = h.send_tick_end();
+                all_fx.extend(fx_te);
+            }
+        }
+
+        // MC-69459 exact race test: player starts sprinting (tick 0 at 0.13 speed so
+        // `last_sprinting == true`), then delayed UPDATE_ATTRIBUTES([]) from the prior stop
+        // arrives mid-sprint, dropping client speed to 0.10 despite is_sprinting=true!
+        h.set_sprinting(true);
+        h.send_input(true, false, true);
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.checks.timer.reset_for_teleport();
+        }
+        vz += (0.1_f64 * 1.3_f64) * 0.98_f32 as f64;
+        z += vz;
+        let (_, fx_sp0) = h.send_pos_ground(x, y, z, true);
+        all_fx.extend(fx_sp0);
+        let _ = h.send_tick_end();
+        vz *= ground_fric;
+        // Delayed UPDATE_ATTRIBUTES([]) (no sprinting modifier) arrives mid-sprint!
+        h.send_outbound(
+            clientbound::play::UPDATE_ATTRIBUTES.0,
+            &encode_movement_speed_attr(100, false, out_ver),
+        );
+        h.ack_all_pings();
+        for _ in 0..5 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            // Client moves at non-sprinting 0.10 speed because MC-69459 wiped its sprinting modifier!
+            vz += 0.1_f64 * 0.98_f32 as f64;
+            z += vz;
+            let (_, fx) = h.send_pos_ground(x, y, z, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= ground_fric;
+        }
+        // Cleanly stop again
+        h.set_sprinting(false);
+        h.send_input(false, false, false);
+        while vz.abs() >= 0.003 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            z += vz;
+            let (_, fx) = h.send_pos_ground(x, y, z, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= ground_fric;
+        }
+        vz = 0.0;
+
+        // Rotate mouse while standing still (`MOVE_PLAYER_ROT`), then immediately sprint-jump!
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.checks.timer.reset_for_teleport();
+        }
+        let rot_pkt = SPlayerRotation {
+            yaw: 0.0,
+            pitch: 0.0,
+            ground: true,
+            horizontal_collision: false,
+        };
+        let (_, fx_r) =
+            h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&rot_pkt, in_ver));
+        all_fx.extend(fx_r);
+        let _ = h.send_tick_end();
+
+        // Sprint-jump right out of a 0.03/ROT tick (`add_jumps` inside `add_zero_point_three_possibilities`!)
+        h.set_sprinting(true);
+        h.send_input(true, true, true);
+        let mut vy = 0.42_f32 as f64;
+        // Vanilla sprint-jump adds +0.2f in facing direction (+Z for yaw=0) + 0.13f*0.98f ground accel
+        vz = (0.2_f32 as f64) + (0.13_f32 as f64) * (0.98_f32 as f64);
+        for tick in 0..14 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            if tick > 0 {
+                // Air sprint accel: 0.025999999 * 0.98
+                vz += (0.025_999_999_f32 as f64) * (0.98_f32 as f64);
+            }
+            z += vz;
+            let next_y = y + vy;
+            let landed = next_y <= 64.0;
+            y = if landed { 64.0 } else { next_y };
+            let (_, fx) = h.send_pos_ground(x, y, z, landed);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            if tick == 0 {
+                h.send_input(true, false, true);
+                vz *= ground_fric; // tick 0 started on ground -> ground friction
+            } else {
+                vz *= 0.91_f32 as f64;
+            }
+            if landed {
+                break;
+            }
+            vy = (vy - 0.08_f64) * (0.98_f32 as f64);
+            if vy.abs() < 0.003 {
+                vy = 0.0;
+            }
+        }
+
+        assert_eq!(
+            h.rt.datastore.total_count(),
+            0,
+            "Legit repeated run->stand still + MC-69459 must have 0 flags on {ver:?} ({order:?}), logs={:?}, fx={all_fx:?}",
+            h.rt.datastore.recent_logs(1, 20).0
+        );
+        assert!(
+            !all_fx.iter().any(|e| matches!(
+                e,
+                SideEffect::BroadcastAlert { .. }
+                    | SideEffect::WarnPlayer { .. }
+                    | SideEffect::Kick { .. }
+                    | SideEffect::Ban { .. }
+                    | SideEffect::SendRawPacket { packet_id: 74, .. }
+            )),
+            "Legit repeated run->stand still must never alert, setback, or punish on {ver:?} ({order:?}): {all_fx:?}"
+        );
+    }
+}
+
+// ============================================================================
+// TEST 14: Real-time 20 TPS paced run -> stand still -> run cycle verifying
+//          Timer / TimerLimit / TickTimer / NegativeTimer stay 100% flag-free
+//          across standalone CLIENT_TICK_END idle windows!
+// ============================================================================
+#[test]
+fn legit_realtime_run_and_stand_still_timer_stability() {
+    let mut h = SessionHarness::new(
+        "legit_rt_run_stop",
+        "RtRunStop",
+        V2641,
+        ViaOrder::Native,
+        true,
+        None,
+        |_| {},
+    );
+    let c01 = encode_flat_chunk_packet(0, 1, None, V2641);
+    h.send_outbound(clientbound::play::LEVEL_CHUNK_WITH_LIGHT.0, &c01);
+    h.ack_all_pings();
+    let x = 8.5_f64;
+    let y = 64.0_f64;
+    let mut z = 8.5_f64;
+    let mut vz = 0.0_f64;
+    let ground_fric = 0.6_f32 as f64 * 0.91_f32 as f64;
+    let mut all_fx = Vec::new();
+
+    for _cycle in 0..2 {
+        // Sprint 6 ticks at real 20 TPS
+        h.set_sprinting(true);
+        h.send_input(true, false, true);
+        for _ in 0..6 {
+            SessionHarness::sleep_tick();
+            vz += (0.1_f64 * 1.3_f64) * 0.98_f32 as f64;
+            z += vz;
+            let (_, fx) = h.send_pos_ground(x, y, z, true);
+            all_fx.extend(fx);
+            let (_, fx_te) = h.send_tick_end();
+            all_fx.extend(fx_te);
+            vz *= ground_fric;
+        }
+        // Stop & decelerate to rest
+        h.set_sprinting(false);
+        h.send_input(false, false, false);
+        while vz.abs() >= 0.003 {
+            SessionHarness::sleep_tick();
+            z += vz;
+            let (_, fx) = h.send_pos_ground(x, y, z, true);
+            all_fx.extend(fx);
+            let (_, fx_te) = h.send_tick_end();
+            all_fx.extend(fx_te);
+            vz *= ground_fric;
+        }
+        vz = 0.0;
+        // Stand completely still for 22 ticks (19 silent CLIENT_TICK_END + 1 heartbeat + 2 silent)
+        for idle in 1..=22 {
+            SessionHarness::sleep_tick();
+            if idle == 20 {
+                let (_, fx_hb) = h.send_pos_ground(x, y, z, true);
+                all_fx.extend(fx_hb);
+            }
+            let (_, fx_te) = h.send_tick_end();
+            all_fx.extend(fx_te);
+        }
+    }
+
+    assert_eq!(
+        h.rt.datastore.total_count(),
+        0,
+        "Real-time run->stand still->run must have 0 flags, logs={:?}, fx={all_fx:?}",
+        h.rt.datastore.recent_logs(1, 20).0
+    );
 }

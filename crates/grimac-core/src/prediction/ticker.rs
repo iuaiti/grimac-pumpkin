@@ -374,13 +374,15 @@ impl MovementTicker {
                 on_noslow_analysis,
             );
             Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
+            ps.last_was_climbing = 0.0;
             ps.client_velocity = ps.client_velocity.mul_components(
                 f64::from(swim_friction),
                 0.8_f32 as f64,
                 f64::from(swim_friction),
             );
             ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
-            if Collisions::on_climbable(world, ps.x, ps.y, ps.z, ps.is_gliding) {
+            ps.is_climbing = Collisions::on_climbable(world, ps.x, ps.y, ps.z, ps.is_gliding);
+            if ps.is_climbing || ps.point_three.is_near_climbable {
                 ps.last_was_climbing = fluid_falling_adjusted_movement(
                     g,
                     is_falling,
@@ -422,6 +424,7 @@ impl MovementTicker {
                 on_noslow_analysis,
             );
             Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
+            ps.last_was_climbing = 0.0;
             if ps.fluid_height_lava <= 0.4 {
                 ps.client_velocity = ps.client_velocity.mul_components(0.5, 0.800_000_011_920_929, 0.5);
                 ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
@@ -455,10 +458,18 @@ impl MovementTicker {
                     on_kb_analysis, on_exp_analysis, on_noslow_analysis,
                 );
                 Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
-                let mut next_vel = ps.client_velocity;
-                PredictionEngine::static_normal_end_of_tick(ps, &mut next_vel, ps.client_velocity.y, has_levitation, has_slow_falling, air_drag_mod);
-                ps.client_velocity = next_vel;
+                ps.last_was_climbing = 0.0;
                 ps.is_gliding = false;
+                ps.is_climbing = Collisions::on_climbable(world, ps.x, ps.y, ps.z, false);
+                let pre_end_y = ps.client_velocity.y;
+                if ps.point_three.is_near_climbable || ps.is_climbing {
+                    let mut lv = ps.client_velocity.with_y(0.2);
+                    PredictionEngine::static_normal_end_of_tick(ps, &mut lv, pre_end_y, has_levitation, has_slow_falling, air_drag_mod);
+                    ps.last_was_climbing = lv.y;
+                }
+                let mut next_vel = ps.client_velocity;
+                PredictionEngine::static_normal_end_of_tick(ps, &mut next_vel, pre_end_y, has_levitation, has_slow_falling, air_drag_mod);
+                ps.client_velocity = next_vel;
             } else {
                 ps.friction = 0.99_f32;
                 if ps.client_velocity.y > -0.5 {
@@ -470,6 +481,7 @@ impl MovementTicker {
                     on_kb_analysis, on_exp_analysis, on_noslow_analysis,
                 );
                 Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
+                ps.last_was_climbing = 0.0;
             }
         }
         // Branch D: Normal ground/air
@@ -501,18 +513,30 @@ impl MovementTicker {
             );
             Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
 
-            // End-of-tick drag/gravity
-            let mut next_vel = ps.client_velocity;
-            PredictionEngine::static_normal_end_of_tick(ps, &mut next_vel, ps.client_velocity.y, has_levitation, has_slow_falling, air_drag_mod);
-            ps.client_velocity = next_vel;
+            // End-of-tick drag/gravity + climbable arming matching `PredictionEngineNormal.endOfTick`:
+            // Reset `last_was_climbing` FIRST and re-check `on_climbable` at the NEW position `(x, y, z)`.
+            ps.last_was_climbing = 0.0;
             ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities);
-            if ps.last_was_climbing == 0.0 && (ps.point_three.is_near_climbable || ps.is_climbing) {
+            let walking_on_powder_snow = !in_vehicle
+                && world
+                    .get_block(
+                        GrimMath::floor(ps.x),
+                        GrimMath::floor(ps.y),
+                        GrimMath::floor(ps.z),
+                    )
+                    .name
+                    == "powder_snow"
+                && inv.boots().item_id == pumpkin_data::item::Item::LEATHER_BOOTS.id;
+            ps.is_climbing = Collisions::on_climbable(world, ps.x, ps.y, ps.z, ps.is_gliding);
+            let pre_end_y = ps.client_velocity.y;
+            if ps.point_three.is_near_climbable || ps.is_climbing || walking_on_powder_snow {
                 let mut lv = ps.client_velocity.with_y(0.2);
-                PredictionEngine::static_normal_end_of_tick(ps, &mut lv, ps.client_velocity.y, has_levitation, has_slow_falling, air_drag_mod);
+                PredictionEngine::static_normal_end_of_tick(ps, &mut lv, pre_end_y, has_levitation, has_slow_falling, air_drag_mod);
                 ps.last_was_climbing = lv.y;
-            } else {
-                ps.last_was_climbing = 0.0;
             }
+            let mut next_vel = ps.client_velocity;
+            PredictionEngine::static_normal_end_of_tick(ps, &mut next_vel, pre_end_y, has_levitation, has_slow_falling, air_drag_mod);
+            ps.client_velocity = next_vel;
         }
 
         // Post-travel block effects (1.21.2+ / 26.4.1)

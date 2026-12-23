@@ -210,6 +210,7 @@ impl TimerChecks {
         &mut self,
         is_flying: bool,
         is_tick_end: bool,
+        is_standalone_tick_end: bool,
         is_vehicle_move: bool,
         last_was_teleport: bool,
         smoothed_ping_ms: i64,
@@ -301,11 +302,9 @@ impl TimerChecks {
                 .max(self.veh_core.last_movement_player_clock_ns - veh_drift);
         }
 
-        if !(is_flying && !last_was_teleport) && !(is_tick_end && !last_was_teleport) {
-            return (cancel, setback);
-        }
-        // Only count one movement tick per logical tick (flying or standalone tick-end).
-        if is_tick_end {
+        let count_for_timer =
+            (is_flying && !last_was_teleport) || (is_tick_end && is_standalone_tick_end && !last_was_teleport);
+        if !count_for_timer {
             return (cancel, setback);
         }
 

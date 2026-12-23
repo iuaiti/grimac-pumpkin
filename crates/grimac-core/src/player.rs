@@ -578,6 +578,23 @@ impl GrimPlayer {
                 }
             }
             LatencyTask::UpdateAttributes { entity_id, attrs } => {
+                if entity_id == self.entity_id {
+                    // Track MC-69459 server-driven sprinting attribute state verbatim from
+                    // `CompensatedEntities.updateAttributes` so rapid sprint/stop loops never desync.
+                    for attr in &attrs {
+                        if attr.attr_id
+                            == i32::from(pumpkin_data::attributes::Attributes::MOVEMENT_SPEED.id)
+                        {
+                            let found = attr.modifiers.iter().any(|m| {
+                                m.id.eq_ignore_ascii_case(crate::entities::SPRINTING_MODIFIER_UUID)
+                                    || m.id == crate::entities::SPRINTING_MODIFIER_ID
+                                    || m.id == "sprinting"
+                            });
+                            self.entities.has_sprinting_attribute_enabled = found;
+                            break;
+                        }
+                    }
+                }
                 if let Some(ent) = self.entities.get_entity_mut(entity_id) {
                     for attr in attrs {
                         ent.attributes

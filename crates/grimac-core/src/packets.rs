@@ -403,7 +403,7 @@ pub fn handle_inbound_for_version(
                     let _ = gp.checks.badpackets.on_flying_flags(pkt.collision, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                     let in_grace = gp.in_movement_settle_grace(flag_cfg);
                     let (tc, tsb) = gp.checks.timer.on_tick_packet(
-                        true, false, false, gp.packet_state.last_packet_was_teleport,
+                        true, false, false, false, gp.packet_state.last_packet_was_teleport,
                         gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                         po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                         in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -467,7 +467,7 @@ pub fn handle_inbound_for_version(
                         let _ = gp.checks.badpackets.on_flying_flags(pkt.collision, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                         let in_grace = gp.in_movement_settle_grace(flag_cfg);
                         let (tc, tsb) = gp.checks.timer.on_tick_packet(
-                            true, false, false, gp.packet_state.last_packet_was_teleport,
+                            true, false, false, false, gp.packet_state.last_packet_was_teleport,
                             gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                             po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                             in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -497,7 +497,7 @@ pub fn handle_inbound_for_version(
                 } else {
                     let in_grace = gp.in_movement_settle_grace(flag_cfg);
                     let (tc, tsb) = gp.checks.timer.on_tick_packet(
-                        true, false, false, gp.packet_state.last_packet_was_teleport,
+                        true, false, false, false, gp.packet_state.last_packet_was_teleport,
                         gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                         po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                         in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -517,7 +517,7 @@ pub fn handle_inbound_for_version(
                 gp.record_move_timing(po.lag_spike_gap_ms, po.lag_spike_grace_ticks);
                 let in_grace = gp.in_movement_settle_grace(flag_cfg);
                 let (tc, tsb) = gp.checks.timer.on_tick_packet(
-                    true, false, false, gp.packet_state.last_packet_was_teleport,
+                    true, false, false, false, gp.packet_state.last_packet_was_teleport,
                     gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                     po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                     in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -533,21 +533,50 @@ pub fn handle_inbound_for_version(
         }
         id if id == serverbound::play::CLIENT_TICK_END.0 => {
             gp.record_client_tick_end(po.lag_spike_gap_ms, po.lag_spike_grace_ticks);
-            if !gp.packet_state.did_send_movement_before_tick_end {
+            let standalone_tick_end = !gp.packet_state.did_send_movement_before_tick_end;
+            if standalone_tick_end {
                 gp.tick_grace_windows();
+                gp.packet_state.did_last_last_movement_include_position =
+                    gp.packet_state.did_last_movement_include_position;
+                gp.packet_state.did_last_movement_include_position = false;
+                gp.checks.badpackets.on_tick_reset(gp.camera.is_self());
+                gp.physics.uncertainty.last_point_three.reset();
+                if gp.physics.is_sprinting != gp.physics.last_sprinting {
+                    gp.entities.has_sprinting_attribute_enabled = gp.physics.is_sprinting;
+                    gp.physics.last_sprinting = gp.physics.is_sprinting;
+                }
+                if gp.entities.self_entity.riding.is_none() {
+                    gp.entities.tick_dashables();
+                    crate::prediction::PlayerBaseTick::update_player_pose(
+                        &mut gp.physics,
+                        &gp.world,
+                        &gp.entities,
+                    );
+                    let scale = gp.entities.self_entity.attributes.scale.get() as f32;
+                    gp.physics.bounding_box = crate::math::Aabb::from_pos_size(
+                        gp.physics.x,
+                        gp.physics.y,
+                        gp.physics.z,
+                        gp.physics.pose.width() * scale,
+                        gp.physics.pose.height() * scale,
+                    );
+                    gp.physics.was_sneaking = gp.physics.is_sneaking;
+                }
             }
             gp.physics.server_opened_inventory_this_tick = false;
             gp.packet_state.tick_ends_since_base_tick = (gp.packet_state.tick_ends_since_base_tick + 1).min(2);
             gp.checks.badpackets.on_client_tick_end_z();
             gp.checks.packetorder.on_tick_packet(false, true, false, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
             let in_grace = gp.in_movement_settle_grace(flag_cfg);
-            let _ = gp.checks.timer.on_tick_packet(
-                false, true, false, false,
+            let (tc, tsb) = gp.checks.timer.on_tick_packet(
+                false, true, standalone_tick_end, false, false,
                 gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                 po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                 in_grace, &state.server_stall, &mut gp.pending_flags,
                 gp.disable_grim, gp.experimental_checks, gp.no_setback_perm, gp.no_modify_perm,
             );
+            cancel |= tc;
+            if tsb { gp.execute_setback(false, false, base_cd, effects); }
             gp.world.border.tick();
             gp.packet_state.did_send_movement_before_tick_end = false;
             gp.packet_state.last_use_item.on_tick(gp.inventory.held_item().item_id);
@@ -565,7 +594,7 @@ pub fn handle_inbound_for_version(
                     gp.checks.badpackets.on_vehicle_move();
                     let in_grace = gp.in_movement_settle_grace(flag_cfg);
                     let (tc, tsb) = gp.checks.timer.on_tick_packet(
-                        false, false, true, is_tp,
+                        false, false, false, true, is_tp,
                         gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                         po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                         in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -1184,21 +1213,39 @@ fn run_flying(
         }
     } else {
         // 0.03 / 0.0002 omitted-position tick (`MOVE_PLAYER_ROT` / `MOVE_PLAYER_STATUS_ONLY`):
-        // decay stored velocity and mark `could_skip_tick` so resuming movement never false-flags Simulation.
+        // decay stored horizontal velocity, preserve vanilla ground gravity (-0.0784 on ground
+        // instead of 0.0 so stepping off a ledge after looking around never false-flags Simulation),
+        // and mark `could_skip_tick` so resuming movement or ladder climbing stays exact.
         gp.physics.last_x = gp.physics.x;
         gp.physics.last_y = gp.physics.y;
         gp.physics.last_z = gp.physics.z;
         gp.physics.last_on_ground = gp.physics.on_ground;
         gp.physics.on_ground = on_ground;
+        gp.physics.client_claims_last_on_ground = on_ground;
         gp.physics.could_skip_tick = true;
         gp.physics.skipped_tick_in_actual_movement = true;
         gp.physics.last_movement_was_003 = true;
         gp.physics.on_ground_uncertain = true;
         gp.physics.uncertainty.last_point_three.reset();
+        if gp.physics.is_sprinting != gp.physics.last_sprinting {
+            gp.entities.has_sprinting_attribute_enabled = gp.physics.is_sprinting;
+            gp.physics.last_sprinting = gp.physics.is_sprinting;
+        }
         gp.physics.client_velocity.x *= 0.546;
         gp.physics.client_velocity.z *= 0.546;
         if on_ground {
-            gp.physics.client_velocity.y = 0.0;
+            gp.physics.client_velocity.y = if gp.physics.has_gravity {
+                -gp.physics.gravity * (0.98_f32 as f64)
+            } else {
+                0.0
+            };
+        } else if gp.physics.is_climbing || gp.physics.point_three.is_near_climbable {
+            gp.physics.client_velocity.y =
+                ((gp.physics.client_velocity.y - gp.physics.gravity) * (0.98_f32 as f64))
+                    .max(-(0.15_f32 as f64));
+            if gp.physics.client_velocity.y < 0.0 && gp.physics.is_sneaking && !gp.physics.is_flying {
+                gp.physics.client_velocity.y = 0.0;
+            }
         } else {
             gp.physics.client_velocity.y =
                 (gp.physics.client_velocity.y - gp.physics.gravity) * (0.98_f32 as f64);
@@ -1211,6 +1258,22 @@ fn run_flying(
         }
         if gp.physics.client_velocity.y.abs() < 0.003 {
             gp.physics.client_velocity.y = 0.0;
+        }
+        if gp.entities.self_entity.riding.is_none() {
+            crate::prediction::PlayerBaseTick::update_player_pose(
+                &mut gp.physics,
+                &gp.world,
+                &gp.entities,
+            );
+            let scale = gp.entities.self_entity.attributes.scale.get() as f32;
+            gp.physics.bounding_box = crate::math::Aabb::from_pos_size(
+                gp.physics.x,
+                gp.physics.y,
+                gp.physics.z,
+                gp.physics.pose.width() * scale,
+                gp.physics.pose.height() * scale,
+            );
+            gp.physics.was_sneaking = gp.physics.is_sneaking;
         }
     }
     gp.packet_state.had_jump_input = false;
@@ -1643,6 +1706,7 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::PLAYER_ABILITIES.0 => {
             if let Ok(flags) = payload.get_i8() {
+                push_critical_ping(gp, &mut extra_packets);
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(
                     tx,
@@ -1651,7 +1715,6 @@ pub fn handle_outbound_for_version(
                         is_flying: (flags & 0x02) != 0,
                     },
                 );
-                push_critical_ping(gp, &mut extra_packets);
             }
         }
         id if id == clientbound::play::SET_HEALTH.0 => {
@@ -1811,19 +1874,22 @@ pub fn handle_outbound_for_version(
             if let Some((entity_id, attrs)) =
                 crate::outbound::decode_update_attributes_versioned(&mut payload, wire_ver)
             {
-                let tx = gp.tx.last_sent_id();
-                gp.schedule_or_apply(tx, LatencyTask::UpdateAttributes { entity_id, attrs });
                 if entity_id == gp.entity_id
                     || gp.entities.server_player_vehicle == Some(entity_id)
                 {
-                    push_coalesced_ping(gp, &mut extra_packets);
+                    push_critical_ping(gp, &mut extra_packets);
                 }
+                let tx = gp.tx.last_sent_id();
+                gp.schedule_or_apply(tx, LatencyTask::UpdateAttributes { entity_id, attrs });
             }
         }
         id if id == clientbound::play::UPDATE_MOB_EFFECT.0 => {
             if let Some((entity_id, effect_id, amplifier, _duration, _flags)) =
                 crate::outbound::decode_update_mob_effect_versioned(&mut payload, wire_ver)
             {
+                if entity_id == gp.entity_id {
+                    push_critical_ping(gp, &mut extra_packets);
+                }
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(
                     tx,
@@ -1833,20 +1899,17 @@ pub fn handle_outbound_for_version(
                         amplifier,
                     },
                 );
-                if entity_id == gp.entity_id {
-                    push_coalesced_ping(gp, &mut extra_packets);
-                }
             }
         }
         id if id == clientbound::play::REMOVE_MOB_EFFECT.0 => {
             if let Some((entity_id, effect_id)) =
                 crate::outbound::decode_remove_mob_effect_versioned(&mut payload, wire_ver)
             {
+                if entity_id == gp.entity_id {
+                    push_critical_ping(gp, &mut extra_packets);
+                }
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::RemoveMobEffect { entity_id, effect_id });
-                if entity_id == gp.entity_id {
-                    push_coalesced_ping(gp, &mut extra_packets);
-                }
             }
         }
         id if id == clientbound::play::ADD_ENTITY_MOTION.0 => {
@@ -1882,6 +1945,7 @@ pub fn handle_outbound_for_version(
                 && entity_id == gp.entity_id
                 && patch.has_any()
             {
+                push_critical_ping(gp, &mut extra_packets);
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(
                     tx,
@@ -1902,7 +1966,6 @@ pub fn handle_outbound_for_version(
                         LatencyTask::SetDead(hp <= 0.0),
                     );
                 }
-                push_coalesced_ping(gp, &mut extra_packets);
             }
         }
         id if id == clientbound::play::INITIALIZE_BORDER.0 => {

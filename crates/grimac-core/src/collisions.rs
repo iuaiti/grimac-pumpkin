@@ -762,22 +762,9 @@ impl Collisions {
     }
 
     #[must_use]
-    pub fn on_climbable(
-        world: &CompensatedWorld,
-        x: f64,
-        y: f64,
-        z: f64,
-        is_gliding: bool,
-    ) -> bool {
-        let bx = GrimMath::floor(x);
-        let by = GrimMath::floor(y);
-        let bz = GrimMath::floor(z);
-        let block = world.get_block(bx, by, bz);
-        if is_gliding && matches!(block.name, "scaffolding" | "vine" | "ladder") {
-            return false;
-        }
+    pub fn is_climbable_block(name: &str) -> bool {
         matches!(
-            block.name,
+            name,
             "ladder"
                 | "vine"
                 | "scaffolding"
@@ -788,6 +775,68 @@ impl Collisions {
                 | "cave_vines"
                 | "cave_vines_plant"
         )
+    }
+
+    #[must_use]
+    pub fn trapdoor_usable_as_ladder(
+        world: &CompensatedWorld,
+        x: i32,
+        y: i32,
+        z: i32,
+        block: &'static Block,
+        state_id: pumpkin_data::BlockStateId,
+    ) -> bool {
+        if !block.name.ends_with("_trapdoor") {
+            return false;
+        }
+        if !matches!(
+            block.get_property(state_id, PropertyKey::Open),
+            Some(Property::Open(true))
+        ) {
+            return false;
+        }
+        let below_id = world.get_block_state_id(x, y - 1, z);
+        let below_block = below_id.to_block();
+        if below_block.name != "ladder" {
+            return false;
+        }
+        let trap_facing = block.get_property(state_id, PropertyKey::Facing);
+        let ladder_facing = below_block.get_property(below_id, PropertyKey::Facing);
+        trap_facing.is_some() && trap_facing == ladder_facing
+    }
+
+    #[must_use]
+    pub fn on_climbable(
+        world: &CompensatedWorld,
+        x: f64,
+        y: f64,
+        z: f64,
+        is_gliding: bool,
+    ) -> bool {
+        let bx = GrimMath::floor(x);
+        let by = GrimMath::floor(y);
+        let bz = GrimMath::floor(z);
+        let state_id = world.get_block_state_id(bx, by, bz);
+        let block = state_id.to_block();
+        // Vanilla 1.21.11+ `minecraft:can_glide_through` tag (vines only, not ladders/scaffolding).
+        if is_gliding
+            && matches!(
+                block.name,
+                "vine"
+                    | "twisting_vines"
+                    | "twisting_vines_plant"
+                    | "weeping_vines"
+                    | "weeping_vines_plant"
+                    | "cave_vines"
+                    | "cave_vines_plant"
+            )
+        {
+            return false;
+        }
+        if Self::is_climbable_block(block.name) {
+            return true;
+        }
+        Self::trapdoor_usable_as_ladder(world, bx, by, bz, block, state_id)
     }
 
     /// `StuckSpeed.checkStuckSpeed`.

@@ -554,7 +554,7 @@ impl UncertaintyHandler {
         if data.is_trident {
             return 2.0 * t;
         }
-        if ps.could_skip_tick && (data.is_knockback || matches!(data.vector_type, VectorType::Climbable)) && !data.is_zero_point_zero_three {
+        if ps.could_skip_tick && (data.is_knockback || ps.is_climbing) && !data.is_zero_point_zero_three {
             return t;
         }
         if ps.point_three.controls_vertical_movement(ps)
@@ -712,32 +712,277 @@ impl PointThreeEstimator {
     }
 
     #[must_use]
-    pub fn additional_vertical_uncertainty(&mut self, data: &VectorData, in_vehicle: bool) -> f64 {
+    pub fn additional_vertical_uncertainty(
+        &mut self,
+        data: &VectorData,
+        ps: &PhysicsState,
+        entities: &CompensatedEntities,
+    ) -> f64 {
+        let in_vehicle = entities.self_entity.riding.is_some();
         if in_vehicle {
             return 0.0;
         }
+        let fluid_addition = if data.is_zero_point_zero_three { 0.014 } else { 0.0 };
         if self.head_hitter {
             self.was_always_certain = false;
-            return -data.vector.y.max(0.0) - 0.1 - if data.is_zero_point_zero_three { 0.014 } else { 0.0 };
+            return -data.vector.y.max(0.0) - 0.1 - fluid_addition;
         }
-        0.0
+        if !data.is_zero_point_zero_three {
+            return 0.0;
+        }
+
+        let stuck = self.is_certainly_stuck_vertically();
+        let stuck_y = if stuck { data.stuck_speed_multiplier.y } else { 1.0 };
+        let min_movement = 0.003_f64;
+        let threshold = ps.movement_threshold();
+        let levitation = entities.self_entity.potion_amplifier(effect_ids::LEVITATION);
+        let has_slow_falling = entities.self_entity.has_potion(effect_ids::SLOW_FALLING);
+        let base_gravity = entities.self_entity.attributes.gravity.get();
+        let air_drag = f64::from(BlockProperties::modified_air_drag(
+            0.98_f32,
+            entities.self_entity.attributes.air_drag_modifier.get() as f32,
+        ));
+
+        let mut y_vel = data.vector.y;
+        let mut max_y_traveled = 0.0_f64;
+        let mut first = true;
+        for _ in 0..32 {
+            if y_vel.abs() < min_movement {
+                y_vel = 0.0;
+            }
+            if !first {
+                max_y_traveled += y_vel * stuck_y;
+            }
+            if !first && y_vel == 0.0 {
+                break;
+            }
+            first = false;
+
+            let mut next_y = if stuck { 0.0 } else { y_vel };
+            if let Some(amp) = levitation {
+                next_y += (0.05 * f64::from(amp + 1) - next_y) * 0.2;
+            } else if ps.has_gravity {
+                let g = BlockProperties::effective_gravity(next_y, base_gravity, has_slow_falling);
+                next_y -= g;
+            }
+            y_vel = next_y * air_drag;
+            if y_vel == 0.0 {
+                break;
+            }
+            if (max_y_traveled + data.vector.y).abs() >= threshold {
+                break;
+            }
+        }
+        if max_y_traveled != 0.0 {
+            self.was_always_certain = false;
+        }
+        max_y_traveled
     }
 
-    pub fn end_of_tick(&mut self, ps: &PhysicsState, world: &CompensatedWorld) {
+    #[must_use]
+    fn check_for_ground(
+        ps: &PhysicsState,
+        world: &CompensatedWorld,
+        entities: &CompensatedEntities,
+        y: f64,
+    ) -> bool {
+        let threshold = ps.movement_threshold();
+        let probe_bb = ps
+            .bounding_box
+            .expand(threshold, 0.0, threshold)
+            .offset(0.0, threshold, 0.0);
+        let search_dist = -0.2 + y.min(0.0);
+        let (res, _) = Collisions::collide(
+            world,
+            probe_bb,
+            Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
+            Vec3d::new(0.0, search_dist, 0.0),
+            Vec3d::new(0.0, search_dist, 0.0),
+            ps.client_velocity.y,
+            0.0,
+            ps.last_on_ground,
+            false,
+            ps.is_sneaking,
+            false,
+            ps.fall_distance,
+            entities.self_entity.riding.is_some(),
+            true,
+        );
+        res.y != search_dist
+    }
+
+    /// Port of `PointThreeEstimator.determineCanSkipTick` for 1.21.4+ clients that
+    /// omit position packets whenever movement stays within the `0.0002` threshold.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn determine_can_skip_tick(
+        &self,
+        ps: &mut PhysicsState,
+        speed: f32,
+        init: &[VectorData],
+        world: &CompensatedWorld,
+        entities: &CompensatedEntities,
+        config: &GrimConfig,
+    ) -> bool {
+        if entities.self_entity.riding.is_some() {
+            return false;
+        }
+        if self.is_near_climbable || self.is_pushing {
+            return true;
+        }
+
+        let threshold = ps.movement_threshold();
+        let could_step = Self::check_for_ground(ps, world, entities, ps.client_velocity.y);
+        let mut stuck_mults = Vec::with_capacity(5);
+        stuck_mults.push(ps.stuck_speed_multiplier);
+        if !config.force_stuck_speed
+            || (ps.should_simulate_stuck_speed && ps.min_stuck_speed_multiplier_mask == 0)
+        {
+            if ps.stuck_speed_multiplier.index != StuckSpeed::NONE.index {
+                stuck_mults.push(StuckSpeed::NONE);
+            }
+        }
+        if ps.should_simulate_stuck_speed {
+            for mult in StuckSpeed::all_non_none() {
+                if (ps.stuck_speed_multiplier_mask & mult.index) != 0
+                    && mult.index != ps.stuck_speed_multiplier.index
+                {
+                    stuck_mults.push(mult);
+                }
+            }
+        }
+
+        let controls_vert = self.controls_vertical_movement(ps);
+        let step_h = ps.max_up_step(entities);
+        let mut minimum = f64::MAX;
+        for data in init {
+            let to_zero = engines::PredictionEngine::handle_starting_velocity_uncertainty(
+                ps,
+                data,
+                Vec3d::ZERO,
+                entities,
+            );
+            for mult in &stuck_mults {
+                let movement = to_zero.mul_components(mult.x, mult.y, mult.z);
+                let (coll, _) = Collisions::collide(
+                    world,
+                    ps.bounding_box,
+                    Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
+                    movement,
+                    movement,
+                    f64::NEG_INFINITY,
+                    step_h,
+                    ps.last_on_ground,
+                    false,
+                    ps.is_sneaking,
+                    false,
+                    ps.fall_distance,
+                    false,
+                    false,
+                );
+                let likely_step_skip =
+                    data.vector.y > -0.08 && data.vector.y < 0.06 && could_step;
+                let min_horiz = (coll.x.hypot(coll.z)
+                    - f64::from(speed) * mult.x.max(mult.z))
+                .max(0.0);
+                let forced_no_003 = data.is_explosion || data.is_knockback;
+                let y_comp = if (!forced_no_003 && ps.last_on_ground)
+                    || likely_step_skip
+                    || controls_vert
+                {
+                    0.0
+                } else {
+                    coll.y.abs()
+                };
+                let len = y_comp.hypot(min_horiz);
+                minimum = minimum.min(len);
+                if minimum < threshold {
+                    return true;
+                }
+            }
+        }
+        minimum < threshold
+    }
+
+    pub fn end_of_tick(
+        &mut self,
+        ps: &PhysicsState,
+        world: &CompensatedWorld,
+        inv: &crate::entities::CompensatedInventory,
+        entities: &CompensatedEntities,
+    ) {
         let t = ps.movement_threshold();
-        let probe = Aabb::from_pos_size(ps.x, ps.y - t, ps.z, 0.6 + 2.0 * t as f32, 1.8 + 2.0 * t as f32);
+        let in_vehicle = entities.self_entity.riding.is_some();
+        let scale = entities.self_entity.attributes.scale.get() as f32;
+
+        // Head-hitter detection matching `PointThreeEstimator.endOfTickTick`.
+        self.head_hitter = false;
+        let heights: &[f32] = if ps.skipped_tick_in_actual_movement {
+            &[0.6_f32, 1.5_f32, 1.8_f32]
+        } else {
+            &[ps.pose.height()]
+        };
+        for &h in heights {
+            let head_bb = Aabb::from_pos_size(
+                ps.x,
+                ps.y + f64::from(h * scale - 0.01_f32),
+                ps.z,
+                0.6_f32 * scale,
+                0.01_f32,
+            );
+            let (res, _) = Collisions::collide(
+                world,
+                head_bb,
+                Vec3d::new(ps.x, ps.y, ps.z),
+                Vec3d::new(0.0, t, 0.0),
+                Vec3d::new(0.0, t, 0.0),
+                0.0,
+                0.0,
+                false,
+                false,
+                ps.is_sneaking,
+                false,
+                ps.fall_distance,
+                in_vehicle,
+                true,
+            );
+            if res.y != t {
+                self.head_hitter = true;
+                break;
+            }
+        }
+
+        let probe = Aabb::from_pos_size(
+            ps.x,
+            ps.y - t,
+            ps.z,
+            0.6 + 2.0 * t as f32,
+            1.8 + 2.0 * t as f32,
+        );
         self.is_near_fluid = world.contains_liquid(probe);
         self.is_near_bubble = world.has_material(probe, |b, _| b.name == "bubble_column");
-        self.is_near_climbable = world.has_material(probe, |b, _| {
-            matches!(b.name, "ladder" | "vine" | "scaffolding")
-        });
+
+        let wearing_leather_boots =
+            !in_vehicle && inv.boots().item_id == pumpkin_data::item::Item::LEATHER_BOOTS.id;
+        let mut near_climb = false;
+        for bp in probe.between_closed() {
+            let sid = world.get_block_state_id(bp.0.x, bp.0.y, bp.0.z);
+            let b = sid.to_block();
+            if Collisions::is_climbable_block(b.name)
+                || (wearing_leather_boots && b.name == "powder_snow")
+                || Collisions::trapdoor_usable_as_ladder(world, bp.0.x, bp.0.y, bp.0.z, b, sid)
+            {
+                near_climb = true;
+                break;
+            }
+        }
+        self.is_near_climbable = near_climb;
         self.gravity_changed = false;
         self.max_positive_levitation = i32::MIN;
         self.min_negative_levitation = i32::MAX;
         self.was_always_certain = true;
         self.is_pushing = false;
         self.is_gliding = ps.is_gliding;
-        self.head_hitter = false;
     }
 }
 
@@ -1220,6 +1465,15 @@ impl MovementCheckRunner {
             if !in_vehicle && Vec3d::new(ps.x, ps.y, ps.z).distance(Vec3d::new(ps.last_x, ps.last_y, ps.last_z)) > 3.0 {
                 outcome.trigger_force_resync = true;
             }
+            if !in_vehicle && Collisions::on_climbable(world, ps.x, ps.y, ps.z, ps.is_gliding) {
+                let mut ladder = ps.client_velocity.with_y(0.2);
+                let has_lev = entities.self_entity.potion_amplifier(effect_ids::LEVITATION);
+                let has_sf = entities.self_entity.has_potion(effect_ids::SLOW_FALLING);
+                let air_mod = entities.self_entity.attributes.air_drag_modifier.get() as f32;
+                let pre_y = ps.client_velocity.y;
+                engines::PredictionEngine::static_normal_end_of_tick(ps, &mut ladder, pre_y, has_lev, has_sf, air_mod);
+                ps.last_was_climbing = ladder.y;
+            }
             outcome.complete.data = update.clone();
             return outcome;
         }
@@ -1553,7 +1807,7 @@ impl MovementCheckRunner {
         ps.max_attack_slow = 0;
         ps.trig.set_offset(offset, ps.actual_movement, ps.start_tick_client_vel, ps.yaw);
         let mut pt3 = ps.point_three.clone();
-        pt3.end_of_tick(ps, world);
+        pt3.end_of_tick(ps, world, inv, entities);
         ps.point_three = pt3;
         let mut sneak = ps.sneaking_estimator.clone();
         sneak.update(ps);
