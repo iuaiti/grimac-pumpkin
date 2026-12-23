@@ -1,6 +1,8 @@
 //! Full `PredictionEngine` base + all subclasses (`Normal`, `Water`, `Lava`, `Elytra`,
 //! `Boat`, `HappyGhast`, `NautilusWater`, `Rideable*`) ported 1:1 from GrimAC.
 
+use pumpkin_util::version::JavaMinecraftVersion;
+
 use crate::collisions::{
     BlockProperties, Collisions, effect_ids, jump_from_ground,
     riptide_velocity,
@@ -50,11 +52,16 @@ impl PredictionEngine {
         first_bread_kb: Option<&VelocityData>,
         likely_exp: Option<&VelocityData>,
         first_bread_exp: Option<&VelocityData>,
+        kb_offset_to_flag: f64,
+        exp_offset_to_flag: f64,
         disallow_stepping: bool,
         on_kb_analysis: &mut impl FnMut(f64, bool),
         on_exp_analysis: &mut impl FnMut(f64, bool),
         on_noslow_analysis: &mut impl FnMut(f64),
     ) -> (Vec3d, bool) {
+        let in_vehicle = entities.self_entity.riding.is_some();
+        let wearing_boots = ps.wearing_leather_boots(inv, in_vehicle);
+
         let mut init = Self::fetch_possible_start_tick_vectors(
             kind,
             ps,
@@ -77,7 +84,9 @@ impl PredictionEngine {
                     ps,
                     v,
                     Vec3d::new(0.0, -1.0E9, 0.0),
+                    world,
                     entities,
+                    wearing_boots,
                 );
                 max_bounce = max_bounce.max(resolved.y.abs());
             }
@@ -86,7 +95,16 @@ impl PredictionEngine {
 
         if !matches!(kind, EngineKind::Boat) && !ps.could_skip_tick {
             let pt3 = ps.point_three.clone();
-            if pt3.determine_can_skip_tick(ps, speed, &init, world, entities, config) {
+            if pt3.determine_can_skip_tick(
+                ps,
+                speed,
+                &init,
+                world,
+                entities,
+                inv,
+                packet_state.did_last_movement_include_position,
+                config,
+            ) {
                 ps.could_skip_tick = true;
             }
         }
@@ -113,6 +131,7 @@ impl PredictionEngine {
                 entities,
                 packet_state,
                 vehicle_data,
+                fireworks,
                 inv,
                 config,
                 likely_exp,
@@ -122,10 +141,17 @@ impl PredictionEngine {
 
         let (before_coll, stepped) = Self::do_predictions(
             &mut candidates,
+            speed,
             ps,
             world,
             entities,
+            inv,
             packet_state,
+            config,
+            likely_kb.is_some(),
+            likely_exp.is_some(),
+            kb_offset_to_flag,
+            exp_offset_to_flag,
             disallow_stepping,
             on_kb_analysis,
             on_exp_analysis,
@@ -162,6 +188,40 @@ impl PredictionEngine {
             velocities.push(VectorData::new(*fw, VectorType::Firework));
         }
 
+        // Helper: replay post-move velocity-only block effects onto Swimhop/Climbable candidates
+        // matching `GrimPlayer.java:381-415` (honey slide / bubble columns).
+        let replay_velocity_effects = |v: &mut Vec3d, ps: &PhysicsState| {
+            if ps.final_movements_this_tick.is_empty() {
+                return;
+            }
+            let is_boat = entities.riding_entity().is_some_and(|r| r.kind == EntityKind::Boat);
+            let is_living = entities.riding_entity().is_none_or(|r| r.is_living);
+            let has_weaving = entities.self_entity.has_potion(effect_ids::WEAVING);
+            let scale = entities.self_entity.attributes.scale.get() as f32;
+            let mut dummy_fall = ps.fall_distance;
+            let mut dummy_stuck = ps.stuck_speed_multiplier;
+            let mut dummy_portal = false;
+            let mut dummy_water = false;
+            Collisions::apply_block_effects_v1_21_10_ex(
+                world,
+                &ps.final_movements_this_tick,
+                ps.pose.width() * scale,
+                ps.pose.height() * scale,
+                is_living,
+                has_weaving,
+                is_boat,
+                true,
+                ps.on_ground,
+                Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
+                ps.client_version,
+                v,
+                &mut dummy_fall,
+                &mut dummy_stuck,
+                &mut dummy_portal,
+                &mut dummy_water,
+            );
+        };
+
         // Swimhop candidate
         if ps.can_swim_hop && !ps.on_ground && !matches!(kind, EngineKind::Boat) {
             let mut v = ps.client_velocity.with_y(
@@ -172,7 +232,8 @@ impl PredictionEngine {
                         0.0
                     },
             );
-            v.y += ps.base_tick_applied.y;
+            replay_velocity_effects(&mut v, ps);
+            v += ps.base_tick_applied;
             velocities.push(VectorData::new(v, VectorType::Swimhop));
         }
 
@@ -200,7 +261,8 @@ impl PredictionEngine {
         // Climbing candidate
         if ps.last_was_climbing != 0.0 {
             let mut v = ps.client_velocity.with_y(ps.last_was_climbing);
-            v.y += ps.base_tick_applied.y;
+            replay_velocity_effects(&mut v, ps);
+            v += ps.base_tick_applied;
             velocities.push(VectorData::new(v, VectorType::Climbable));
         }
 
@@ -229,10 +291,11 @@ impl PredictionEngine {
         if ps.could_have_hidden_stuck_reset {
             let mut sim = Vec3d::ZERO;
             let air_mod = entities.self_entity.attributes.air_drag_modifier.get() as f32;
+            let base_g = entities.entity_in_control().attributes.gravity.get();
             let has_slow_falling = entities.entity_in_control().has_potion(effect_ids::SLOW_FALLING);
             for _ in 0..2 {
                 let sy = sim.y;
-                Self::static_normal_end_of_tick(ps, &mut sim, sy, None, has_slow_falling, air_mod);
+                Self::static_normal_end_of_tick(ps, &mut sim, sy, base_g, None, has_slow_falling, air_mod);
                 velocities.push(VectorData::new(sim, VectorType::Lenience));
             }
         }
@@ -288,12 +351,15 @@ impl PredictionEngine {
             }
         }
 
-        // Apply movement threshold (1.21.5+ / 26.4.1 combined XZ norm^2 < 9e-6)
+        // Apply movement threshold:
+        // - `1.21.5+`: combined XZ norm^2 < 9e-6 (`!in_vehicle`)
+        // - `<= 1.21.4` or `in_vehicle`: independent `abs(x) < 0.003` and `abs(z) < 0.003`
         let min_thr = 0.003_f64;
         let in_vehicle = entities.self_entity.riding.is_some();
+        let combined_xz_threshold = !in_vehicle && ps.client_version >= JavaMinecraftVersion::V_1_21_5;
         let mut extra_edge = Vec::new();
         for v in &mut velocities {
-            if !in_vehicle {
+            if combined_xz_threshold {
                 if v.vector.x * v.vector.x + v.vector.z * v.vector.z < 9.0E-6 {
                     if ps.uncertainty.stuck_on_edge.has_occurred_since(2) {
                         let mut kept = v.clone();
@@ -324,13 +390,13 @@ impl PredictionEngine {
             Self::float_boat(ps, world, entities, vehicle_data, &mut velocities);
         }
 
-        // Water swimming Y transform
+        // Jumps BEFORE `transform_swimming_vectors` verbatim from `PredictionEngineWater.java:103-112`!
+        Self::add_jumps(kind, &mut velocities, ps, world, entities, packet_state);
+
+        // Water swimming Y transform AFTER `add_jumps`!
         if matches!(kind, EngineKind::Water { .. }) {
             Self::transform_swimming_vectors(ps, entities, &mut velocities);
         }
-
-        // Jumps
-        Self::add_jumps(kind, &mut velocities, ps, world, entities, packet_state);
 
         velocities
     }
@@ -402,6 +468,24 @@ impl PredictionEngine {
                 }
             }
             EngineKind::Water { .. } | EngineKind::Lava => {
+                let is_water = matches!(kind, EngineKind::Water { .. });
+                let fluid_h = if is_water {
+                    ps.fluid_height_water
+                } else {
+                    ps.fluid_height_lava
+                };
+                let can_shallow_jump = fluid_h <= 0.4 && ps.last_on_ground && !ps.on_ground;
+                let jump_boost = entities.entity_in_control().potion_amplifier(effect_ids::JUMP_BOOST);
+                let on_honey = if can_shallow_jump {
+                    BlockProperties::on_honey_block(
+                        Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
+                        ps.main_supporting_block,
+                        world,
+                    )
+                } else {
+                    false
+                };
+                let jump_strength = entities.self_entity.attributes.jump_strength.get() as f32;
                 let snap = velocities.clone();
                 for v in snap {
                     let mut jv = v.vector;
@@ -411,6 +495,20 @@ impl PredictionEngine {
                         jv.y += 0.04_f32 as f64;
                     }
                     velocities.push(v.return_new_modified(jv, VectorType::Jump));
+                    // Shallow water/lava ground jump (`PredictionEngineWater.java:86-90`, `PredictionEngineLava.java:22-26`)
+                    if can_shallow_jump {
+                        let mut sjv = v.vector;
+                        jump_from_ground(
+                            &mut sjv,
+                            jump_strength,
+                            on_honey,
+                            jump_boost,
+                            ps.is_sprinting,
+                            ps.yaw,
+                            &ps.trig,
+                        );
+                        velocities.push(v.return_new_modified(sjv, VectorType::Jump));
+                    }
                 }
             }
             EngineKind::Boat => {}
@@ -472,7 +570,7 @@ impl PredictionEngine {
         velocities: &mut Vec<VectorData>,
     ) {
         if entities.self_entity.riding.is_some()
-            || !(ps.was_eye_in_water || ps.is_swimming || ps.was_swimming)
+            || !(ps.was_eye_in_water || ps.eye_in_water_current || ps.is_swimming || ps.was_swimming)
         {
             return;
         }
@@ -555,16 +653,50 @@ impl PredictionEngine {
             == "scaffolding";
         match kind {
             EngineKind::Elytra => {
-                for _ in 0..2 {
-                    ps.trig.toggle_fast_math();
-                    for v in start_vectors {
-                        let look = ReachUtils::get_look(ps.yaw, ps.pitch, &ps.trig);
-                        let g = entities.self_entity.attributes.gravity.get();
-                        let slow_falling = entities.self_entity.has_potion(effect_ids::SLOW_FALLING);
-                        let mut nv = Self::get_elytra_movement(v.vector, look, ps.pitch, g, slow_falling, &ps.trig);
-                        nv = nv.mul_components(0.99_f32 as f64, 0.98_f32 as f64, 0.99_f32 as f64);
-                        out.push(v.return_new_modified(nv, VectorType::InputResult));
+                // Verbatim `PredictionEngineElytra.java:78-119`: apply stuck-speed BEFORE `(0.99, 0.98, 0.99)` drag!
+                let mut mults = Vec::with_capacity(5);
+                if ps.should_simulate_stuck_speed {
+                    if ps.min_stuck_speed_multiplier_mask == 0 || !config.force_stuck_speed {
+                        mults.push(StuckSpeed::NONE);
                     }
+                    if !mults.iter().any(|m| m.index == ps.stuck_speed_multiplier.index) {
+                        mults.push(ps.stuck_speed_multiplier);
+                    }
+                    for s in StuckSpeed::all_non_none() {
+                        if (ps.stuck_speed_multiplier_mask & s.index) != 0
+                            && !mults.iter().any(|m| m.index == s.index)
+                        {
+                            mults.push(s);
+                        }
+                    }
+                } else {
+                    mults.push(ps.stuck_speed_multiplier);
+                    if !config.force_stuck_speed && ps.stuck_speed_multiplier.index != 0 {
+                        mults.push(StuckSpeed::NONE);
+                    }
+                }
+                for _ in 0..2 {
+                    let look = ReachUtils::get_look(ps.yaw, ps.pitch, &ps.trig);
+                    let g = entities.self_entity.attributes.gravity.get();
+                    let slow_falling = entities.self_entity.has_potion(effect_ids::SLOW_FALLING);
+                    for v in start_vectors {
+                        let base_vec = Self::get_elytra_movement(v.vector, look, ps.pitch, g, slow_falling, &ps.trig);
+                        let base_res = v.return_new_modified(base_vec, VectorType::InputResult);
+                        for &m in &mults {
+                            let mut cand = if m.index != 0 {
+                                base_res.return_new_modified(
+                                    base_res.vector.mul_components(m.x, m.y, m.z),
+                                    VectorType::StuckMultiplier,
+                                )
+                            } else {
+                                base_res.clone()
+                            };
+                            cand.stuck_speed_multiplier = m;
+                            let dragged = cand.vector.mul_components(0.99_f32 as f64, 0.98_f32 as f64, 0.99_f32 as f64);
+                            out.push(cand.return_new_modified(dragged, VectorType::InputResult));
+                        }
+                    }
+                    ps.trig.toggle_fast_math();
                 }
             }
             EngineKind::Boat => {
@@ -651,7 +783,7 @@ impl PredictionEngine {
                                 if loop_slow == 1 && !v.is_zero_point_zero_three && config.force_slow_movement {
                                     continue;
                                 }
-                                let inp = ModernInputTransformer::transform_inputs_to_vector(
+                                let inp = ModernInputTransformer::transform_inputs_to_vector_versioned(
                                     strafe,
                                     0.0,
                                     fwd,
@@ -659,6 +791,7 @@ impl PredictionEngine {
                                     ps.sneaking_speed_multiplier,
                                     use_flag,
                                     in_vehicle,
+                                    ps.client_version,
                                 );
                                 let move_vec = ModernInputTransformer::movement_result_from_input(
                                     inp, speed, ps.yaw, &ps.trig,
@@ -694,13 +827,20 @@ impl PredictionEngine {
         handle_climb: bool,
         on_scaffolding: bool,
     ) {
-        let mut mults = Vec::new();
+        let mut mults = Vec::with_capacity(5);
         if ps.should_simulate_stuck_speed {
             if ps.min_stuck_speed_multiplier_mask == 0 || !config.force_stuck_speed {
                 mults.push(StuckSpeed::NONE);
             }
+            // Verbatim `PredictionEngine.java:835`: ALWAYS include current `ps.stuck_speed_multiplier`
+            // (crucial when exiting cobweb / sweet berry bush / powder snow!).
+            if !mults.iter().any(|m| m.index == ps.stuck_speed_multiplier.index) {
+                mults.push(ps.stuck_speed_multiplier);
+            }
             for s in StuckSpeed::all_non_none() {
-                if (ps.stuck_speed_multiplier_mask & s.index) != 0 {
+                if (ps.stuck_speed_multiplier_mask & s.index) != 0
+                    && !mults.iter().any(|m| m.index == s.index)
+                {
                     mults.push(s);
                 }
             }
@@ -738,11 +878,14 @@ impl PredictionEngine {
         entities: &CompensatedEntities,
         packet_state: &mut PacketStateData,
         vd: &VehicleData,
+        fireworks: &CompensatedFireworks,
         inv: &CompensatedInventory,
         config: &GrimConfig,
         likely_exp: Option<&VelocityData>,
         first_bread_exp: Option<&VelocityData>,
     ) {
+        let in_vehicle = entities.self_entity.riding.is_some();
+        let wearing_boots = ps.wearing_leather_boots(inv, in_vehicle);
         let mut pt3 = vec![VectorData::new(
             if ps.point_three.controls_vertical_movement(ps) {
                 Vec3d::ZERO
@@ -761,16 +904,17 @@ impl PredictionEngine {
         // Swim-hop inside 0.03 (`PredictionEngine.java:256`)
         if ps.point_three.is_near_fluid
             && !ps.on_ground
-            && !Collisions::is_empty(
+            && !Collisions::is_empty_versioned(
                 world,
                 ps.bounding_box.expand(0.4, 0.0, 0.4),
                 ps.last_x,
                 ps.last_y,
                 ps.last_z,
                 ps.is_sneaking,
-                false,
+                wearing_boots,
                 ps.fall_distance,
-                entities.self_entity.riding.is_some(),
+                in_vehicle,
+                ps.client_version,
             )
         {
             pt3.push(VectorData::new(
@@ -784,21 +928,35 @@ impl PredictionEngine {
             Self::transform_swimming_vectors(ps, entities, &mut pt3);
         }
 
-        // Climbable 0.03 possibility (`PredictionEngine.java:271-278`):
-        // lets players pause/resume climbing on a ladder/vine/scaffolding without falsing Simulation.
+        // Climbable 0.03 possibility (`PredictionEngine.java:271-278`)
         if ps.point_three.is_near_climbable {
             let mut hacky_climb = Vec3d::new(0.0, 0.2, 0.0);
             let ctrl = entities.entity_in_control();
             let lev = ctrl.potion_amplifier(effect_ids::LEVITATION);
             let sf = ctrl.has_potion(effect_ids::SLOW_FALLING);
             let air_mod = ctrl.attributes.air_drag_modifier.get() as f32;
-            Self::static_normal_end_of_tick(ps, &mut hacky_climb, 0.2, lev, sf, air_mod);
+            let base_g = ctrl.attributes.gravity.get();
+            Self::static_normal_end_of_tick(ps, &mut hacky_climb, 0.2, base_g, lev, sf, air_mod);
             pt3.push(VectorData::new(hacky_climb, VectorType::ZeroPointZeroThree));
         }
 
-        // Jumps and explosions from a 0.03 / stopped tick (`PredictionEngine.java:281-288`)
+        // Jumps, explosions, fireworks, and riptide from a 0.03 / stopped tick (`PredictionEngine.java:281-290`)
         Self::add_jumps(kind, &mut pt3, ps, world, entities, packet_state);
         Self::add_explosions(&mut pt3, likely_exp, first_bread_exp);
+
+        // Firework boost possibilities on 0.03 ticks (`PredictionEngine.java:344-374`)
+        let max_fw = fireworks.max_fireworks_applied_possible().min(8);
+        if max_fw > 0 && ps.is_gliding {
+            let snap = pt3.clone();
+            let look = ReachUtils::get_look(ps.yaw, ps.pitch, &ps.trig);
+            for v in snap {
+                let mut cur = v.vector;
+                for _ in 0..max_fw {
+                    cur = CompensatedFireworks::boost(cur, look);
+                    pt3.push(v.return_new_modified(cur, VectorType::Firework));
+                }
+            }
+        }
 
         if packet_state.trying_to_riptide {
             let lvl = inv.held_item().riptide_level.max(inv.off_hand().riptide_level);
@@ -861,6 +1019,7 @@ impl PredictionEngine {
         ps: &mut PhysicsState,
         vec: &mut Vec3d,
         falling_y: f64,
+        base_gravity: f64,
         levitation_amp: Option<i32>,
         has_slow_falling: bool,
         air_drag_mod: f32,
@@ -870,7 +1029,7 @@ impl PredictionEngine {
             adjusted_y += (0.05 * f64::from(amp + 1) - vec.y) * 0.2;
             ps.fall_distance = 0.0;
         } else if ps.has_gravity {
-            let g = BlockProperties::effective_gravity(falling_y, ps.gravity, has_slow_falling);
+            let g = BlockProperties::effective_gravity(falling_y, base_gravity, has_slow_falling);
             adjusted_y -= g;
         }
         let drag_y = f64::from(BlockProperties::modified_air_drag(0.98_f32, air_drag_mod));
@@ -879,13 +1038,18 @@ impl PredictionEngine {
         vec.z *= f64::from(ps.friction);
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn handle_starting_velocity_uncertainty(
         ps: &mut PhysicsState,
         data: &VectorData,
         target: Vec3d,
+        world: &CompensatedWorld,
         entities: &CompensatedEntities,
+        wearing_boots: bool,
     ) -> Vec3d {
+        let in_vehicle = entities.self_entity.riding.is_some();
+        let riding_is_living = entities.riding_entity().is_some_and(|r| r.is_living);
         let avg_coll = f64::from(ps.uncertainty.max_colliding());
         let mut add_h = ps.uncertainty.offset_horizontal(data, ps) + ps.uncertainty.last_horizontal_offset;
         let mut add_v = ps.uncertainty.offset_vertical(data, ps) + ps.uncertainty.last_vertical_offset;
@@ -910,7 +1074,7 @@ impl PredictionEngine {
             bonus_y += 0.1;
         }
         add_h += ps.point_three.horizontal_fluid_uncertainty(data);
-        if ps.point_three.is_certainly_stuck_vertically()
+        if ps.point_three.is_certainly_stuck_vertically(ps, data)
             && !ps.last_on_ground
             && !ps.on_ground_uncertain
             && !ps.last_packet_was_ground_packet
@@ -918,75 +1082,139 @@ impl PredictionEngine {
             add_v = 0.0;
         }
 
-        let mut min_v = Vec3d::new(
+        let mut box_ = Aabb::new(
             data.vector.x + ps.uncertainty.x_negative_uncertainty - add_h - avg_coll * 0.08,
             data.vector.y - bonus_y + ps.uncertainty.y_negative_uncertainty - add_v,
             data.vector.z + ps.uncertainty.z_negative_uncertainty - add_h - avg_coll * 0.08,
-        );
-        let mut max_v = Vec3d::new(
             data.vector.x + ps.uncertainty.x_positive_uncertainty + add_h + avg_coll * 0.08,
             data.vector.y + bonus_y + ps.uncertainty.y_positive_uncertainty + add_v,
             data.vector.z + ps.uncertainty.z_positive_uncertainty + add_h + avg_coll * 0.08,
         );
 
+        // 1. `onGroundUncertain` landing Y-reset (`PredictionEngine.java:604-612`)
+        if ps.on_ground_uncertain && data.vector.y < 0.0 {
+            box_ = box_.expand_to_absolute_coordinates(box_.min_x, 0.0, box_.min_z);
+        }
+
+        // 2. Levitation bounds (`PredictionEngine.java:652-659`)
+        if ps.point_three.max_positive_levitation != i32::MIN {
+            let py_lev = ps.point_three.positive_levitation(data.vector.y);
+            box_ = box_.combine_to_minimum(data.vector.x, py_lev, data.vector.z);
+        }
+        if ps.point_three.min_negative_levitation != i32::MAX {
+            let ny_lev = ps.point_three.negative_levitation(data.vector.y);
+            box_ = box_.combine_to_minimum(data.vector.x, ny_lev, data.vector.z);
+        }
+
+        // 3. Fishing rod pull box (`PredictionEngine.java:661-667`)
+        if let Some(rod) = ps.uncertainty.fishing_rod_pull_box {
+            box_.min_x += rod.min_x;
+            box_.min_y += rod.min_y;
+            box_.min_z += rod.min_z;
+            box_.max_x += rod.max_x;
+            box_.max_y += rod.max_y;
+            box_.max_z += rod.max_z;
+        }
+
+        // 4. CRITICAL: Slime horizontal slowdown & sneak-edge backoff (`PredictionEngine.java:669-675`)
+        if ps.uncertainty.stuck_on_edge.has_occurred_since(0) || ps.uncertainty.influenced_by_slime() {
+            box_ = box_.expand_to_absolute_coordinates(0.0, box_.max_y, 0.0);
+        }
+
         let mut pt3 = ps.point_three.clone();
         let grav_off = pt3.additional_vertical_uncertainty(data, ps, entities);
         ps.point_three = pt3;
         if grav_off > 0.0 {
-            max_v.y += grav_off;
+            box_.max_y += grav_off;
         } else {
-            min_v.y += grav_off;
+            box_.min_y += grav_off;
         }
-        min_v.y -= ps.point_three.vertical_fluid_uncertainty(data);
+        box_.min_y -= ps.point_three.vertical_fluid_uncertainty(data);
         let bub = ps.point_three.vertical_bubble_uncertainty(data);
-        min_v.y -= bub;
-        max_v.y += bub;
+        box_.min_y -= bub;
+        box_.max_y += bub;
         if !ps.point_three.can_predict_next_vertical_movement() {
-            min_v.y -= entities.self_entity.attributes.gravity.get();
+            box_.min_y -= entities.self_entity.attributes.gravity.get();
         }
         if ps.uncertainty.influenced_by_bouncy_block()
             && ps.uncertainty.this_tick_slime_block_uncertainty != 0.0
             && !data.is_jump
+            && !(in_vehicle && riding_is_living)
         {
-            max_v.y = max_v.y.max(ps.uncertainty.this_tick_slime_block_uncertainty);
-            min_v.y = min_v.y.min(0.0);
+            box_.max_y = box_.max_y.max(ps.uncertainty.this_tick_slime_block_uncertainty);
+            box_.min_y = box_.min_y.min(0.0);
         }
         if data.is_zero_point_zero_three && data.is_swim_hop {
-            min_v.y -= 0.06;
+            box_.min_y -= 0.06;
         }
-        min_v.x += ps.sneaking_estimator.hidden_min_x;
-        max_v.x += ps.sneaking_estimator.hidden_max_x;
-        min_v.z += ps.sneaking_estimator.hidden_min_z;
-        max_v.z += ps.sneaking_estimator.hidden_max_z;
-        if px != 0.0 {
-            min_v.x = (min_v.x - px).min(px);
-            max_v.x = (max_v.x + px).max(px);
-        }
-        if py != 0.0 {
-            min_v.y = (min_v.y - py).min(py);
-            max_v.y = (max_v.y + py).max(py);
-        }
-        if pz != 0.0 {
-            min_v.z = (min_v.z - pz).min(pz);
-            max_v.z = (max_v.z + pz).max(pz);
+        box_.min_x += ps.sneaking_estimator.hidden_min_x;
+        box_.max_x += ps.sneaking_estimator.hidden_max_x;
+        box_.min_z += ps.sneaking_estimator.hidden_min_z;
+        box_.max_z += ps.sneaking_estimator.hidden_max_z;
+
+        // 5. Vehicle switch / hard-colliding entity / 0.03 ceiling-hit (`PredictionEngine.java:699-701`)
+        let ceiling_003 = !in_vehicle
+            && data.vector.y > 0.0
+            && data.is_zero_point_zero_three
+            && !Collisions::is_empty_versioned(
+                world,
+                ps.bounding_box
+                    .expand(ps.movement_threshold(), 0.0, ps.movement_threshold())
+                    .offset(0.0, data.vector.y, 0.0),
+                ps.last_x,
+                ps.last_y,
+                ps.last_z,
+                ps.is_sneaking,
+                wearing_boots,
+                ps.fall_distance,
+                false,
+                ps.client_version,
+            );
+        if ps.uncertainty.last_vehicle_switch.has_occurred_since(1)
+            || ps.uncertainty.last_hard_colliding_lerping_entity.has_occurred_since(2)
+            || ceiling_003
+        {
+            box_ = box_.expand_to_absolute_coordinates(0.0, 0.0, 0.0);
         }
 
-        Aabb::new(min_v.x, min_v.y, min_v.z, max_v.x, max_v.y, max_v.z).cut_vector(target)
+        if px != 0.0 {
+            box_.min_x = (box_.min_x - px).min(px);
+            box_.max_x = (box_.max_x + px).max(px);
+        }
+        if py != 0.0 {
+            box_.min_y = (box_.min_y - py).min(py);
+            box_.max_y = (box_.max_y + py).max(py);
+        }
+        if pz != 0.0 {
+            box_.min_z = (box_.min_z - pz).min(pz);
+            box_.max_z = (box_.max_z + pz).max(pz);
+        }
+
+        box_.cut_vector(target)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn do_predictions(
         candidates: &mut [VectorData],
+        speed: f32,
         ps: &mut PhysicsState,
         world: &CompensatedWorld,
         entities: &CompensatedEntities,
+        inv: &CompensatedInventory,
         packet_state: &PacketStateData,
+        config: &GrimConfig,
+        has_likely_kb: bool,
+        has_likely_exp: bool,
+        kb_offset_to_flag: f64,
+        exp_offset_to_flag: f64,
         disallow_stepping: bool,
         on_kb_analysis: &mut impl FnMut(f64, bool),
         on_exp_analysis: &mut impl FnMut(f64, bool),
         on_noslow_analysis: &mut impl FnMut(f64),
     ) -> (Vec3d, bool) {
         let in_vehicle = entities.self_entity.riding.is_some();
+        let self_dead = entities.self_entity.is_dead;
+        let wearing_boots = ps.wearing_leather_boots(inv, in_vehicle);
         let actual = ps.actual_movement;
         candidates.sort_by(|a, b| {
             let score = |v: &VectorData| -> i32 {
@@ -1010,27 +1238,36 @@ impl PredictionEngine {
         let orig_bb = ps.bounding_box;
         let pt3_bb = Aabb::from_pos_size(ps.last_x, ps.last_y, ps.last_z, 0.6, 0.6);
         let step_h = ps.max_up_step(entities);
+        let original_client_vel_y = ps.start_tick_client_vel.y;
         let mut best_input = f64::MAX;
         let mut best_vel = VectorData::new(Vec3d::ZERO, VectorType::Normal);
         let mut best_before = Vec3d::ZERO;
         let mut best_real_before = Vec3d::ZERO;
-        let mut best_stepped = false;
+        let mut best_kb_offset = f64::MAX;
+        let mut best_exp_offset = f64::MAX;
         ps.skipped_tick_in_actual_movement = false;
 
         for cand in candidates.iter() {
-            let real_primary = Self::handle_starting_velocity_uncertainty(ps, cand, actual, entities);
+            let real_primary = Self::handle_starting_velocity_uncertainty(
+                ps,
+                cand,
+                actual,
+                world,
+                entities,
+                wearing_boots,
+            );
             let test_bb = if cand.is_zero_point_zero_three {
                 pt3_bb
             } else {
                 orig_bb
             };
-            // Seeking wall collisions with +-COLLISION_EPSILON
-            let sx = real_primary.x.signum();
-            let sz = real_primary.z.signum();
+            // CRITICAL FIX: Java `Math.signum(0.0) == 0.0` (NOT Rust `f64::signum(0.0) == 1.0`!)
+            let sx = GrimMath::signum_java(real_primary.x);
+            let sz = GrimMath::signum_java(real_primary.z);
             let sy = if in_vehicle && cand.is_knockback && cand.vector.y == 0.0 {
                 0.0
             } else if in_vehicle {
-                real_primary.y.signum()
+                GrimMath::signum_java(real_primary.y)
             } else if real_primary.y > 0.0 {
                 1.0
             } else {
@@ -1041,22 +1278,35 @@ impl PredictionEngine {
                 real_primary.y + sy * COLLISION_EPSILON,
                 real_primary.z + sz * COLLISION_EPSILON,
             );
-            let (mut out_vec, stepped) = Collisions::collide(
+            let mut is_step = ps.uncertainty.is_step_movement;
+            let (mut out_vec, _) = Collisions::collide_ex(
                 world,
                 test_bb,
                 Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
                 actual,
                 test_vec,
-                cand.vector.y,
+                original_client_vel_y,
                 step_h,
                 ps.last_on_ground,
                 cand.is_zero_point_zero_three,
                 ps.is_sneaking,
-                false,
+                wearing_boots,
                 ps.fall_distance,
                 in_vehicle,
                 disallow_stepping,
+                ps.client_version,
+                &mut is_step,
+                |dy, ry, stepped_now| {
+                    if stepped_now {
+                        false
+                    } else {
+                        ps.would_collision_result_flag_ground_spoof(dy, ry, in_vehicle, self_dead)
+                    }
+                },
             );
+            // Sticky `is_step_movement` across candidates verbatim from `Collisions.java:136`!
+            ps.uncertainty.is_step_movement = is_step;
+
             let mut primary = test_vec;
             if out_vec.x == test_vec.x {
                 primary.x -= sx * COLLISION_EPSILON;
@@ -1076,29 +1326,71 @@ impl PredictionEngine {
                 ps.skipped_tick_in_actual_movement = true;
             }
             let reduced = ps.uncertainty.reduce_offset(acc.sqrt(), in_vehicle, false);
+            let mut ignore_for_prediction = false;
             if cand.is_knockback {
                 on_kb_analysis(reduced, cand.is_first_bread_kb);
+                if !cand.is_first_bread_kb {
+                    best_kb_offset = best_kb_offset.min(reduced);
+                } else if reduced > kb_offset_to_flag {
+                    ignore_for_prediction = true;
+                }
+                if !ps.kb_point_three && reduced <= kb_offset_to_flag {
+                    let pt3 = ps.point_three.clone();
+                    if pt3.determine_can_skip_tick(
+                        ps,
+                        speed,
+                        std::slice::from_ref(cand),
+                        world,
+                        entities,
+                        inv,
+                        false,
+                        config,
+                    ) {
+                        ps.kb_point_three = true;
+                    }
+                }
             }
             if cand.is_explosion {
                 on_exp_analysis(reduced, cand.is_first_bread_explosion);
+                if !cand.is_first_bread_explosion {
+                    best_exp_offset = best_exp_offset.min(reduced);
+                } else if reduced > exp_offset_to_flag {
+                    ignore_for_prediction = true;
+                }
+                if !ps.exp_point_three && reduced <= exp_offset_to_flag {
+                    let pt3 = ps.point_three.clone();
+                    if pt3.determine_can_skip_tick(
+                        ps,
+                        speed,
+                        std::slice::from_ref(cand),
+                        world,
+                        entities,
+                        inv,
+                        false,
+                        config,
+                    ) {
+                        ps.exp_point_three = true;
+                    }
+                }
             }
             if packet_state.is_slowed_by_using_item() && !cand.is_flip_item {
                 on_noslow_analysis(reduced);
             }
 
-            if acc < best_input {
+            if !ignore_for_prediction && acc < best_input {
                 let mut picked = cand.return_new_modified(out_vec, VectorType::BestVelPicked);
                 picked.pre_uncertainty = Some(Box::new(cand.clone()));
                 best_vel = picked;
                 best_before = primary;
                 best_real_before = real_primary;
-                best_stepped = stepped;
-                if ps.would_collision_result_flag_ground_spoof(primary.y, out_vec.y, in_vehicle, entities.self_entity.is_dead) {
+                if ps.would_collision_result_flag_ground_spoof(primary.y, out_vec.y, in_vehicle, self_dead) {
                     acc += 0.0001 * 0.0001;
                 }
                 best_input = acc;
             }
-            if best_input < 1.0E-5 * 1.0E-5 {
+            let kb_would_flag = has_likely_kb && best_kb_offset > kb_offset_to_flag;
+            let exp_would_flag = has_likely_exp && best_exp_offset > exp_offset_to_flag;
+            if best_input < 1.0E-5 * 1.0E-5 && !kb_would_flag && !exp_would_flag {
                 break;
             }
         }
@@ -1110,23 +1402,52 @@ impl PredictionEngine {
         if ps.predicted_velocity.is_zero_point_zero_three {
             ps.skipped_tick_in_actual_movement = true;
         }
-        (best_before, best_stepped)
+        (best_before, ps.uncertainty.is_step_movement)
     }
 
     #[must_use]
-    pub fn can_swim_hop(ps: &PhysicsState, world: &CompensatedWorld, entities: &CompensatedEntities) -> bool {
+    pub fn can_swim_hop(
+        ps: &PhysicsState,
+        world: &CompensatedWorld,
+        entities: &CompensatedEntities,
+        inv: &CompensatedInventory,
+    ) -> bool {
         if entities.riding_entity().is_some_and(|r| r.kind == EntityKind::Boat) {
             return false;
         }
-        if entities.self_entity.riding.is_none() && !ps.is_jumping && !ps.is_swimming {
+        let in_vehicle = entities.self_entity.riding.is_some();
+        // Verbatim `PredictionEngine.java:891-893`: `!isJumping && !isSwimming` gate is `>= 26.4` ONLY!
+        if !in_vehicle
+            && ps.client_version >= JavaMinecraftVersion::V_26_4
+            && !ps.is_jumping
+            && !ps.is_swimming
+        {
             return false;
         }
-        let old_bb = Aabb::from_pos_size(ps.last_x, ps.last_y, ps.last_z, 0.6, 1.8).expand_uniform(0.1);
+        let scale = entities.self_entity.attributes.scale.get() as f32;
+        let (w, h) = if let Some(r) = entities.riding_entity() {
+            (r.width, r.height)
+        } else {
+            (ps.pose.width() * scale, ps.pose.height() * scale)
+        };
+        let old_bb = Aabb::from_pos_size(ps.last_x, ps.last_y, ps.last_z, w, h).expand_uniform(0.1);
         if !world.contains_liquid(old_bb) {
             return false;
         }
-        let new_bb = Aabb::from_pos_size(ps.x, ps.y, ps.z, 0.6, 1.8).expand(0.5, 0.03, 0.5);
+        let new_bb = Aabb::from_pos_size(ps.x, ps.y, ps.z, w, h).expand(0.5, 0.03, 0.5);
+        let wearing_boots = ps.wearing_leather_boots(inv, in_vehicle);
         ps.uncertainty.last_hard_colliding_lerping_entity.has_occurred_since(3)
-            || !Collisions::is_empty(world, new_bb, ps.last_x, ps.last_y, ps.last_z, false, false, 0.0, entities.self_entity.riding.is_some())
+            || !Collisions::is_empty_versioned(
+                world,
+                new_bb,
+                ps.last_x,
+                ps.last_y,
+                ps.last_z,
+                ps.is_sneaking,
+                wearing_boots,
+                ps.fall_distance,
+                in_vehicle,
+                ps.client_version,
+            )
     }
 }

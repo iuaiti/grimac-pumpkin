@@ -61,8 +61,14 @@ pub enum LatencyTask {
         entity_id: i32,
         health: Option<f32>,
         slime_size: Option<i32>,
+        attached_entity_id: Option<i32>,
     },
     RemoveEntities(Vec<i32>),
+    RemoveFireworks(Vec<i32>),
+    BlockEvent {
+        ev: crate::outbound::DecodedBlockEvent,
+        tx_sent: i32,
+    },
     SetPassengers {
         vehicle_id: i32,
         passengers: Vec<i32>,
@@ -85,6 +91,7 @@ pub enum LatencyTask {
         entity_id: Option<i32>,
         min_y: i32,
         height: i32,
+        fast_lava: bool,
         gamemode: pumpkin_util::GameMode,
         data_kept: u8,
         is_respawn: bool,
@@ -123,6 +130,7 @@ pub enum LatencyTask {
         frozen_ticks: Option<i32>,
         is_riptide: Option<bool>,
         active_use: Option<(bool, bool)>, // (is_active, is_offhand)
+        sleeping_pos: Option<Option<(f64, f64, f64)>>,
         marked_tx: i32,
     },
     SetFood(i32),

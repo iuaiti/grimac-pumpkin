@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 
 use pumpkin_protocol::codec::lp_vector_3d::LpVector3d;
+use pumpkin_util::version::JavaMinecraftVersion;
 
 use crate::config::GrimConfig;
 use crate::data::{PredictionComplete, VectorData, VelocityData};
@@ -23,6 +24,16 @@ pub fn round_trip_lp_vector(v: Vec3d) -> Vec3d {
         }
     }
     v
+}
+
+/// Quantizes velocity through `<= 1.21.7` legacy `i16 / 8000` wire format (`VectorPrecisionConverter.lpToLegacy`).
+#[must_use]
+pub fn round_trip_legacy_vector(v: Vec3d) -> Vec3d {
+    let q = |c: f64| -> f64 {
+        let scaled = (c.clamp(-3.9, 3.9) * 8000.0).trunc() as i32;
+        f64::from(scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX))) / 8000.0
+    };
+    Vec3d::new(q(v.x), q(v.y), q(v.z))
 }
 
 #[derive(Debug)]
@@ -117,13 +128,25 @@ impl VelocityChecks {
         self.explosion.setback_vl = cfg.explosion.setback_vl;
     }
 
-    pub fn add_knockback(&mut self, entity_id: i32, tx: i32, is_setback: bool, mut vel: Vec3d) {
-        if vel.y == -0.04 {
-            vel.y += 1.0 / 8000.0;
-        }
-        let quantized = round_trip_lp_vector(vel);
+    pub fn add_knockback_versioned(
+        &mut self,
+        entity_id: i32,
+        tx: i32,
+        is_setback: bool,
+        vel: Vec3d,
+        client_version: JavaMinecraftVersion,
+    ) {
+        let quantized = if client_version <= JavaMinecraftVersion::V_1_21_7 {
+            round_trip_legacy_vector(vel)
+        } else {
+            round_trip_lp_vector(vel)
+        };
         self.kb_first_bread_map
             .push_back(VelocityData::new(entity_id, tx, is_setback, quantized));
+    }
+
+    pub fn add_knockback(&mut self, entity_id: i32, tx: i32, is_setback: bool, vel: Vec3d) {
+        self.add_knockback_versioned(entity_id, tx, is_setback, vel, JavaMinecraftVersion::V_26_4_1);
     }
 
     pub fn add_explosion(&mut self, tx: i32, is_setback: bool, vel: Vec3d) {
@@ -187,21 +210,25 @@ impl VelocityChecks {
         if kb.is_some() {
             self.likely_kb = kb;
         }
-        if let Some(ref fb) = self.kb_first_bread_only
-            && fb.entity_id == controlling_id
-        {
-            self.first_bread_kb = Some(fb.clone());
-        }
+        self.first_bread_kb = self
+            .kb_first_bread_only
+            .as_ref()
+            .filter(|fb| fb.entity_id == controlling_id)
+            .cloned();
         if let Some(exp) = self.exp_last_known_taken.take() {
-            self.likely_exp = Some(exp);
+            // Sum multiple explosions arriving before a position packet instead of overwriting!
+            if let Some(ref mut prev) = self.likely_exp {
+                prev.vector += exp.vector;
+            } else {
+                self.likely_exp = Some(exp);
+            }
         }
-        if let Some(ref fb) = self.exp_first_bread_added {
-            self.first_bread_exp = Some(fb.clone());
-        }
+        self.first_bread_exp = self.exp_first_bread_added.clone();
     }
 
-    pub fn on_kb_analysis(&mut self, offset: f64, is_first_bread: bool) {
-        if is_first_bread && let Some(ref mut fb) = self.first_bread_kb {
+    /// Verbatim `KnockbackHandler.java:166-173`: any matching KB reduces BOTH `first_bread_kb` and `likely_kb`.
+    pub fn on_kb_analysis(&mut self, offset: f64, _is_first_bread: bool) {
+        if let Some(ref mut fb) = self.first_bread_kb {
             fb.offset = fb.offset.min(offset);
         }
         if let Some(ref mut kb) = self.likely_kb {
@@ -209,8 +236,9 @@ impl VelocityChecks {
         }
     }
 
-    pub fn on_exp_analysis(&mut self, offset: f64, is_first_bread: bool) {
-        if is_first_bread && let Some(ref mut fb) = self.first_bread_exp {
+    /// Verbatim `ExplosionHandler.java:164-171`: any matching explosion reduces BOTH `first_bread_exp` and `likely_exp`.
+    pub fn on_exp_analysis(&mut self, offset: f64, _is_first_bread: bool) {
+        if let Some(ref mut fb) = self.first_bread_exp {
             fb.offset = fb.offset.min(offset);
         }
         if let Some(ref mut exp) = self.likely_exp {
@@ -233,17 +261,33 @@ impl VelocityChecks {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_prediction_complete(
         &mut self,
         complete: &PredictionComplete,
         predicted: &VectorData,
         self_dead: bool,
+        in_vehicle: bool,
+        client_version: JavaMinecraftVersion,
+        kb_point_three: bool,
+        exp_point_three: bool,
         flags: &mut Vec<FlagEvent>,
         disable_grim: bool,
         exp_enabled: bool,
         global_no_setback: bool,
     ) -> bool {
         let mut need_setback = false;
+        self.kb_point_three |= kb_point_three;
+        self.exp_point_three |= exp_point_three;
+        // On `< 26.4`, players inside vehicles do not take explosion knockback (`MovementCheckRunner.java:301`).
+        if in_vehicle && client_version < JavaMinecraftVersion::V_26_4 {
+            if let Some(ref mut exp) = self.likely_exp {
+                exp.offset = 0.0;
+            }
+            if let Some(ref mut fb) = self.first_bread_exp {
+                fb.offset = 0.0;
+            }
+        }
         // --- KnockbackHandler ---
         if !complete.checked || complete.data.is_teleport {
             self.force_exempt();

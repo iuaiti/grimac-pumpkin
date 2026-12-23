@@ -3,8 +3,8 @@
 
 use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::{
-    AttackRangeImpl, ConsumableImpl, EnchantmentsImpl, GliderImpl, MaxDamageImpl,
-    MinimumAttackChargeImpl,
+    AttackRangeImpl, ConsumableImpl, EnchantmentsImpl, EquipmentSlot, EquippableImpl, GliderImpl,
+    MaxDamageImpl, MinimumAttackChargeImpl,
 };
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::enchantment::Enchantment;
@@ -18,6 +18,7 @@ use pumpkin_protocol::codec::lp_vector_3d::LpVector3d;
 use pumpkin_protocol::java::client::play::CRespawn;
 use pumpkin_protocol::ser::{NetworkReadExt, NetworkReadSliceExt};
 use pumpkin_util::GameMode;
+use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::version::JavaMinecraftVersion;
 use uuid::Uuid;
 
@@ -125,6 +126,10 @@ pub struct MetadataPatch {
     pub active_use: Option<(bool, bool)>,
     pub health: Option<f32>,
     pub slime_size: Option<i32>,
+    /// Firework rocket `ATTACHED_TO_TARGET` (index `9`, `OPTIONAL_UNSIGNED_INT`).
+    pub attached_entity_id: Option<i32>,
+    /// LivingEntity `SLEEPING_POS_ID` (index `14`, `OPTIONAL_BLOCK_POS`).
+    pub sleeping_pos: Option<Option<(f64, f64, f64)>>,
 }
 
 impl MetadataPatch {
@@ -139,7 +144,35 @@ impl MetadataPatch {
             || self.active_use.is_some()
             || self.health.is_some()
             || self.slime_size.is_some()
+            || self.attached_entity_id.is_some()
+            || self.sleeping_pos.is_some()
     }
+}
+
+/// Decoded `BLOCK_EVENT` payload (pistons, shulker boxes).
+#[derive(Debug, Clone, Copy)]
+pub struct DecodedBlockEvent {
+    pub pos: BlockPos,
+    pub action_id: u8,
+    pub action_param: u8,
+    pub block_id: u16,
+}
+
+/// Decode `BLOCK_EVENT` across `1.21.4..=26.4.1`.
+pub fn decode_block_event_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<DecodedBlockEvent> {
+    let pos = buf.get_block_pos(&wire_version).ok()?;
+    let action_id = buf.get_u8().ok()?;
+    let action_param = buf.get_u8().ok()?;
+    let block_id = buf.get_var_int().ok()?.0 as u16;
+    Some(DecodedBlockEvent {
+        pos,
+        action_id,
+        action_param,
+        block_id,
+    })
 }
 
 /// Convert `pumpkin_data::entity::EntityType` into GrimAC `EntityKind` and `(width, height)`.
@@ -1055,7 +1088,19 @@ pub fn decode_entity_metadata_flags_versioned(
             }
             t if t == MetaDataType::OPTIONAL_BLOCK_POS.id => {
                 if buf.get_bool().ok()? {
-                    skip_bytes(buf, 8)?;
+                    if let Ok(bp) = buf.get_block_pos(&wire_version) {
+                        if index == 14 {
+                            patch.sleeping_pos = Some(Some((
+                                f64::from(bp.0.x),
+                                f64::from(bp.0.y),
+                                f64::from(bp.0.z),
+                            )));
+                        }
+                    } else {
+                        return None;
+                    }
+                } else if index == 14 {
+                    patch.sleeping_pos = Some(None);
                 }
             }
             t if t == MetaDataType::OPTIONAL_LIVING_ENTITY_REFERENCE.id => {
@@ -1063,10 +1108,16 @@ pub fn decode_entity_metadata_flags_versioned(
                     let _ = buf.get_uuid().ok()?;
                 }
             }
+            t if t == MetaDataType::OPTIONAL_UNSIGNED_INT.id => {
+                let raw = buf.get_var_int().ok()?.0;
+                // PumpkinMC `FireworkRocketEntity` writes `ATTACHED_TO_TARGET` at index 9 as `VarInt(entity_id + 1)`.
+                if index == 9 && raw > 0 {
+                    patch.attached_entity_id = Some(raw - 1);
+                }
+            }
             t if t == MetaDataType::DIRECTION.id
                 || t == MetaDataType::BLOCK_STATE.id
                 || t == MetaDataType::OPTIONAL_BLOCK_STATE.id
-                || t == MetaDataType::OPTIONAL_UNSIGNED_INT.id
                 || t == MetaDataType::POSE.id
                 || t == MetaDataType::CAT_VARIANT.id
                 || t == MetaDataType::CAT_SOUND_VARIANT.id
@@ -1162,11 +1213,11 @@ pub fn decode_set_entity_motion_versioned(
     Some((entity_id, vel))
 }
 
-/// Decode `LOGIN` across `1.21.4`..=`26.4.1` returning `(entity_id, min_y, height, gamemode)`.
-pub fn decode_login_dimension_versioned(
+/// Decode `LOGIN` across `1.21.4`..=`26.4.1` returning `(entity_id, min_y, height, fast_lava, gamemode)`.
+pub fn decode_login_dimension_full_versioned(
     buf: &mut &[u8],
     wire_version: JavaMinecraftVersion,
-) -> Option<(i32, i32, i32, GameMode)> {
+) -> Option<(i32, i32, i32, bool, GameMode)> {
     let entity_id = buf.get_i32_be().ok()?;
     let _is_hardcore = buf.get_bool().ok()?;
     let dim_count = buf.get_var_int().ok()?.0;
@@ -1192,9 +1243,23 @@ pub fn decode_login_dimension_versioned(
     } else {
         buf.get_u8().ok()?
     };
-    let (min_y, height) = Dimension::from_name(dim_name)
-        .map_or_else(|| dimension_bounds_by_id(dim_id), |d| (d.min_y, d.height));
-    Some((entity_id, min_y, height, gamemode_from_id(gm_id)))
+    let (min_y, height, fast_lava) = Dimension::from_name(dim_name).map_or_else(
+        || {
+            let (my, h) = dimension_bounds_by_id(dim_id);
+            (my, h, dim_id == 3)
+        },
+        |d| (d.min_y, d.height, d.fast_lava),
+    );
+    Some((entity_id, min_y, height, fast_lava, gamemode_from_id(gm_id)))
+}
+
+/// Decode `LOGIN` across `1.21.4`..=`26.4.1` returning `(entity_id, min_y, height, gamemode)`.
+pub fn decode_login_dimension_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, i32, i32, GameMode)> {
+    let (eid, min_y, height, _, gm) = decode_login_dimension_full_versioned(buf, wire_version)?;
+    Some((eid, min_y, height, gm))
 }
 
 /// Decode `LOGIN` (`26.4.1`) returning `(entity_id, min_y, height, gamemode)`.
@@ -1202,19 +1267,29 @@ pub fn decode_login_dimension(buf: &mut &[u8]) -> Option<(i32, i32, i32, GameMod
     decode_login_dimension_versioned(buf, VERSION)
 }
 
-/// Decode `RESPAWN` across `1.21.4`..=`26.4.1` using Pumpkin's own `CRespawn::read`.
-pub fn decode_respawn_versioned(
+/// Decode `RESPAWN` across `1.21.4`..=`26.4.1` returning `(min_y, height, fast_lava, gamemode, data_kept)`.
+pub fn decode_respawn_full_versioned(
     buf: &mut &[u8],
     wire_version: JavaMinecraftVersion,
-) -> Option<(i32, i32, GameMode, u8)> {
+) -> Option<(i32, i32, bool, GameMode, u8)> {
     let pkt = CRespawn::read(buf, &wire_version).ok()?;
     let dim = &pkt.player_spawn_info.dimension;
     Some((
         dim.min_y,
         dim.height,
+        dim.fast_lava,
         gamemode_from_id(pkt.player_spawn_info.game_mode),
         pkt.data_kept,
     ))
+}
+
+/// Decode `RESPAWN` across `1.21.4`..=`26.4.1` using Pumpkin's own `CRespawn::read`.
+pub fn decode_respawn_versioned(
+    buf: &mut &[u8],
+    wire_version: JavaMinecraftVersion,
+) -> Option<(i32, i32, GameMode, u8)> {
+    let (min_y, height, _, gm, kept) = decode_respawn_full_versioned(buf, wire_version)?;
+    Some((min_y, height, gm, kept))
 }
 
 /// Decode `RESPAWN` (`26.4.1`) using Pumpkin's own `CRespawn::read`.
@@ -1250,6 +1325,17 @@ pub fn tracked_from_item_stack(inner: &pumpkin_data::item_stack::ItemStack) -> T
     let has_glider = inner.get_data_component::<GliderImpl>().is_some()
         || inner.item.registry_key == "elytra"
         || inner.item.registry_key.ends_with("elytra");
+    let equippable_slot = inner
+        .get_data_component::<EquippableImpl>()
+        .and_then(|eq| match eq.slot {
+            EquipmentSlot::Feet(_) => Some(0_u8),
+            EquipmentSlot::Legs(_) => Some(1_u8),
+            EquipmentSlot::Chest(_) => Some(2_u8),
+            EquipmentSlot::Head(_) => Some(3_u8),
+            EquipmentSlot::Body(_) => Some(4_u8),
+            _ => None,
+        })
+        .or_else(|| TrackedItem::infer_equippable_slot(inner.item.registry_key));
     let attack_range = inner
         .get_data_component::<AttackRangeImpl>()
         .map(|r| ((r.max_reach * 1000.0) as i32, (r.hitbox_margin * 1000.0) as i32));
@@ -1294,6 +1380,7 @@ pub fn tracked_from_item_stack(inner: &pumpkin_data::item_stack::ItemStack) -> T
         has_aqua_affinity,
         has_soul_speed,
         has_glider,
+        equippable_slot,
         attack_range,
         min_attack_charge,
         is_consumable,
@@ -1646,6 +1733,166 @@ pub fn decode_item_stack_versioned(
                 let _secs = buf.get_f32_be().ok()?;
                 if buf.get_bool().ok()? {
                     let _group = buf.get_str_borrowed().ok()?;
+                }
+            }
+            DataComponent::Equippable => {
+                // `slot` VarInt: 0=mainhand, 1=offhand, 2=feet, 3=legs, 4=chest, 5=head, 6=body, 7=saddle.
+                let slot_idx = buf.get_var_int().ok()?.0;
+                tracked.equippable_slot = match slot_idx {
+                    2 => Some(0),
+                    3 => Some(1),
+                    4 => Some(2),
+                    5 => Some(3),
+                    6 => Some(4),
+                    _ => None,
+                };
+                skip_sound_event_wire(buf)?;
+                if buf.get_bool().ok()? {
+                    let _asset = buf.get_str_borrowed().ok()?;
+                }
+                if buf.get_bool().ok()? {
+                    let _overlay = buf.get_str_borrowed().ok()?;
+                }
+                if buf.get_bool().ok()? {
+                    skip_idset_wire(buf)?;
+                }
+                let _dispensable = buf.get_bool().ok()?;
+                let _swappable = buf.get_bool().ok()?;
+                let _damage_on_hurt = buf.get_bool().ok()?;
+                if wire_version >= JavaMinecraftVersion::V_1_21_5 {
+                    let _equip_on_interact = buf.get_bool().ok()?;
+                }
+                if wire_version >= JavaMinecraftVersion::V_1_21_6 {
+                    let _can_be_sheared = buf.get_bool().ok()?;
+                    skip_sound_event_wire(buf)?;
+                }
+            }
+            DataComponent::FireworkExplosion => {
+                let _shape = buf.get_var_int().ok()?;
+                let n_colors = buf.get_var_int().ok()?.0;
+                if !(0..=256).contains(&n_colors) {
+                    return None;
+                }
+                skip_bytes(buf, (n_colors as usize) * 4)?;
+                let n_fades = buf.get_var_int().ok()?.0;
+                if !(0..=256).contains(&n_fades) {
+                    return None;
+                }
+                skip_bytes(buf, (n_fades as usize) * 4)?;
+                let _trail = buf.get_bool().ok()?;
+                let _twinkle = buf.get_bool().ok()?;
+            }
+            DataComponent::Fireworks => {
+                let _flight_duration = buf.get_var_int().ok()?;
+                let n_exp = buf.get_var_int().ok()?.0;
+                if !(0..=256).contains(&n_exp) {
+                    return None;
+                }
+                for _ in 0..n_exp {
+                    let _shape = buf.get_var_int().ok()?;
+                    let n_colors = buf.get_var_int().ok()?.0;
+                    if !(0..=256).contains(&n_colors) {
+                        return None;
+                    }
+                    skip_bytes(buf, (n_colors as usize) * 4)?;
+                    let n_fades = buf.get_var_int().ok()?.0;
+                    if !(0..=256).contains(&n_fades) {
+                        return None;
+                    }
+                    skip_bytes(buf, (n_fades as usize) * 4)?;
+                    let _trail = buf.get_bool().ok()?;
+                    let _twinkle = buf.get_bool().ok()?;
+                }
+            }
+            DataComponent::Weapon => {
+                let _dmg_per_atk = buf.get_var_int().ok()?;
+                let _disable_sec = buf.get_f32_be().ok()?;
+            }
+            DataComponent::BreakSound => {
+                skip_sound_event_wire(buf)?;
+            }
+            DataComponent::Repairable => {
+                skip_idset_wire(buf)?;
+            }
+            DataComponent::PotionContents => {
+                if buf.get_bool().ok()? {
+                    let _potion_id = buf.get_var_int().ok()?;
+                }
+                if buf.get_bool().ok()? {
+                    let _color = buf.get_i32_be().ok()?;
+                }
+                skip_status_effects_wire(buf)?;
+                if buf.get_bool().ok()? {
+                    let _custom_name = buf.get_str_borrowed().ok()?;
+                }
+            }
+            DataComponent::Tool => {
+                let n_rules = buf.get_var_int().ok()?.0;
+                if !(0..=128).contains(&n_rules) {
+                    return None;
+                }
+                for _ in 0..n_rules {
+                    skip_idset_wire(buf)?;
+                    if buf.get_bool().ok()? {
+                        let _speed = buf.get_f32_be().ok()?;
+                    }
+                    if buf.get_bool().ok()? {
+                        let _correct = buf.get_bool().ok()?;
+                    }
+                }
+                let _default_speed = buf.get_f32_be().ok()?;
+                let _dmg_per_block = buf.get_var_int().ok()?;
+                if wire_version >= JavaMinecraftVersion::V_1_21_5 {
+                    let _destroy_creative = buf.get_bool().ok()?;
+                }
+            }
+            DataComponent::BlocksAttacks => {
+                let _delay = buf.get_f32_be().ok()?;
+                let _disable_scale = buf.get_f32_be().ok()?;
+                let n_red = buf.get_var_int().ok()?.0;
+                if !(0..=64).contains(&n_red) {
+                    return None;
+                }
+                for _ in 0..n_red {
+                    let _angle = buf.get_f32_be().ok()?;
+                    if buf.get_bool().ok()? {
+                        skip_idset_wire(buf)?;
+                    }
+                    let _base = buf.get_f32_be().ok()?;
+                    let _factor = buf.get_f32_be().ok()?;
+                }
+                let _thresh = buf.get_f32_be().ok()?;
+                let _base = buf.get_f32_be().ok()?;
+                let _factor = buf.get_f32_be().ok()?;
+                if buf.get_bool().ok()? {
+                    let _bypass_tag = buf.get_str_borrowed().ok()?;
+                }
+                for _ in 0..2 {
+                    if buf.get_bool().ok()? {
+                        skip_sound_event_wire(buf)?;
+                    }
+                }
+            }
+            DataComponent::AttributeModifiers => {
+                let len = buf.get_var_int().ok()?.0;
+                if !(0..=128).contains(&len) {
+                    return None;
+                }
+                for _ in 0..len {
+                    let _attr = buf.get_var_int().ok()?;
+                    let _id = buf.get_str_borrowed().ok()?;
+                    let _amount = buf.get_f64_be().ok()?;
+                    let _op = buf.get_var_int().ok()?;
+                    let _slot = buf.get_var_int().ok()?;
+                    if wire_version >= JavaMinecraftVersion::V_1_21_6 {
+                        let disp = buf.get_var_int().ok()?.0;
+                        if disp == 2 {
+                            skip_unnamed_nbt(buf)?;
+                        }
+                    }
+                }
+                if is_1_21_4 {
+                    let _show = buf.get_bool().ok()?;
                 }
             }
             _ => {

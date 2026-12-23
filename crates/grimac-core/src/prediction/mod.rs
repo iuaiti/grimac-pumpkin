@@ -8,7 +8,9 @@ pub mod ticker;
 use std::collections::VecDeque;
 
 use pumpkin_data::fluid::Fluid;
-use pumpkin_data::BlockDirection;
+use pumpkin_data::item::Item;
+use pumpkin_data::{BlockDirection, BlockStateId};
+use pumpkin_util::version::JavaMinecraftVersion;
 
 use crate::collisions::{BlockProperties, Collisions, effect_ids, riptide_velocity};
 use crate::config::GrimConfig;
@@ -16,9 +18,11 @@ use crate::data::{
     LastInstance, MainSupportingBlockData, Movement, PacketStateData, Pose, PredictionComplete,
     PositionUpdate, StuckSpeed, VectorData, VectorType, VehicleData,
 };
-use crate::entities::{CompensatedEntities, CompensatedFireworks, EntityKind};
+use crate::entities::{
+    CompensatedEntities, CompensatedFireworks, CompensatedInventory, EntityKind,
+};
 use crate::latency::now_millis;
-use crate::math::{Aabb, GrimMath, TrigHandler, Vec2f, Vec3d};
+use crate::math::{Aabb, COLLISION_EPSILON, GrimMath, TrigHandler, Vec2f, Vec3d};
 use crate::world::CompensatedWorld;
 
 /// All physics/movement state owned by a player during prediction ticks.
@@ -95,9 +99,14 @@ pub struct PhysicsState {
     pub was_was_touching_water: bool,
     pub was_touching_lava: bool,
     pub was_eye_in_water: bool,
+    /// Current-tick `fluidOnEyes == WATER` (separate from 1-tick-lagged `was_eye_in_water` on `<= 26.3`).
+    pub eye_in_water_current: bool,
     pub fluid_height_water: f64,
     pub fluid_height_lava: f64,
     pub eye_in_lava: bool,
+    pub client_version: JavaMinecraftVersion,
+    pub kb_point_three: bool,
+    pub exp_point_three: bool,
     pub soft_horizontal_collision: bool,
     pub horizontal_collision: bool,
     pub vertical_collision: bool,
@@ -196,9 +205,13 @@ impl Default for PhysicsState {
             was_was_touching_water: false,
             was_touching_lava: false,
             was_eye_in_water: false,
+            eye_in_water_current: false,
             fluid_height_water: 0.0,
             fluid_height_lava: 0.0,
             eye_in_lava: false,
+            client_version: JavaMinecraftVersion::V_26_4_1,
+            kb_point_three: false,
+            exp_point_three: false,
             soft_horizontal_collision: false,
             horizontal_collision: false,
             vertical_collision: false,
@@ -226,10 +239,28 @@ impl Default for PhysicsState {
 }
 
 impl PhysicsState {
-    /// Modern 26.4.1 threshold (`0.0002`).
+    /// Modern 1.18.2+ / 26.4.1 movement threshold (`0.0002`).
     #[must_use]
     pub const fn movement_threshold(&self) -> f64 {
         0.0002
+    }
+
+    /// `GrimPlayer.isPointThree()` (`false` for all `>= 1.18.2` clients).
+    #[must_use]
+    pub const fn is_point_three(&self) -> bool {
+        false
+    }
+
+    /// `GrimPlayer.canSkipTicks()` (`false` for all `>= 1.21.2` clients that send `CLIENT_TICK_END`).
+    #[must_use]
+    pub const fn can_skip_ticks(&self) -> bool {
+        false
+    }
+
+    /// Whether the player is wearing leather boots (on foot, not in a vehicle) for powder snow.
+    #[must_use]
+    pub fn wearing_leather_boots(&self, inv: &CompensatedInventory, in_vehicle: bool) -> bool {
+        !in_vehicle && inv.boots().item_id == Item::LEATHER_BOOTS.id
     }
 
     #[must_use]
@@ -264,13 +295,35 @@ impl PhysicsState {
         (self.pose.eye_height() * scale) as f64
     }
 
+    /// Verbatim `GrimPlayer.canGlide()` checking 1.21.2+ `GLIDER` component across armor & offhand.
     #[must_use]
-    pub fn can_glide(&self, inv: &crate::entities::CompensatedInventory) -> bool {
-        let chest = inv.chestplate();
-        if !chest.is_empty() && chest.has_glider && (chest.max_damage == 0 || chest.damage < chest.max_damage - 1) {
+    pub fn can_glide(&self, inv: &CompensatedInventory) -> bool {
+        let usable_glider = |item: &crate::entities::TrackedItem, expected_slot: Option<u8>| -> bool {
+            if item.is_empty() || !item.has_glider {
+                return false;
+            }
+            if item.max_damage > 0 && item.damage >= item.max_damage - 1 {
+                return false;
+            }
+            match expected_slot {
+                None => true,
+                Some(req) => item.equippable_slot.is_none_or(|s| s == req),
+            }
+        };
+        if usable_glider(inv.chestplate(), Some(2)) {
             return true;
         }
-        false
+        if usable_glider(inv.helmet(), Some(3))
+            || usable_glider(inv.leggings(), Some(1))
+            || usable_glider(inv.boots(), Some(0))
+        {
+            return true;
+        }
+        let off = inv.off_hand();
+        !off.is_empty()
+            && off.has_glider
+            && off.equippable_slot == Some(4)
+            && (off.max_damage == 0 || off.damage < off.max_damage - 1)
     }
 
     pub fn add_movement_this_tick(&mut self, mv: Movement) {
@@ -354,6 +407,7 @@ pub struct UncertaintyHandler {
     pub last_stuck_west: LastInstance,
     pub last_stuck_north: LastInstance,
     pub last_stuck_south: LastInstance,
+    pub last_stuck_speed_multiplier_ticks: LastInstance,
     pub colliding_entities: VecDeque<i32>,
     pub riptide_entities: VecDeque<i32>,
     pub piston_x: VecDeque<f64>,
@@ -362,7 +416,9 @@ pub struct UncertaintyHandler {
     pub slime_piston_bounces: Vec<BlockDirection>,
     pub is_step_movement: bool,
     pub is_stepping_on_slime: bool,
+    pub was_stepping_on_slime: bool,
     pub is_stepping_on_bouncy_block: bool,
+    pub was_stepping_on_bouncy_block: bool,
     pub is_stepping_on_honey: bool,
     pub is_stepping_on_ice: bool,
     pub is_stepping_near_bubble_column: bool,
@@ -399,6 +455,7 @@ impl Default for UncertaintyHandler {
             last_stuck_west: LastInstance::default(),
             last_stuck_north: LastInstance::default(),
             last_stuck_south: LastInstance::default(),
+            last_stuck_speed_multiplier_ticks: LastInstance::default(),
             colliding_entities: VecDeque::from([0]),
             riptide_entities: VecDeque::from([0]),
             piston_x: VecDeque::from([0.0]),
@@ -407,7 +464,9 @@ impl Default for UncertaintyHandler {
             slime_piston_bounces: Vec::new(),
             is_step_movement: false,
             is_stepping_on_slime: false,
+            was_stepping_on_slime: false,
             is_stepping_on_bouncy_block: false,
+            was_stepping_on_bouncy_block: false,
             is_stepping_on_honey: false,
             is_stepping_on_ice: false,
             is_stepping_near_bubble_column: false,
@@ -431,7 +490,27 @@ impl Default for UncertaintyHandler {
 }
 
 impl UncertaintyHandler {
-    pub fn tick(&mut self) {
+    /// Start-of-tick boolean rotation matching `UncertaintyHandler.tick()` (`UncertaintyHandler.java:125-143`).
+    /// Does NOT tick `LastInstance` timers — those tick at end-of-prediction (`tick_last_instances`).
+    pub fn tick_start_of_tick(&mut self) {
+        self.was_stepping_on_slime = self.is_stepping_on_slime;
+        self.was_stepping_on_bouncy_block = self.is_stepping_on_bouncy_block;
+        self.is_step_movement = false;
+        self.is_stepping_on_slime = false;
+        self.is_stepping_on_bouncy_block = false;
+        self.is_stepping_on_honey = false;
+        self.is_stepping_on_ice = false;
+        self.is_stepping_near_bubble_column = false;
+        self.is_stepping_near_scaffolding = false;
+        self.is_stepping_near_shulker = false;
+        self.is_or_was_near_glitchy_block = self.is_near_glitchy_block;
+        self.is_near_glitchy_block = false;
+        self.slime_piston_bounces.clear();
+        self.fishing_rod_pull_box = None;
+    }
+
+    /// End-of-prediction timer advance matching `LastInstanceManager.java:24-27`.
+    pub fn tick_last_instances(&mut self) {
         self.last_teleport_ticks.tick();
         self.last_flying_ticks.tick();
         self.last_flying_status_change.tick();
@@ -445,26 +524,41 @@ impl UncertaintyHandler {
         self.last_stuck_west.tick();
         self.last_stuck_north.tick();
         self.last_stuck_south.tick();
-        self.is_step_movement = false;
-        self.is_stepping_on_slime = false;
-        self.is_stepping_on_bouncy_block = false;
-        self.is_stepping_on_honey = false;
-        self.is_stepping_on_ice = false;
-        self.is_stepping_near_bubble_column = false;
-        self.is_stepping_near_scaffolding = false;
-        self.is_stepping_near_shulker = false;
-        self.slime_piston_bounces.clear();
-        self.fishing_rod_pull_box = None;
+        self.last_stuck_speed_multiplier_ticks.tick();
+    }
+
+    pub fn tick(&mut self) {
+        self.tick_start_of_tick();
+        self.tick_last_instances();
+    }
+
+    /// Mirrors `UncertaintyHandler.checkForHardCollision` (boats, shulkers, happy ghasts).
+    pub fn check_for_hard_collision(&mut self, player_bb: Aabb, threshold: f64, entities: &CompensatedEntities) {
+        let search = player_bb.expand_uniform(threshold + 0.3);
+        let riding_id = entities.self_entity.riding;
+        for (id, e) in &entities.entity_map {
+            if Some(*id) == riding_id {
+                continue;
+            }
+            if matches!(
+                e.kind,
+                EntityKind::Boat | EntityKind::Shulker | EntityKind::HappyGhast
+            ) && e.possible_collision_boxes().is_collided(search)
+            {
+                self.last_hard_colliding_lerping_entity.reset();
+                return;
+            }
+        }
     }
 
     pub fn push_piston(&mut self, x: f64, y: f64, z: f64) {
-        if self.piston_x.len() >= 2 {
+        if self.piston_x.len() >= 5 {
             self.piston_x.pop_front();
         }
-        if self.piston_y.len() >= 2 {
+        if self.piston_y.len() >= 5 {
             self.piston_y.pop_front();
         }
-        if self.piston_z.len() >= 2 {
+        if self.piston_z.len() >= 5 {
             self.piston_z.pop_front();
         }
         self.piston_x.push_back(x);
@@ -499,7 +593,20 @@ impl UncertaintyHandler {
 
     #[must_use]
     pub const fn influenced_by_bouncy_block(&self) -> bool {
-        self.is_stepping_on_bouncy_block || self.is_stepping_on_slime
+        self.is_stepping_on_bouncy_block
+            || self.was_stepping_on_bouncy_block
+            || self.is_stepping_on_slime
+            || self.was_stepping_on_slime
+    }
+
+    #[must_use]
+    pub const fn influenced_by_slime(&self) -> bool {
+        self.is_stepping_on_slime || self.was_stepping_on_slime
+    }
+
+    #[must_use]
+    pub const fn was_affected_by_stuck_speed(&self) -> bool {
+        self.last_stuck_speed_multiplier_ticks.has_occurred_since(5)
     }
 
     /// Exact cascading override logic from `UncertaintyHandler.getOffsetHorizontal`.
@@ -533,7 +640,7 @@ impl UncertaintyHandler {
         if either_003 && (ps.is_gliding || ps.was_gliding) {
             pt3 = 0.99 * (2.0 * t) + t;
         }
-        if explicit_003 && ps.point_three.is_certainly_stuck_horizontally() {
+        if explicit_003 && ps.point_three.is_certainly_stuck_horizontally(ps, data) {
             pt3 = pt3.min(t);
         }
         pt3
@@ -568,16 +675,17 @@ impl UncertaintyHandler {
         0.0
     }
 
-    /// Exact `UncertaintyHandler.reduceOffset`.
+    /// Exact `UncertaintyHandler.reduceOffset` (`UncertaintyHandler.java:272-292`).
+    /// On 1.18.2+ (`!isPointThree()`), bouncy blocks ALWAYS grant `-0.03` offset reduction (on foot AND in vehicles).
     #[must_use]
-    pub fn reduce_offset(&self, mut offset: f64, in_vehicle: bool, rideable_boost_active: bool) -> f64 {
+    pub fn reduce_offset(&self, mut offset: f64, _in_vehicle: bool, rideable_boost_active: bool) -> f64 {
         if self.last_hard_colliding_lerping_entity.has_occurred_since(3) {
             offset -= 1.2;
         }
         if self.is_or_was_near_glitchy_block {
             offset -= 0.25;
         }
-        if self.influenced_by_bouncy_block() && in_vehicle {
+        if self.influenced_by_bouncy_block() {
             offset -= 0.03;
         }
         if rideable_boost_active {
@@ -652,17 +760,21 @@ impl PointThreeEstimator {
             || self.is_near_vert_flow
             || self.is_near_bubble
             || self.is_gliding
+            || ps.kb_point_three
+            || ps.exp_point_three
             || ps.uncertainty.influenced_by_bouncy_block()
     }
 
     #[must_use]
-    pub const fn is_certainly_stuck_horizontally(&self) -> bool {
+    pub const fn is_certainly_stuck_horizontally(&self, ps: &PhysicsState, data: &VectorData) -> bool {
         self.stuck_horizontally
+            || (ps.min_stuck_speed_multiplier_mask != 0 && data.stuck_speed_multiplier.x < 1.0)
     }
 
     #[must_use]
-    pub const fn is_certainly_stuck_vertically(&self) -> bool {
+    pub const fn is_certainly_stuck_vertically(&self, ps: &PhysicsState, data: &VectorData) -> bool {
         self.stuck_vertically
+            || (ps.min_stuck_speed_multiplier_mask != 0 && data.stuck_speed_multiplier.y < 1.0)
     }
 
     #[must_use]
@@ -731,7 +843,7 @@ impl PointThreeEstimator {
             return 0.0;
         }
 
-        let stuck = self.is_certainly_stuck_vertically();
+        let stuck = self.is_certainly_stuck_vertically(ps, data);
         let stuck_y = if stuck { data.stuck_speed_multiplier.y } else { 1.0 };
         let min_movement = 0.003_f64;
         let threshold = ps.movement_threshold();
@@ -779,40 +891,7 @@ impl PointThreeEstimator {
         max_y_traveled
     }
 
-    #[must_use]
-    fn check_for_ground(
-        ps: &PhysicsState,
-        world: &CompensatedWorld,
-        entities: &CompensatedEntities,
-        y: f64,
-    ) -> bool {
-        let threshold = ps.movement_threshold();
-        let probe_bb = ps
-            .bounding_box
-            .expand(threshold, 0.0, threshold)
-            .offset(0.0, threshold, 0.0);
-        let search_dist = -0.2 + y.min(0.0);
-        let (res, _) = Collisions::collide(
-            world,
-            probe_bb,
-            Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
-            Vec3d::new(0.0, search_dist, 0.0),
-            Vec3d::new(0.0, search_dist, 0.0),
-            ps.client_velocity.y,
-            0.0,
-            ps.last_on_ground,
-            false,
-            ps.is_sneaking,
-            false,
-            ps.fall_distance,
-            entities.self_entity.riding.is_some(),
-            true,
-        );
-        res.y != search_dist
-    }
-
-    /// Port of `PointThreeEstimator.determineCanSkipTick` for 1.21.4+ clients that
-    /// omit position packets whenever movement stays within the `0.0002` threshold.
+    /// Port of `PointThreeEstimator.determineCanSkipTick` (`PointThreeEstimator.java:348-412`).
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn determine_can_skip_tick(
@@ -822,8 +901,16 @@ impl PointThreeEstimator {
         init: &[VectorData],
         world: &CompensatedWorld,
         entities: &CompensatedEntities,
+        inv: &CompensatedInventory,
+        did_last_movement_include_position: bool,
         config: &GrimConfig,
     ) -> bool {
+        if !ps.can_skip_ticks()
+            && did_last_movement_include_position
+            && !ps.uncertainty.is_stepping_on_slime
+        {
+            return false;
+        }
         if entities.self_entity.riding.is_some() {
             return false;
         }
@@ -832,7 +919,7 @@ impl PointThreeEstimator {
         }
 
         let threshold = ps.movement_threshold();
-        let could_step = Self::check_for_ground(ps, world, entities, ps.client_velocity.y);
+        let wearing_boots = ps.wearing_leather_boots(inv, false);
         let mut stuck_mults = Vec::with_capacity(5);
         stuck_mults.push(ps.stuck_speed_multiplier);
         if !config.force_stuck_speed
@@ -860,11 +947,14 @@ impl PointThreeEstimator {
                 ps,
                 data,
                 Vec3d::ZERO,
+                world,
                 entities,
+                wearing_boots,
             );
             for mult in &stuck_mults {
                 let movement = to_zero.mul_components(mult.x, mult.y, mult.z);
-                let (coll, _) = Collisions::collide(
+                let mut dummy_step = false;
+                let (coll, _) = Collisions::collide_ex(
                     world,
                     ps.bounding_box,
                     Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
@@ -875,21 +965,19 @@ impl PointThreeEstimator {
                     ps.last_on_ground,
                     false,
                     ps.is_sneaking,
-                    false,
+                    wearing_boots,
                     ps.fall_distance,
                     false,
                     false,
+                    ps.client_version,
+                    &mut dummy_step,
+                    |_, _, _| false,
                 );
-                let likely_step_skip =
-                    data.vector.y > -0.08 && data.vector.y < 0.06 && could_step;
                 let min_horiz = (coll.x.hypot(coll.z)
                     - f64::from(speed) * mult.x.max(mult.z))
                 .max(0.0);
                 let forced_no_003 = data.is_explosion || data.is_knockback;
-                let y_comp = if (!forced_no_003 && ps.last_on_ground)
-                    || likely_step_skip
-                    || controls_vert
-                {
+                let y_comp = if (!forced_no_003 && ps.last_on_ground) || controls_vert {
                     0.0
                 } else {
                     coll.y.abs()
@@ -904,16 +992,64 @@ impl PointThreeEstimator {
         minimum < threshold
     }
 
+    /// Mirrors `PointThreeEstimator.handleChangeBlock` when a block near the player updates.
+    pub fn handle_change_block(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: BlockStateId,
+        ps: &PhysicsState,
+        world: &CompensatedWorld,
+        inv: &CompensatedInventory,
+        entities: &CompensatedEntities,
+    ) {
+        let in_vehicle = entities.self_entity.riding.is_some();
+        let near = (f64::from(x) - ps.x).abs() <= 2.5
+            && (f64::from(z) - ps.z).abs() <= 2.5
+            && (f64::from(y) - ps.y).abs() <= 3.5;
+        if !near {
+            return;
+        }
+        let st = state_id.to_state();
+        let b = state_id.to_block();
+        if st.is_liquid() || st.is_waterlogged() {
+            self.is_near_fluid = true;
+            let flow = world.get_fluid_flow_versioned(x, y, z, ps.client_version);
+            if flow.x != 0.0 || flow.z != 0.0 {
+                self.is_near_horiz_flow = true;
+            }
+            if flow.y != 0.0 {
+                self.is_near_vert_flow = true;
+            }
+        }
+        if b.name == "bubble_column" {
+            self.is_near_bubble = true;
+        }
+        let wearing_boots = ps.wearing_leather_boots(inv, in_vehicle);
+        if Collisions::is_climbable_block(b.name)
+            || (wearing_boots && b.name == "powder_snow")
+            || Collisions::trapdoor_usable_as_ladder(world, x, y, z, b, state_id)
+        {
+            self.is_near_climbable = true;
+        }
+        let head_min_y = ps.y + f64::from(ps.pose.height()) - 0.5;
+        if !st.is_air() && f64::from(y) + 1.0 >= head_min_y && f64::from(y) <= ps.y + 2.5 {
+            self.head_hitter = true;
+        }
+    }
+
     pub fn end_of_tick(
         &mut self,
         ps: &PhysicsState,
         world: &CompensatedWorld,
-        inv: &crate::entities::CompensatedInventory,
+        inv: &CompensatedInventory,
         entities: &CompensatedEntities,
     ) {
         let t = ps.movement_threshold();
         let in_vehicle = entities.self_entity.riding.is_some();
         let scale = entities.self_entity.attributes.scale.get() as f32;
+        let wearing_boots = ps.wearing_leather_boots(inv, in_vehicle);
 
         // Head-hitter detection matching `PointThreeEstimator.endOfTickTick`.
         self.head_hitter = false;
@@ -930,7 +1066,8 @@ impl PointThreeEstimator {
                 0.6_f32 * scale,
                 0.01_f32,
             );
-            let (res, _) = Collisions::collide(
+            let mut dummy_step = false;
+            let (res, _) = Collisions::collide_ex(
                 world,
                 head_bb,
                 Vec3d::new(ps.x, ps.y, ps.z),
@@ -941,10 +1078,13 @@ impl PointThreeEstimator {
                 false,
                 false,
                 ps.is_sneaking,
-                false,
+                wearing_boots,
                 ps.fall_distance,
                 in_vehicle,
                 true,
+                ps.client_version,
+                &mut dummy_step,
+                |_, _, _| false,
             );
             if res.y != t {
                 self.head_hitter = true;
@@ -959,21 +1099,37 @@ impl PointThreeEstimator {
             0.6 + 2.0 * t as f32,
             1.8 + 2.0 * t as f32,
         );
-        self.is_near_fluid = world.contains_liquid(probe);
-        self.is_near_bubble = world.has_material(probe, |b, _| b.name == "bubble_column");
-
-        let wearing_leather_boots =
-            !in_vehicle && inv.boots().item_id == pumpkin_data::item::Item::LEATHER_BOOTS.id;
+        self.is_near_fluid = false;
+        self.is_near_horiz_flow = false;
+        self.is_near_vert_flow = false;
+        self.is_near_bubble = false;
         let mut near_climb = false;
         for bp in probe.between_closed() {
             let sid = world.get_block_state_id(bp.0.x, bp.0.y, bp.0.z);
+            let st = sid.to_state();
+            if st.is_air() {
+                continue;
+            }
             let b = sid.to_block();
-            if Collisions::is_climbable_block(b.name)
-                || (wearing_leather_boots && b.name == "powder_snow")
-                || Collisions::trapdoor_usable_as_ladder(world, bp.0.x, bp.0.y, bp.0.z, b, sid)
+            if st.is_liquid() || st.is_waterlogged() {
+                self.is_near_fluid = true;
+                let flow = world.get_fluid_flow_versioned(bp.0.x, bp.0.y, bp.0.z, ps.client_version);
+                if flow.x != 0.0 || flow.z != 0.0 {
+                    self.is_near_horiz_flow = true;
+                }
+                if flow.y != 0.0 {
+                    self.is_near_vert_flow = true;
+                }
+            }
+            if b.name == "bubble_column" {
+                self.is_near_bubble = true;
+            }
+            if !near_climb
+                && (Collisions::is_climbable_block(b.name)
+                    || (wearing_boots && b.name == "powder_snow")
+                    || Collisions::trapdoor_usable_as_ladder(world, bp.0.x, bp.0.y, bp.0.z, b, sid))
             {
                 near_climb = true;
-                break;
             }
         }
         self.is_near_climbable = near_climb;
@@ -1032,12 +1188,13 @@ impl SneakingEstimator {
     }
 }
 
-/// `ModernInputTransformer` (1.21.5+ / 26.4.1).
+/// `ModernInputTransformer` (`1.21.4` vs `1.21.5+ / 26.4.1`).
 pub struct ModernInputTransformer;
 
 impl ModernInputTransformer {
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub fn transform_inputs_to_vector(
+    pub fn transform_inputs_to_vector_versioned(
         sideways: f32,
         vertical: f32,
         forward: f32,
@@ -1045,7 +1202,22 @@ impl ModernInputTransformer {
         sneaking_speed_multiplier: f32,
         is_slowed_by_item: bool,
         in_vehicle: bool,
+        client_version: JavaMinecraftVersion,
     ) -> Vec3d {
+        if client_version <= JavaMinecraftVersion::V_1_21_4 {
+            // Pre-1.21.5 does NOT apply `modifyInputSpeedForSquareMovement`!
+            let mut sx = sideways * 0.98_f32;
+            let mut fz = forward * 0.98_f32;
+            if is_slow_movement {
+                sx *= sneaking_speed_multiplier;
+                fz *= sneaking_speed_multiplier;
+            }
+            if is_slowed_by_item && !in_vehicle {
+                sx *= 0.2_f32;
+                fz *= 0.2_f32;
+            }
+            return Vec3d::new(f64::from(sx), f64::from(vertical), f64::from(fz));
+        }
         let mut v = Vec2f::new(sideways, forward).normalized();
         if v.length_sq() != 0.0_f32 {
             v = v.scale(0.98_f32);
@@ -1055,7 +1227,7 @@ impl ModernInputTransformer {
             if is_slow_movement {
                 v = v.scale(sneaking_speed_multiplier);
             }
-            // modifyInputSpeedForSquareMovement
+            // modifyInputSpeedForSquareMovement (1.21.5+)
             let len = v.length();
             if len > 0.0_f32 {
                 let ux = v.x / len;
@@ -1074,6 +1246,28 @@ impl ModernInputTransformer {
     }
 
     #[must_use]
+    pub fn transform_inputs_to_vector(
+        sideways: f32,
+        vertical: f32,
+        forward: f32,
+        is_slow_movement: bool,
+        sneaking_speed_multiplier: f32,
+        is_slowed_by_item: bool,
+        in_vehicle: bool,
+    ) -> Vec3d {
+        Self::transform_inputs_to_vector_versioned(
+            sideways,
+            vertical,
+            forward,
+            is_slow_movement,
+            sneaking_speed_multiplier,
+            is_slowed_by_item,
+            in_vehicle,
+            JavaMinecraftVersion::V_26_4_1,
+        )
+    }
+
+    #[must_use]
     pub fn movement_result_from_input(
         input: Vec3d,
         speed: f32,
@@ -1089,7 +1283,7 @@ impl ModernInputTransformer {
     }
 }
 
-/// `PlayerBaseTick` (26.4.1 fluid interaction, swimming, slow movement, pose update).
+/// `PlayerBaseTick` (`1.21.4..=26.4.1` fluid interaction, swimming, slow movement, corner push, pose update).
 pub struct PlayerBaseTick;
 
 impl PlayerBaseTick {
@@ -1097,6 +1291,7 @@ impl PlayerBaseTick {
         ps: &mut PhysicsState,
         world: &CompensatedWorld,
         entities: &CompensatedEntities,
+        inv: &CompensatedInventory,
         packet_state: &mut PacketStateData,
     ) {
         packet_state.tick_ends_since_base_tick = 0;
@@ -1113,7 +1308,11 @@ impl PlayerBaseTick {
 
         ps.was_was_touching_water = ps.was_touching_water;
         Self::update_fluid_interaction(ps, world, entities);
-        Self::update_swimming(ps, entities);
+        Self::update_swimming(ps, world, entities);
+
+        if ps.was_touching_lava && ps.client_version < JavaMinecraftVersion::V_26_4 {
+            ps.fall_distance *= 0.5;
+        }
 
         if ps.was_touching_water && ps.is_sneaking && !ps.is_flying && entities.self_entity.riding.is_none() {
             let add_y = -0.04_f32 as f64;
@@ -1122,18 +1321,160 @@ impl PlayerBaseTick {
             ps.base_tick_applied.y += add_y;
         }
 
+        ps.last_pose = ps.pose;
+
         let in_vehicle = entities.self_entity.riding.is_some();
+        let wearing_boots = ps.wearing_leather_boots(inv, in_vehicle);
         ps.is_slow_movement = if in_vehicle {
             false
         } else {
             (!ps.was_flying
                 && !ps.is_swimming
-                && Self::can_enter_pose(ps, world, entities, Pose::Crouching)
+                && Self::can_enter_pose_at(
+                    ps,
+                    world,
+                    entities,
+                    wearing_boots,
+                    Pose::Crouching,
+                    ps.last_x,
+                    ps.last_y,
+                    ps.last_z,
+                )
                 && (ps.was_sneaking
-                    || (!ps.is_in_bed && !Self::can_enter_pose(ps, world, entities, Pose::Standing))))
+                    || (!ps.is_in_bed
+                        && !Self::can_enter_pose_at(
+                            ps,
+                            world,
+                            entities,
+                            wearing_boots,
+                            Pose::Standing,
+                            ps.last_x,
+                            ps.last_y,
+                            ps.last_z,
+                        ))))
                 || ((ps.pose == Pose::Swimming || (!ps.is_gliding && ps.pose == Pose::FallFlying))
                     && !ps.was_touching_water)
         };
+
+        // Corner suffocation push-out (`PlayerBaseTick.moveTowardsClosestSpace`, `PlayerBaseTick.java:97-103`)
+        if !in_vehicle {
+            let bw = ps.bounding_box.max_x - ps.bounding_box.min_x;
+            let bd = ps.bounding_box.max_z - ps.bounding_box.min_z;
+            let lx = ps.last_x;
+            let lz = ps.last_z;
+            Self::move_towards_closest_space(ps, world, entities, wearing_boots, lx - bw * 0.35, lz + bd * 0.35);
+            Self::move_towards_closest_space(ps, world, entities, wearing_boots, lx - bw * 0.35, lz - bd * 0.35);
+            Self::move_towards_closest_space(ps, world, entities, wearing_boots, lx + bw * 0.35, lz - bd * 0.35);
+            Self::move_towards_closest_space(ps, world, entities, wearing_boots, lx + bw * 0.35, lz + bd * 0.35);
+        }
+    }
+
+    fn move_towards_closest_space(
+        ps: &mut PhysicsState,
+        world: &CompensatedWorld,
+        entities: &CompensatedEntities,
+        wearing_boots: bool,
+        x_pos: f64,
+        z_pos: f64,
+    ) {
+        let t = ps.movement_threshold();
+        let expanded = ps.bounding_box.expand(t, 0.0, t);
+        let in_vehicle = entities.self_entity.riding.is_some();
+        let suffocates = |bx: i32, bz: i32| -> bool {
+            let col_bb = Aabb::new(
+                f64::from(bx),
+                expanded.min_y,
+                f64::from(bz),
+                f64::from(bx) + 1.0,
+                expanded.max_y,
+                f64::from(bz) + 1.0,
+            )
+            .expand_uniform(-COLLISION_EPSILON);
+            Collisions::suffocates_at(
+                world,
+                col_bb,
+                ps.last_x,
+                ps.last_y,
+                ps.last_z,
+                ps.is_sneaking,
+                wearing_boots,
+                ps.fall_distance,
+                in_vehicle,
+                ps.client_version,
+            )
+        };
+        let block_x = GrimMath::floor(x_pos);
+        let block_z = GrimMath::floor(z_pos);
+        if !suffocates(block_x, block_z) {
+            return;
+        }
+        let rel_x = x_pos - f64::from(block_x);
+        let rel_z = z_pos - f64::from(block_z);
+        let mut best_dir: Option<BlockDirection> = None;
+        let mut lowest = f64::MAX;
+        for dir in [
+            BlockDirection::West,
+            BlockDirection::East,
+            BlockDirection::North,
+            BlockDirection::South,
+        ] {
+            let d7 = if matches!(dir, BlockDirection::West | BlockDirection::East) {
+                rel_x
+            } else {
+                rel_z
+            };
+            let d6 = if matches!(dir, BlockDirection::East | BlockDirection::South) {
+                1.0 - d7
+            } else {
+                d7
+            };
+            let off = dir.to_offset();
+            if d6 < lowest && !suffocates(block_x + off.x, block_z + off.z) {
+                lowest = d6;
+                best_dir = Some(dir);
+            }
+        }
+        if let Some(dir) = best_dir {
+            if matches!(dir, BlockDirection::West | BlockDirection::East) {
+                ps.uncertainty.x_positive_uncertainty += 0.15;
+                ps.uncertainty.x_negative_uncertainty -= 0.15;
+            } else {
+                ps.uncertainty.z_positive_uncertainty += 0.15;
+                ps.uncertainty.z_negative_uncertainty -= 0.15;
+            }
+            ps.point_three.is_pushing = true;
+        }
+    }
+
+    /// `PlayerBaseTick.updatePowderSnow` for `<= 1.21.4` clients (1.21.5+ uses server frost modifier).
+    pub fn update_powder_snow(
+        ps: &PhysicsState,
+        world: &CompensatedWorld,
+        entities: &mut CompensatedEntities,
+    ) {
+        if ps.client_version >= JavaMinecraftVersion::V_1_21_5 {
+            return;
+        }
+        let attr = &mut entities.self_entity.attributes.movement_speed;
+        attr.modifiers.retain(|m| {
+            m.id != "powder_snow" && !m.id.eq_ignore_ascii_case("1eaf83ff-7207-4596-b37a-d7a07b3ec4ce")
+        });
+        let on_pos = BlockProperties::get_on_pos(
+            Vec3d::new(ps.x, ps.y, ps.z),
+            ps.main_supporting_block,
+            world,
+            0.2_f32,
+        );
+        if !world.get_block_state_pos(on_pos).is_air() && ps.powder_snow_frozen_ticks > 0 {
+            let percent = (ps.powder_snow_frozen_ticks.min(140) as f32) / 140.0_f32;
+            let reduction = f64::from(-0.05_f32 * percent);
+            attr.modifiers.push(crate::entities::AttributeModifier {
+                id: "powder_snow".to_owned(),
+                amount: reduction,
+                op: crate::entities::ModifierOp::AddValue,
+            });
+        }
+        attr.recalculate();
     }
 
     pub fn update_fluid_interaction(
@@ -1142,6 +1483,12 @@ impl PlayerBaseTick {
         entities: &CompensatedEntities,
     ) {
         let aabb = ps.bounding_box.expand_uniform(-0.001);
+        // 26.3+ `EntityFluidInteraction` compares fluid top against un-shrunk `bounding_box.min_y`.
+        let base_min_y = if ps.client_version >= JavaMinecraftVersion::V_26_3 {
+            ps.bounding_box.min_y
+        } else {
+            aabb.min_y
+        };
         let min_x = GrimMath::floor(aabb.min_x);
         let min_y = GrimMath::floor(aabb.min_y);
         let min_z = GrimMath::floor(aabb.min_z);
@@ -1157,6 +1504,7 @@ impl PlayerBaseTick {
         let mut lava_count = 0_usize;
 
         let in_vehicle = entities.self_entity.riding.is_some();
+        let is_boat = entities.riding_entity().is_some_and(|r| r.kind == EntityKind::Boat);
         let is_pushed_by_fluid = if in_vehicle {
             entities
                 .riding_entity()
@@ -1165,36 +1513,38 @@ impl PlayerBaseTick {
             !ps.is_flying
         };
 
-        for x in min_x..=max_x {
-            for y in min_y..=max_y {
-                for z in min_z..=max_z {
-                    let wh = world.get_water_fluid_level_at(x, y, z);
-                    if wh > 0.0_f32 {
-                        let top = f64::from(y) + f64::from(wh);
-                        if top >= aabb.min_y {
-                            water_h = water_h.max(top - aabb.min_y);
-                            if is_pushed_by_fluid {
-                                let mut flow = world.get_fluid_flow(x, y, z);
-                                if water_h < 0.4 {
-                                    flow *= water_h;
+        if !world.are_chunks_unloaded_at(min_x, min_y, min_z, max_x, max_y, max_z) {
+            for x in min_x..=max_x {
+                for y in min_y..=max_y {
+                    for z in min_z..=max_z {
+                        let wh = world.get_water_fluid_level_at(x, y, z);
+                        if wh > 0.0_f32 {
+                            let top = f64::from(y) + f64::from(wh);
+                            if top >= base_min_y {
+                                water_h = water_h.max(top - base_min_y);
+                                if is_pushed_by_fluid {
+                                    let mut flow = world.get_fluid_flow_versioned(x, y, z, ps.client_version);
+                                    if water_h < 0.4 {
+                                        flow *= water_h;
+                                    }
+                                    water_flow += flow;
+                                    water_count += 1;
                                 }
-                                water_flow += flow;
-                                water_count += 1;
                             }
                         }
-                    }
-                    let lh = world.get_lava_fluid_level_at(x, y, z);
-                    if lh > 0.0_f32 {
-                        let top = f64::from(y) + f64::from(lh);
-                        if top >= aabb.min_y {
-                            lava_h = lava_h.max(top - aabb.min_y);
-                            if is_pushed_by_fluid {
-                                let mut flow = world.get_fluid_flow(x, y, z);
-                                if lava_h < 0.4 {
-                                    flow *= lava_h;
+                        let lh = world.get_lava_fluid_level_at(x, y, z);
+                        if lh > 0.0_f32 {
+                            let top = f64::from(y) + f64::from(lh);
+                            if top >= base_min_y {
+                                lava_h = lava_h.max(top - base_min_y);
+                                if is_pushed_by_fluid {
+                                    let mut flow = world.get_fluid_flow_versioned(x, y, z, ps.client_version);
+                                    if lava_h < 0.4 {
+                                        flow *= lava_h;
+                                    }
+                                    lava_flow += flow;
+                                    lava_count += 1;
                                 }
-                                lava_flow += flow;
-                                lava_count += 1;
                             }
                         }
                     }
@@ -1204,58 +1554,109 @@ impl PlayerBaseTick {
 
         ps.fluid_height_water = water_h;
         ps.fluid_height_lava = lava_h;
-        ps.was_touching_water = water_h > 0.0;
+        ps.was_touching_water = water_h > 0.0 && !is_boat;
         ps.was_touching_lava = lava_h > 0.0;
+        if ps.was_touching_water && ps.client_version < JavaMinecraftVersion::V_26_4 {
+            ps.fall_distance = 0.0;
+        }
 
-        // Eye fluid check
+        // Eye fluid check: keep `was_eye_in_water` 1 tick behind current `eye_in_water_current` (`PlayerBaseTick.java:63,118`).
+        ps.was_eye_in_water = ps.eye_in_water_current;
         let eye_y = ps.last_y + ps.current_eye_height(entities);
         let ex = GrimMath::floor(ps.last_x);
         let ey = GrimMath::floor(eye_y);
         let ez = GrimMath::floor(ps.last_z);
         let ef_id = world.get_block_state_id(ex, ey, ez);
         let ef = Fluid::of_block_state(ef_id);
-        ps.was_eye_in_water = ef.id == Fluid::WATER.id
-            && eye_y <= f64::from(ey) + f64::from(world.get_water_fluid_level_at(ex, ey, ez));
-        ps.eye_in_lava = ef.id == Fluid::LAVA.id
-            && eye_y <= f64::from(ey) + f64::from(world.get_lava_fluid_level_at(ex, ey, ez));
-
-        // Combine fluid impulses (V26_4 sums all fluid impulses before min-push bump).
-        let mut total_impulse = Vec3d::ZERO;
-        if water_count > 0 && water_flow.length_sq() >= f64::from(GrimMath::square_f32(1.0E-5_f32))
-        {
-            let dir = if in_vehicle {
-                water_flow.normalize_vanilla()
-            } else {
-                water_flow * (1.0 / water_count as f64)
-            };
-            total_impulse += dir * 0.014;
-        }
-        if lava_count > 0 && lava_flow.length_sq() >= f64::from(GrimMath::square_f32(1.0E-5_f32)) {
-            let dir = if in_vehicle {
-                lava_flow.normalize_vanilla()
-            } else {
-                lava_flow * (1.0 / lava_count as f64)
-            };
-            total_impulse += dir * 0.002_333_333_333_333_333_5;
-        }
-        if !total_impulse.is_zero() {
-            let next_hx = ps.client_velocity.x + total_impulse.x;
-            let next_hz = ps.client_velocity.z + total_impulse.z;
-            let len = total_impulse.length();
-            if next_hx * next_hx + next_hz * next_hz < 9.0E-6
-                && len > 1.0E-5_f32 as f64
-                && len < 0.004_500_000_000_000_000_5
-            {
-                total_impulse =
-                    total_impulse.normalize_vanilla() * 0.004_500_000_000_000_000_5;
+        let water_top_for_eye = |x: i32, y: i32, z: i32| -> f64 {
+            let wl = world.get_water_fluid_level_at(x, y, z);
+            if wl <= 0.0_f32 {
+                return f64::NEG_INFINITY;
             }
-            ps.client_velocity += total_impulse;
-            ps.base_tick_water_pushing += total_impulse;
-            ps.base_tick_applied += total_impulse;
+            if ps.client_version >= JavaMinecraftVersion::V_26_1
+                && world.get_block_state(x, y + 1, z).is_side_solid(BlockDirection::Down)
+            {
+                f64::from(y) + 1.0
+            } else {
+                f64::from(y) + f64::from(wl)
+            }
+        };
+        ps.eye_in_water_current = ef.id == Fluid::WATER.id && eye_y < water_top_for_eye(ex, ey, ez);
+        ps.eye_in_lava = ef.id == Fluid::LAVA.id
+            && eye_y < f64::from(ey) + f64::from(world.get_lava_fluid_level_at(ex, ey, ez));
+
+        let lava_mult = if world.fast_lava {
+            0.007_f64
+        } else {
+            0.002_333_333_333_333_333_5_f64
+        };
+
+        if ps.client_version < JavaMinecraftVersion::V_26_4 {
+            // `<= 26.3` (`PlayerBaseTick.java:436-464`): apply water and lava pushing separately,
+            // recording `base_tick_water_pushing` BEFORE the `0.0045` minimum-push bump!
+            let apply_single = |ps: &mut PhysicsState, flow: Vec3d, count: usize, mult: f64| {
+                if count > 0 && flow.length_sq() > 0.0 {
+                    let mut v = flow * (1.0 / count as f64);
+                    if in_vehicle {
+                        v = v.normalize_vanilla();
+                    }
+                    v *= mult;
+                    ps.base_tick_water_pushing += v;
+                    if ps.client_velocity.x.abs() < 0.003
+                        && ps.client_velocity.z.abs() < 0.003
+                        && v.length() < 0.004_500_000_000_000_000_5
+                    {
+                        v = v.normalize_vanilla() * 0.004_500_000_000_000_000_5;
+                    }
+                    ps.client_velocity += v;
+                    ps.base_tick_applied += v;
+                }
+            };
+            apply_single(ps, water_flow, water_count, 0.014);
+            apply_single(ps, lava_flow, lava_count, lava_mult);
+        } else {
+            // `>= 26.4` (`EntityFluidInteractionV26_4.java:40-46`): sum all fluid impulses,
+            // store `base_tick_water_pushing` BEFORE the `0.0045` bump!
+            let mut total_impulse = Vec3d::ZERO;
+            if water_count > 0 && water_flow.length_sq() >= 1.0E-5 {
+                let dir = if in_vehicle {
+                    water_flow.normalize_vanilla()
+                } else {
+                    water_flow * (1.0 / water_count as f64)
+                };
+                total_impulse += dir * 0.014;
+            }
+            if lava_count > 0 && lava_flow.length_sq() >= 1.0E-5 {
+                let dir = if in_vehicle {
+                    lava_flow.normalize_vanilla()
+                } else {
+                    lava_flow * (1.0 / lava_count as f64)
+                };
+                total_impulse += dir * lava_mult;
+            }
+            if !total_impulse.is_zero() {
+                ps.base_tick_water_pushing += total_impulse;
+                let next_hx = ps.client_velocity.x + total_impulse.x;
+                let next_hz = ps.client_velocity.z + total_impulse.z;
+                let len = total_impulse.length();
+                if next_hx * next_hx + next_hz * next_hz < 9.0E-6
+                    && len > 1.0E-5_f32 as f64
+                    && len < 0.004_500_000_000_000_000_5
+                {
+                    total_impulse =
+                        total_impulse.normalize_vanilla() * 0.004_500_000_000_000_000_5;
+                }
+                ps.client_velocity += total_impulse;
+                ps.base_tick_applied += total_impulse;
+            }
         }
     }
 
-    pub fn update_swimming(ps: &mut PhysicsState, entities: &CompensatedEntities) {
+    pub fn update_swimming(
+        ps: &mut PhysicsState,
+        world: &CompensatedWorld,
+        entities: &CompensatedEntities,
+    ) {
         if ps.is_flying || entities.self_entity.riding.is_some() {
             ps.is_swimming = false;
             return;
@@ -1263,31 +1664,48 @@ impl PlayerBaseTick {
         if ps.is_swimming {
             ps.is_swimming = ps.last_sprinting && ps.was_touching_water;
         } else {
-            ps.is_swimming = ps.last_sprinting && ps.was_eye_in_water && ps.was_touching_water;
+            // 1.17+ `feetInSwimmable` (`PlayerBaseTick.java:240-247`)
+            let feet_id = world.get_block_state_id(
+                GrimMath::floor(ps.last_x),
+                GrimMath::floor(ps.last_y),
+                GrimMath::floor(ps.last_z),
+            );
+            let feet_in_swimmable = Fluid::of_block_state(feet_id).id == Fluid::WATER.id;
+            let under_swimmable = if ps.client_version >= JavaMinecraftVersion::V_26_4 {
+                ps.eye_in_water_current
+            } else {
+                ps.was_eye_in_water && ps.was_touching_water
+            };
+            ps.is_swimming = ps.last_sprinting && under_swimmable && feet_in_swimmable;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub fn can_enter_pose(
+    pub fn can_enter_pose_at(
         ps: &PhysicsState,
         world: &CompensatedWorld,
         entities: &CompensatedEntities,
+        wearing_leather_boots: bool,
         pose: Pose,
+        x: f64,
+        y: f64,
+        z: f64,
     ) -> bool {
         let scale = entities.self_entity.attributes.scale.get() as f32;
-        let bb = Aabb::from_pos_size(ps.x, ps.y, ps.z, pose.width() * scale, pose.height() * scale)
-            .expand_uniform(-(1.0E-7));
-        let leather_boots = false;
-        Collisions::is_empty(
+        let bb = Aabb::from_pos_size(x, y, z, pose.width() * scale, pose.height() * scale)
+            .expand_uniform(-COLLISION_EPSILON);
+        Collisions::is_empty_versioned(
             world,
             bb,
             ps.last_x,
             ps.last_y,
             ps.last_z,
             ps.is_sneaking,
-            leather_boots,
+            wearing_leather_boots,
             ps.fall_distance,
             entities.self_entity.riding.is_some(),
+            ps.client_version,
         )
     }
 
@@ -1295,9 +1713,20 @@ impl PlayerBaseTick {
         ps: &mut PhysicsState,
         world: &CompensatedWorld,
         entities: &CompensatedEntities,
+        inv: &CompensatedInventory,
     ) {
-        ps.last_pose = ps.pose;
-        if !Self::can_enter_pose(ps, world, entities, Pose::Swimming) {
+        let in_vehicle = entities.self_entity.riding.is_some();
+        let wearing_boots = ps.wearing_leather_boots(inv, in_vehicle);
+        if !Self::can_enter_pose_at(
+            ps,
+            world,
+            entities,
+            wearing_boots,
+            Pose::Swimming,
+            ps.x,
+            ps.y,
+            ps.z,
+        ) {
             return;
         }
         let target = if ps.is_gliding {
@@ -1313,10 +1742,19 @@ impl PlayerBaseTick {
         } else {
             Pose::Standing
         };
-        let final_pose = if entities.self_entity.riding.is_none()
-            && !Self::can_enter_pose(ps, world, entities, target)
+        let final_pose = if !in_vehicle
+            && !Self::can_enter_pose_at(ps, world, entities, wearing_boots, target, ps.x, ps.y, ps.z)
         {
-            if Self::can_enter_pose(ps, world, entities, Pose::Crouching) {
+            if Self::can_enter_pose_at(
+                ps,
+                world,
+                entities,
+                wearing_boots,
+                Pose::Crouching,
+                ps.x,
+                ps.y,
+                ps.z,
+            ) {
                 Pose::Crouching
             } else {
                 Pose::Swimming
@@ -1325,6 +1763,15 @@ impl PlayerBaseTick {
             target
         };
         ps.pose = final_pose;
+        // Verbatim `PlayerBaseTick.java:212-213`: ALWAYS update `ps.bounding_box` right after `ps.pose`!
+        let scale = entities.self_entity.attributes.scale.get() as f32;
+        ps.bounding_box = Aabb::from_pos_size(
+            ps.x,
+            ps.y,
+            ps.z,
+            ps.pose.width() * scale,
+            ps.pose.height() * scale,
+        );
     }
 }
 
@@ -1336,6 +1783,13 @@ pub struct CheckOutcome {
     pub trigger_force_resync: bool,
     pub trigger_non_sim_setback: bool,
     pub run_vehicle_c: bool,
+    pub needs_rotation: bool,
+    pub in_vehicle: bool,
+    pub old_flying: bool,
+    pub old_gliding: bool,
+    pub old_sprinting: bool,
+    pub old_sneaking: bool,
+    pub stuck_prev_index: u8,
 }
 
 impl MovementCheckRunner {
@@ -1347,7 +1801,7 @@ impl MovementCheckRunner {
         packet_state: &mut PacketStateData,
         vehicle_data: &mut VehicleData,
         fireworks: &mut CompensatedFireworks,
-        inv: &crate::entities::CompensatedInventory,
+        inv: &CompensatedInventory,
         config: &GrimConfig,
         update: &mut PositionUpdate,
         disable_grim: bool,
@@ -1357,12 +1811,16 @@ impl MovementCheckRunner {
         first_bread_kb: Option<&crate::data::VelocityData>,
         likely_exp: Option<&crate::data::VelocityData>,
         first_bread_exp: Option<&crate::data::VelocityData>,
+        kb_offset_to_flag: f64,
+        exp_offset_to_flag: f64,
         has_required_setback_tick1: bool,
         required_setback_vel: Option<Vec3d>,
         on_kb_analysis: &mut impl FnMut(f64, bool),
         on_exp_analysis: &mut impl FnMut(f64, bool),
         on_noslow_analysis: &mut impl FnMut(f64),
     ) -> CheckOutcome {
+        let in_vehicle = entities.self_entity.riding.is_some();
+        let wearing_boots = ps.wearing_leather_boots(inv, in_vehicle);
         let mut outcome = CheckOutcome {
             complete: PredictionComplete {
                 offset: 0.0,
@@ -1373,9 +1831,14 @@ impl MovementCheckRunner {
             trigger_force_resync: false,
             trigger_non_sim_setback: false,
             run_vehicle_c: false,
+            needs_rotation: false,
+            in_vehicle,
+            old_flying: ps.is_flying,
+            old_gliding: ps.is_gliding,
+            old_sprinting: ps.is_sprinting,
+            old_sneaking: ps.is_sneaking,
+            stuck_prev_index: ps.last_stuck_speed_multiplier.index,
         };
-
-        let in_vehicle = entities.self_entity.riding.is_some();
 
         // 1. Teleport shortcut
         if update.is_teleport {
@@ -1411,16 +1874,23 @@ impl MovementCheckRunner {
         // 2. Initialize tick flags
         ps.intersected_with_nether_portal = false;
         ps.on_ground = update.on_ground;
+        ps.kb_point_three = false;
+        ps.exp_point_three = false;
 
-        // 3. Sneak-edge anti-abuse probe
-        if !ps.is_flying && ps.is_sneaking && Collisions::is_above_ground(
-            world,
-            ps.bounding_box,
-            Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
-            ps.last_on_ground,
-            ps.fall_distance,
-            ps.max_up_step(entities),
-        ) {
+        // 3. Sneak-edge anti-abuse probe (runs BEFORE `tick_start_of_tick`; `LastInstance` timers tick AFTER prediction!)
+        if !ps.is_flying
+            && ps.is_sneaking
+            && Collisions::is_above_ground_ex(
+                world,
+                ps.bounding_box,
+                Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
+                ps.last_on_ground,
+                ps.fall_distance,
+                ps.max_up_step(entities),
+                wearing_boots,
+                ps.client_version,
+            )
+        {
             let moved_x = (ps.x - ps.last_x).clamp(-16.0, 16.0);
             let moved_z = (ps.z - ps.last_z).clamp(-16.0, 16.0);
             let pos_x = (moved_x + 0.05).max(0.05);
@@ -1429,10 +1899,10 @@ impl MovementCheckRunner {
             let neg_z = (moved_z - 0.05).min(-0.05);
             let step = ps.max_up_step(entities);
             let lp = Vec3d::new(ps.last_x, ps.last_y, ps.last_z);
-            let (nex, nez) = Collisions::maybe_back_off_from_edge(world, ps.bounding_box, lp, pos_x, neg_z, step, ps.last_on_ground, ps.fall_distance);
-            let (nwx, nwz) = Collisions::maybe_back_off_from_edge(world, ps.bounding_box, lp, neg_x, neg_z, step, ps.last_on_ground, ps.fall_distance);
-            let (sex, sez) = Collisions::maybe_back_off_from_edge(world, ps.bounding_box, lp, pos_x, pos_z, step, ps.last_on_ground, ps.fall_distance);
-            let (swx, swz) = Collisions::maybe_back_off_from_edge(world, ps.bounding_box, lp, neg_x, pos_z, step, ps.last_on_ground, ps.fall_distance);
+            let (nex, nez) = Collisions::maybe_back_off_from_edge_ex(world, ps.bounding_box, lp, pos_x, neg_z, step, ps.last_on_ground, ps.fall_distance, wearing_boots, ps.client_version);
+            let (nwx, nwz) = Collisions::maybe_back_off_from_edge_ex(world, ps.bounding_box, lp, neg_x, neg_z, step, ps.last_on_ground, ps.fall_distance, wearing_boots, ps.client_version);
+            let (sex, sez) = Collisions::maybe_back_off_from_edge_ex(world, ps.bounding_box, lp, pos_x, pos_z, step, ps.last_on_ground, ps.fall_distance, wearing_boots, ps.client_version);
+            let (swx, swz) = Collisions::maybe_back_off_from_edge_ex(world, ps.bounding_box, lp, neg_x, pos_z, step, ps.last_on_ground, ps.fall_distance, wearing_boots, ps.client_version);
             let is_east = nex != pos_x || sex != pos_x;
             let is_west = nwx != neg_x || swx != neg_x;
             let is_north = nez != neg_z || nwz != neg_z;
@@ -1446,11 +1916,13 @@ impl MovementCheckRunner {
             }
         }
 
-        // 4. Tick pistons / shulkers / entity interpolations
+        // 4. Tick pistons / shulkers / hard-colliding entities / entity interpolations
         let (px, py, pz, bounces) = world.tick_pistons_and_shulkers(ps.bounding_box);
-        ps.uncertainty.tick();
+        ps.uncertainty.tick_start_of_tick();
         ps.uncertainty.push_piston(px, py, pz);
         ps.uncertainty.slime_piston_bounces = bounces;
+        let threshold = ps.movement_threshold();
+        ps.uncertainty.check_for_hard_collision(ps.bounding_box, threshold, entities);
         let reliable = ps.is_ticking_reliably_for(3, true, in_vehicle);
         entities.tick_interpolations(reliable, last_tx_received);
 
@@ -1466,13 +1938,14 @@ impl MovementCheckRunner {
             if !in_vehicle && Vec3d::new(ps.x, ps.y, ps.z).distance(Vec3d::new(ps.last_x, ps.last_y, ps.last_z)) > 3.0 {
                 outcome.trigger_force_resync = true;
             }
-            if !in_vehicle && Collisions::on_climbable(world, ps.x, ps.y, ps.z, ps.is_gliding) {
+            if !in_vehicle && Collisions::on_climbable_versioned(world, ps.x, ps.y, ps.z, ps.is_gliding, ps.client_version) {
                 let mut ladder = ps.client_velocity.with_y(0.2);
                 let has_lev = entities.self_entity.potion_amplifier(effect_ids::LEVITATION);
                 let has_sf = entities.self_entity.has_potion(effect_ids::SLOW_FALLING);
                 let air_mod = entities.self_entity.attributes.air_drag_modifier.get() as f32;
+                let base_g = entities.self_entity.attributes.gravity.get();
                 let pre_y = ps.client_velocity.y;
-                engines::PredictionEngine::static_normal_end_of_tick(ps, &mut ladder, pre_y, has_lev, has_sf, air_mod);
+                engines::PredictionEngine::static_normal_end_of_tick(ps, &mut ladder, pre_y, base_g, has_lev, has_sf, air_mod);
                 ps.last_was_climbing = ladder.y;
             }
             outcome.complete.data = update.clone();
@@ -1490,6 +1963,7 @@ impl MovementCheckRunner {
 
         // 7. Speed & gravity
         if !in_vehicle {
+            PlayerBaseTick::update_powder_snow(ps, world, entities);
             ps.speed = entities.self_entity.attributes.movement_speed.get();
             if ps.has_gravity != ps.player_entity_has_gravity {
                 ps.point_three.gravity_changed = true;
@@ -1513,7 +1987,7 @@ impl MovementCheckRunner {
             ps.fall_distance = 0.0;
             ps.uncertainty.last_flying_ticks.reset();
         }
-        ps.is_climbing = Collisions::on_climbable(world, ps.last_x, ps.last_y, ps.last_z, ps.is_gliding);
+        ps.is_climbing = Collisions::on_climbable_versioned(world, ps.last_x, ps.last_y, ps.last_z, ps.is_gliding, ps.client_version);
         ps.client_controlled_vertical_collision = (ps.y % (1.0 / 64.0)).abs() < 0.000_01;
         ps.actual_movement = Vec3d::new(ps.x - ps.last_x, ps.y - ps.last_y, ps.z - ps.last_z);
         if ps.is_sprinting != ps.last_sprinting {
@@ -1522,10 +1996,10 @@ impl MovementCheckRunner {
         ps.last_jumping = ps.is_jumping;
         ps.is_jumping = packet_state.known_input.jump;
 
-        let old_flying = ps.is_flying;
-        let old_gliding = ps.is_gliding;
-        let old_sprinting = ps.is_sprinting;
-        let old_sneaking = ps.is_sneaking;
+        outcome.old_flying = ps.is_flying;
+        outcome.old_gliding = ps.is_gliding;
+        outcome.old_sprinting = ps.is_sprinting;
+        outcome.old_sneaking = ps.is_sneaking;
 
         if in_vehicle {
             ps.is_flying = false;
@@ -1562,15 +2036,24 @@ impl MovementCheckRunner {
             packet_state.last_riptide_ms = now_ms;
         }
 
-        // 19. Stepping-on block scan (modern: offset Y by -0.2)
-        let threshold = ps.movement_threshold();
+        // 19. Stepping-on block scan matching `MovementCheckRunner.java:430-467`
         let step_bb = ps.bounding_box.expand_uniform(threshold).offset(0.0, -0.2, 0.0);
         for bp in step_bb.between_closed() {
             let b = world.get_block_pos(bp);
             match b.name {
-                "slime_block" if (f64::from(bp.0.y) + 1.0 - ps.last_y).abs() <= threshold => {
-                    ps.uncertainty.is_stepping_on_slime = true;
-                    ps.uncertainty.is_stepping_on_bouncy_block = true;
+                "slime_block" => {
+                    let above_st = world.get_block_state(bp.0.x, bp.0.y + 1, bp.0.z);
+                    let above_pos = pumpkin_util::math::position::BlockPos::new(bp.0.x, bp.0.y + 1, bp.0.z);
+                    let above_h = above_st
+                        .get_block_collision_shapes_at(&above_pos)
+                        .map(|s| s.max.y)
+                        .fold(0.0_f64, f64::max);
+                    if (f64::from(bp.0.y) + 1.0 - ps.last_y).abs() <= threshold
+                        || (above_h > 0.0 && (f64::from(bp.0.y) + 1.0 + above_h - ps.last_y).abs() <= threshold)
+                    {
+                        ps.uncertainty.is_stepping_on_slime = true;
+                        ps.uncertainty.is_stepping_on_bouncy_block = true;
+                    }
                 }
                 "honey_block" => {
                     ps.uncertainty.is_stepping_on_honey = true;
@@ -1581,10 +2064,24 @@ impl MovementCheckRunner {
                 "scaffolding" => {
                     ps.uncertainty.is_stepping_near_scaffolding = true;
                 }
-                "shelf_mushroom" => {
-                    ps.uncertainty.is_stepping_on_bouncy_block = true;
+                "shelf_mushroom" if ps.client_version >= JavaMinecraftVersion::V_26_3 => {
+                    if [0.6875_f64, 0.5625_f64, 0.5_f64]
+                        .iter()
+                        .any(|&h| (f64::from(bp.0.y) + h - ps.last_y).abs() <= threshold)
+                    {
+                        ps.uncertainty.is_stepping_on_bouncy_block = true;
+                    }
                 }
-                n if n.ends_with("_bed") && (f64::from(bp.0.y) + 0.5625 - ps.last_y).abs() <= threshold => {
+                "straw_bed" => {
+                    if ps.client_version < JavaMinecraftVersion::V_26_3
+                        && (f64::from(bp.0.y) + 0.5625 - ps.last_y).abs() <= threshold
+                    {
+                        ps.uncertainty.is_stepping_on_bouncy_block = true;
+                    }
+                }
+                n if n.ends_with("_bed")
+                    && (f64::from(bp.0.y) + 0.5625 - ps.last_y).abs() <= threshold =>
+                {
                     ps.uncertainty.is_stepping_on_bouncy_block = true;
                 }
                 "ice" | "packed_ice" | "blue_ice" | "frosted_ice" | "brittle_ice" => {
@@ -1604,18 +2101,29 @@ impl MovementCheckRunner {
             ps.uncertainty.last_thirty_million_hard_border.reset();
         }
 
-        // 23. Stuck speed masks
+        // 23. Stuck speed masks computed at NEW position `(ps.x, ps.y, ps.z)` (`StuckSpeed.java:30`)
+        let is_living = entities.riding_entity().is_none_or(|r| r.is_living);
         let has_weaving = entities.self_entity.has_potion(effect_ids::WEAVING);
-        let max_stuck = Collisions::check_stuck_speed(world, ps.bounding_box, Vec3d::new(ps.x, ps.y, ps.z), threshold, true, has_weaving);
-        let min_stuck = Collisions::check_stuck_speed(world, ps.bounding_box, Vec3d::new(ps.x, ps.y, ps.z), -threshold, true, has_weaving);
+        let scale = entities.self_entity.attributes.scale.get() as f32;
+        let new_pos_bb = Aabb::from_pos_size(
+            ps.x,
+            ps.y,
+            ps.z,
+            ps.pose.width() * scale,
+            ps.pose.height() * scale,
+        );
+        let max_stuck = Collisions::check_stuck_speed(world, new_pos_bb, Vec3d::new(ps.x, ps.y, ps.z), threshold, is_living, has_weaving);
+        let min_stuck = Collisions::check_stuck_speed(world, new_pos_bb, Vec3d::new(ps.x, ps.y, ps.z), -threshold, is_living, has_weaving);
         ps.stuck_speed_multiplier_mask = max_stuck;
         ps.min_stuck_speed_multiplier_mask = min_stuck;
         let stuck_prev = ps.last_stuck_speed_multiplier;
+        outcome.stuck_prev_index = stuck_prev.index;
         ps.should_simulate_stuck_speed = max_stuck != min_stuck
             || max_stuck.count_ones() > 1
             || ((min_stuck & stuck_prev.index) == 0 && stuck_prev.index != 0);
+        // Verbatim `MovementCheckRunner.java:499-501`: reset `LastInstance` timer, NEVER wipe `last_stuck_speed_multiplier`!
         if max_stuck != 0 {
-            ps.last_stuck_speed_multiplier = StuckSpeed::NONE;
+            ps.uncertainty.last_stuck_speed_multiplier_ticks.reset();
         }
 
         ps.start_tick_client_vel = ps.client_velocity;
@@ -1644,7 +2152,8 @@ impl MovementCheckRunner {
             if ps.last_on_ground && packet_state.trying_to_riptide {
                 let rip_level = inv.held_item().riptide_level.max(inv.off_hand().riptide_level);
                 let rip_vec = riptide_velocity(rip_level, ps.yaw, ps.pitch, ps.vertical_collision, &ps.trig);
-                let (push, _) = Collisions::collide(
+                let mut dummy_step = false;
+                let (push, _) = Collisions::collide_ex(
                     world,
                     ps.bounding_box,
                     Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
@@ -1655,10 +2164,13 @@ impl MovementCheckRunner {
                     ps.last_on_ground,
                     false,
                     ps.is_sneaking,
-                    false,
+                    wearing_boots,
                     ps.fall_distance,
                     false,
                     false,
+                    ps.client_version,
+                    &mut dummy_step,
+                    |_, _, _| false,
                 );
                 ps.vertical_collision = push.y != (1.199_999_9_f32 as f64);
                 let base_y = ps.client_velocity.y + rip_vec.y;
@@ -1668,15 +2180,15 @@ impl MovementCheckRunner {
                     ps.uncertainty.next_tick_slime_block_uncertainty = unc;
                     ps.last_on_ground = false;
                     ps.last_y += push.y;
-                    PlayerBaseTick::update_player_pose(ps, world, entities);
-                    let scale = entities.self_entity.attributes.scale.get() as f32;
-                    ps.bounding_box = Aabb::from_pos_size(ps.last_x, ps.last_y, ps.last_z, ps.pose.width() * scale, ps.pose.height() * scale);
+                    PlayerBaseTick::update_player_pose(ps, world, entities, inv);
+                    let sc = entities.self_entity.attributes.scale.get() as f32;
+                    ps.bounding_box = Aabb::from_pos_size(ps.last_x, ps.last_y, ps.last_z, ps.pose.width() * sc, ps.pose.height() * sc);
                     ps.actual_movement = Vec3d::new(ps.x - ps.last_x, ps.y - ps.last_y, ps.z - ps.last_z);
                     ps.could_skip_tick = true;
                 }
             }
 
-            PlayerBaseTick::do_base_tick(ps, world, entities, packet_state);
+            PlayerBaseTick::do_base_tick(ps, world, entities, inv, packet_state);
             ticker::MovementTicker::run_player_tick(
                 ps,
                 world,
@@ -1690,16 +2202,18 @@ impl MovementCheckRunner {
                 first_bread_kb,
                 likely_exp,
                 first_bread_exp,
+                kb_offset_to_flag,
+                exp_offset_to_flag,
                 has_required_setback_tick1,
                 on_kb_analysis,
                 on_exp_analysis,
                 on_noslow_analysis,
             );
-            PlayerBaseTick::update_player_pose(ps, world, entities);
+            PlayerBaseTick::update_player_pose(ps, world, entities, inv);
         } else {
             was_checked = true;
             ps.depth_strider_level = 0.0;
-            PlayerBaseTick::do_base_tick(ps, world, entities, packet_state);
+            PlayerBaseTick::do_base_tick(ps, world, entities, inv, packet_state);
             ticker::MovementTicker::run_vehicle_tick(
                 ps,
                 world,
@@ -1713,6 +2227,8 @@ impl MovementCheckRunner {
                 first_bread_kb,
                 likely_exp,
                 first_bread_exp,
+                kb_offset_to_flag,
+                exp_offset_to_flag,
                 has_required_setback_tick1,
                 on_kb_analysis,
                 on_exp_analysis,
@@ -1720,7 +2236,7 @@ impl MovementCheckRunner {
             );
         }
 
-        // 26. Offset & post-check
+        // 26. Offset & post-check (BEFORE end-of-tick state rotation!)
         let raw_offset = ps.predicted_velocity.vector.distance(ps.actual_movement);
         let boost_active = entities
             .riding_entity()
@@ -1735,7 +2251,15 @@ impl MovementCheckRunner {
                 && !ps.was_touching_lava
                 && !ps.was_touching_water
                 && (required_setback_vel.is_some_and(|v| v.y >= 0.0)
-                    || !Collisions::slow_could_point_three_hit_ground(world, ps.last_x, ps.last_y, ps.last_z, threshold))
+                    || !Collisions::slow_could_point_three_hit_ground_ex(
+                        world,
+                        ps.last_x,
+                        ps.last_y,
+                        ps.last_z,
+                        threshold,
+                        wearing_boots,
+                        ps.client_version,
+                    ))
             {
                 outcome.trigger_force_resync = true;
             }
@@ -1758,7 +2282,10 @@ impl MovementCheckRunner {
             outcome.trigger_non_sim_setback = true;
         }
 
-        if ps.skipped_tick_in_actual_movement || !was_checked || (was_checked && ps.could_skip_tick && ps.predicted_velocity.is_knockback) {
+        if ps.skipped_tick_in_actual_movement
+            || !was_checked
+            || (was_checked && ps.could_skip_tick && ps.predicted_velocity.is_knockback)
+        {
             ps.uncertainty.last_point_three.reset();
         }
 
@@ -1768,9 +2295,31 @@ impl MovementCheckRunner {
             checked: was_checked,
             identifier: 0,
         };
-        ps.was_last_prediction_complete_checked = was_checked;
+        outcome.needs_rotation = true;
+        outcome
+    }
 
-        // 27. End-of-check state rotation
+    /// Step 27: End-of-check state rotation matching `MovementCheckRunner.java:662-720`.
+    /// MUST be called AFTER all post-prediction checks (`OffsetHandler`, `GroundSpoof`, `Phase`,
+    /// `NoSlow`, `Velocity`, `Sprint`, `Timer`, `CompensatedFireworks`)!
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_tick_rotation(
+        ps: &mut PhysicsState,
+        world: &CompensatedWorld,
+        entities: &mut CompensatedEntities,
+        packet_state: &mut PacketStateData,
+        vehicle_data: &mut VehicleData,
+        inv: &CompensatedInventory,
+        outcome: &CheckOutcome,
+    ) {
+        if !outcome.needs_rotation {
+            return;
+        }
+        let in_vehicle = outcome.in_vehicle;
+        let was_checked = outcome.complete.checked;
+        let offset = outcome.complete.offset;
+
+        ps.was_last_prediction_complete_checked = was_checked;
         ps.last_on_ground = ps.on_ground;
         ps.last_sprinting = ps.is_sprinting;
         ps.last_sprinting_for_speed = ps.is_sprinting;
@@ -1780,10 +2329,10 @@ impl MovementCheckRunner {
         ps.was_sneaking = ps.is_sneaking;
         packet_state.trying_to_riptide = false;
         if in_vehicle {
-            ps.is_flying = old_flying;
-            ps.is_gliding = old_gliding;
-            ps.is_sprinting = old_sprinting;
-            ps.is_sneaking = old_sneaking;
+            ps.is_flying = outcome.old_flying;
+            ps.is_gliding = outcome.old_gliding;
+            ps.is_sprinting = outcome.old_sprinting;
+            ps.is_sneaking = outcome.old_sneaking;
         }
         ps.riptide_spin_attack_ticks = ps.riptide_spin_attack_ticks.saturating_sub(1);
         if ps.predicted_velocity.is_trident {
@@ -1798,7 +2347,7 @@ impl MovementCheckRunner {
                 || !ps.point_three.was_always_certain);
         ps.could_have_hidden_stuck_reset = !in_vehicle
             && ps.last_movement_was_003
-            && ps.stuck_speed_multiplier_mask != ps.predicted_velocity.stuck_speed_multiplier.index;
+            && outcome.stuck_prev_index != ps.predicted_velocity.stuck_speed_multiplier.index;
         ps.last_packet_was_ground_packet = ps.on_ground_uncertain;
         ps.on_ground_uncertain = false;
         vehicle_data.vehicle_forward = vehicle_data.next_vehicle_forward.clamp(-0.98, 0.98);
@@ -1813,7 +2362,7 @@ impl MovementCheckRunner {
         let mut sneak = ps.sneaking_estimator.clone();
         sneak.update(ps);
         ps.sneaking_estimator = sneak;
-
-        outcome
+        // Verbatim `LastInstanceManager.java:24-27`: tick `LastInstance` timers LAST!
+        ps.uncertainty.tick_last_instances();
     }
 }

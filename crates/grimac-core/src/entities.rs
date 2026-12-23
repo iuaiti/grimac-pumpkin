@@ -542,6 +542,47 @@ impl CompensatedFireworks {
         )
     }
 
+    /// Verbatim port of `CompensatedFireworks.onPredictionComplete`.
+    pub fn on_prediction_complete(
+        &mut self,
+        is_gliding: bool,
+        yaw: f32,
+        pitch: f32,
+        client_velocity: &mut Vec3d,
+        trig: &mut crate::math::TrigHandler,
+    ) {
+        self.possible_velocities.clear();
+        self.last_tick_yaw = yaw;
+        if !is_gliding || self.active.is_empty() {
+            return;
+        }
+        let unboosted = *client_velocity;
+        self.possible_velocities.push(unboosted);
+        let count = self.active.len().min(8);
+        for fast_math in 0..=1 {
+            let look = crate::math::ReachUtils::get_look(yaw, pitch, trig);
+            let mut vel = unboosted;
+            for _ in 0..count {
+                vel = Self::boost(vel, look);
+                self.possible_velocities.push(vel);
+            }
+            if fast_math == 0 {
+                *client_velocity = vel;
+            }
+            trig.toggle_fast_math();
+        }
+    }
+
+    #[must_use]
+    pub fn has_firework(&self, entity_id: i32) -> bool {
+        self.active.contains(&entity_id)
+    }
+
+    #[must_use]
+    pub fn max_fireworks_applied_possible(&self) -> usize {
+        self.active.len()
+    }
+
     pub fn add(&mut self, entity_id: i32) {
         self.active.insert(entity_id);
     }
@@ -641,6 +682,8 @@ pub struct TrackedItem {
     pub has_aqua_affinity: bool,
     pub has_soul_speed: bool,
     pub has_glider: bool,
+    /// Equippable armor slot (`0=Feet, 1=Legs, 2=Chest, 3=Head, 4=Body`).
+    pub equippable_slot: Option<u8>,
     pub attack_range: Option<(i32, i32)>, // scaled fixed-point (max_range * 1000, margin * 1000)
     pub min_attack_charge: Option<i32>,  // scaled * 1000
     pub is_consumable: bool,
@@ -661,6 +704,7 @@ impl TrackedItem {
         has_aqua_affinity: false,
         has_soul_speed: false,
         has_glider: false,
+        equippable_slot: None,
         attack_range: None,
         min_attack_charge: None,
         is_consumable: false,
@@ -671,12 +715,34 @@ impl TrackedItem {
     pub const fn is_empty(&self) -> bool {
         self.item_id == 0 || self.count == 0
     }
+
+    /// Infer vanilla equippable armor slot (`0=Feet, 1=Legs, 2=Chest, 3=Head`) from item registry key.
+    #[must_use]
+    pub fn infer_equippable_slot(name: &str) -> Option<u8> {
+        if name.ends_with("_boots") {
+            Some(0)
+        } else if name.ends_with("_leggings") {
+            Some(1)
+        } else if name == "elytra" || name.ends_with("_chestplate") {
+            Some(2)
+        } else if name.ends_with("_helmet")
+            || name == "turtle_helmet"
+            || name == "carved_pumpkin"
+            || name.ends_with("_head")
+            || name.ends_with("_skull")
+        {
+            Some(3)
+        } else {
+            None
+        }
+    }
 }
 
 /// Minimal lag-compensated player inventory (`CompensatedInventory`).
 #[derive(Debug, Clone)]
 pub struct CompensatedInventory {
     pub slots: Vec<TrackedItem>,
+    pub cursor: TrackedItem,
     pub selected_slot: usize,
     pub open_window_id: i32,
     pub state_id: i32,
@@ -688,6 +754,7 @@ impl Default for CompensatedInventory {
     fn default() -> Self {
         Self {
             slots: vec![TrackedItem::EMPTY; 46],
+            cursor: TrackedItem::EMPTY,
             selected_slot: 0,
             open_window_id: 0,
             state_id: 0,
@@ -720,9 +787,23 @@ impl CompensatedInventory {
     }
 
     #[must_use]
+    pub fn helmet(&self) -> &TrackedItem {
+        self.slots
+            .get(Self::SLOT_HELMET)
+            .unwrap_or(&TrackedItem::EMPTY)
+    }
+
+    #[must_use]
     pub fn chestplate(&self) -> &TrackedItem {
         self.slots
             .get(Self::SLOT_CHESTPLATE)
+            .unwrap_or(&TrackedItem::EMPTY)
+    }
+
+    #[must_use]
+    pub fn leggings(&self) -> &TrackedItem {
+        self.slots
+            .get(Self::SLOT_LEGGINGS)
             .unwrap_or(&TrackedItem::EMPTY)
     }
 
@@ -734,13 +815,26 @@ impl CompensatedInventory {
     }
 
     /// Map 1.21.2+ `SET_PLAYER_INVENTORY` direct slot index to container slot index.
+    /// PumpkinMC/Vanilla: `0..=8` hotbar -> `36..=44`, `9..=35` main -> `9..=35`,
+    /// `36=FEET -> 8`, `37=LEGS -> 7`, `38=CHEST -> 6`, `39=HEAD -> 5` (`44 - slot`), `40=OFFHAND -> 45`.
     #[must_use]
     pub const fn map_direct_slot(slot: i32) -> Option<usize> {
         match slot {
             0..=8 => Some((slot + 36) as usize),
             9..=35 => Some(slot as usize),
-            36..=39 => Some((43 - slot) as usize),
+            36..=39 => Some((44 - slot) as usize),
             40 => Some(45),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn armor_container_slot(equippable_slot: u8) -> Option<usize> {
+        match equippable_slot {
+            0 => Some(Self::SLOT_BOOTS),
+            1 => Some(Self::SLOT_LEGGINGS),
+            2 => Some(Self::SLOT_CHESTPLATE),
+            3 => Some(Self::SLOT_HELMET),
             _ => None,
         }
     }
@@ -748,6 +842,162 @@ impl CompensatedInventory {
     pub fn set_slot(&mut self, slot: usize, item: TrackedItem) {
         if let Some(s) = self.slots.get_mut(slot) {
             *s = item;
+        }
+    }
+
+    /// Client-side prediction for right-clicking equippable armor / Elytra (`CompensatedInventory.onUseItem`).
+    pub fn predict_use_item_equip(&mut self, is_offhand: bool) {
+        let hand_slot = if is_offhand {
+            Self::SLOT_OFFHAND
+        } else {
+            Self::HOTBAR_OFFSET + self.selected_slot.min(8)
+        };
+        let Some(hand_item) = self.slots.get(hand_slot).cloned() else {
+            return;
+        };
+        if hand_item.is_empty() {
+            return;
+        }
+        let eq_slot = hand_item.equippable_slot.or_else(|| {
+            if hand_item.has_glider {
+                Some(2)
+            } else {
+                None
+            }
+        });
+        if let Some(eq) = eq_slot
+            && let Some(target_slot) = Self::armor_container_slot(eq)
+            && target_slot < self.slots.len()
+        {
+            self.slots.swap(hand_slot, target_slot);
+        }
+    }
+
+    /// Client-side prediction for `SET_CREATIVE_MODE_SLOT` (`1..=45`).
+    pub fn predict_creative_slot(&mut self, slot: i16, item: TrackedItem) {
+        if (1..=45).contains(&slot) {
+            self.set_slot(slot as usize, item);
+        }
+    }
+
+    /// Client-side prediction for `CONTAINER_CLICK` on player inventory (`window_id == 0`)
+    /// so equipping Elytra / Leather Boots via inventory clicks stays in sync even when the
+    /// server skips echoing matching `CONTAINER_SET_SLOT` packets (`is_in_sync`).
+    pub fn predict_container_click(&mut self, window_id: i32, slot: i16, button: i8, mode: i32) {
+        if window_id != 0 {
+            return;
+        }
+        let idx = usize::try_from(slot).ok();
+        match mode {
+            // PICKUP (left/right click)
+            0 => {
+                if let Some(i) = idx
+                    && i < self.slots.len()
+                {
+                    if button == 0 {
+                        std::mem::swap(&mut self.slots[i], &mut self.cursor);
+                    } else if button == 1 {
+                        if self.cursor.is_empty() && !self.slots[i].is_empty() {
+                            let take = self.slots[i].count.div_ceil(2);
+                            let mut picked = self.slots[i].clone();
+                            picked.count = take;
+                            self.slots[i].count = self.slots[i].count.saturating_sub(take);
+                            if self.slots[i].count == 0 {
+                                self.slots[i] = TrackedItem::EMPTY;
+                            }
+                            self.cursor = picked;
+                        } else if !self.cursor.is_empty() {
+                            if self.slots[i].is_empty() {
+                                let mut placed = self.cursor.clone();
+                                placed.count = 1;
+                                self.slots[i] = placed;
+                                self.cursor.count = self.cursor.count.saturating_sub(1);
+                                if self.cursor.count == 0 {
+                                    self.cursor = TrackedItem::EMPTY;
+                                }
+                            } else if self.slots[i].item_id == self.cursor.item_id {
+                                self.slots[i].count = self.slots[i].count.saturating_add(1);
+                                self.cursor.count = self.cursor.count.saturating_sub(1);
+                                if self.cursor.count == 0 {
+                                    self.cursor = TrackedItem::EMPTY;
+                                }
+                            } else {
+                                std::mem::swap(&mut self.slots[i], &mut self.cursor);
+                            }
+                        }
+                    }
+                }
+            }
+            // QUICK_MOVE (shift-click)
+            1 => {
+                if let Some(i) = idx
+                    && i < self.slots.len()
+                    && !self.slots[i].is_empty()
+                {
+                    if (Self::SLOT_HELMET..=Self::SLOT_BOOTS).contains(&i) {
+                        // Unequip armor to first empty slot in 9..=44
+                        if let Some(empty) = (9..=44).find(|&s| self.slots[s].is_empty()) {
+                            self.slots.swap(i, empty);
+                        }
+                    } else if (9..=45).contains(&i) {
+                        // Equip armor/elytra if target armor slot is empty
+                        let eq = self.slots[i].equippable_slot.or_else(|| {
+                            if self.slots[i].has_glider {
+                                Some(2)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(eq_slot) = eq
+                            && let Some(target) = Self::armor_container_slot(eq_slot)
+                            && self.slots[target].is_empty()
+                        {
+                            self.slots.swap(i, target);
+                        } else if i >= 36 && i <= 44 {
+                            if let Some(empty) = (9..=35).find(|&s| self.slots[s].is_empty()) {
+                                self.slots.swap(i, empty);
+                            }
+                        } else if (9..=35).contains(&i)
+                            && let Some(empty) = (36..=44).find(|&s| self.slots[s].is_empty())
+                        {
+                            self.slots.swap(i, empty);
+                        }
+                    }
+                }
+            }
+            // SWAP (hotbar keys 0..=8 or offhand 40)
+            2 => {
+                if let Some(i) = idx
+                    && i < self.slots.len()
+                {
+                    let other = if (0..=8).contains(&button) {
+                        Some(Self::HOTBAR_OFFSET + button as usize)
+                    } else if button == 40 {
+                        Some(Self::SLOT_OFFHAND)
+                    } else {
+                        None
+                    };
+                    if let Some(o) = other
+                        && o < self.slots.len()
+                    {
+                        self.slots.swap(i, o);
+                    }
+                }
+            }
+            // THROW (Q / Ctrl+Q)
+            4 => {
+                if let Some(i) = idx
+                    && i < self.slots.len()
+                    && !self.slots[i].is_empty()
+                {
+                    if button == 1 || self.slots[i].count <= 1 {
+                        self.slots[i] = TrackedItem::EMPTY;
+                    } else {
+                        self.slots[i].count -= 1;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

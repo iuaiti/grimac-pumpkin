@@ -206,8 +206,10 @@ impl ScaffoldingChecks {
             }
         }
 
-        // FarPlace
-        if camera_is_self && !in_vehicle {
+        let is_scaffolding_item = ctx.item_id == pumpkin_data::item::Item::SCAFFOLDING.id;
+
+        // FarPlace (`FarPlace.java:27` exempts scaffolding)
+        if camera_is_self && !in_vehicle && !is_scaffolding_item {
             let target_box = Aabb::unit_at(ctx.position.0.x, ctx.position.0.y, ctx.position.0.z);
             let max_reach = block_reach + 0.0002_f64.hypot(0.0002);
             let dist = ReachUtils::min_reach_to_box(player_pos.x, player_pos.y, player_pos.z, eye_heights, target_box);
@@ -234,8 +236,8 @@ impl ScaffoldingChecks {
         self.mp_last_pos = Some(ctx.position);
         self.mp_has_placed = true;
 
-        // PositionPlace
-        if !in_vehicle && let Some(face) = ctx.face {
+        // PositionPlace (`PositionPlace.java:20` exempts scaffolding)
+        if !in_vehicle && !is_scaffolding_item && let Some(face) = ctx.face {
             let combined = Aabb::unit_at(ctx.position.0.x, ctx.position.0.y, ctx.position.0.z);
             let min_e = eye_heights.iter().copied().fold(f64::MAX, f64::min);
             let max_e = eye_heights.iter().copied().fold(f64::MIN, f64::max);
@@ -259,8 +261,8 @@ impl ScaffoldingChecks {
             }
         }
 
-        // RotationPlace (pre-flying)
-        if camera_is_self && !in_vehicle && self.rp_buffer > 0.0 && !Self::ray_hits(ctx.position, player_pos, eye_heights, [(yaw, pitch), (last_yaw, pitch), (last_yaw, last_pitch)], block_reach, trig) {
+        // RotationPlace (pre-flying, `RotationPlace.java:39` exempts scaffolding)
+        if camera_is_self && !in_vehicle && !is_scaffolding_item && self.rp_buffer > 0.0 && !Self::ray_hits(ctx.position, player_pos, eye_heights, [(yaw, pitch), (last_yaw, pitch), (last_yaw, last_pitch)], block_reach, trig) {
             self.rp_ignore_post = true;
             if self.rotation_place.flag(flags, "pre-flying", disable, exp, false, true)
                 && self.rotation_place.should_modify_packets(disable, no_mod)
@@ -305,8 +307,8 @@ impl ScaffoldingChecks {
             self.dr_last_placed_dx = self.dr_delta_x;
             self.dr_rotated = false;
         }
-        // RotationPlace (post-flying)
-        if self.rp_ignore_post {
+        // RotationPlace (post-flying, `RotationPlace.java:55` exempts scaffolding)
+        if self.rp_ignore_post || ctx.item_id == pumpkin_data::item::Item::SCAFFOLDING.id {
             self.rp_ignore_post = false;
             return;
         }

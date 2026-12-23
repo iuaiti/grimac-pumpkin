@@ -2,9 +2,12 @@
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use pumpkin_util::version::JavaMinecraftVersion;
+
 use crate::collisions::Collisions;
 use crate::config::GrimConfig;
 use crate::data::PredictionComplete;
+use crate::entities::{CompensatedEntities, EntityKind};
 use crate::math::Aabb;
 use crate::prediction::PhysicsState;
 use crate::punishment::PunishmentManager;
@@ -277,6 +280,7 @@ impl PredictionChecks {
     }
 
     /// `Phase.onPredictionComplete`.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_phase(
         &mut self,
         complete: &PredictionComplete,
@@ -284,6 +288,8 @@ impl PredictionChecks {
         world: &CompensatedWorld,
         block_offsets: bool,
         in_vehicle: bool,
+        wearing_leather_boots: bool,
+        client_version: JavaMinecraftVersion,
         flags: &mut Vec<FlagEvent>,
         disable_grim: bool,
         exp_enabled: bool,
@@ -292,16 +298,17 @@ impl PredictionChecks {
         if !block_offsets && !complete.data.is_teleport && complete.checked {
             let new_bb = ps.bounding_box;
             let mut boxes = Vec::new();
-            let _ = Collisions::get_collision_boxes(
+            let _ = Collisions::get_collision_boxes_versioned(
                 world,
                 new_bb,
                 ps.last_x,
                 ps.last_y,
                 ps.last_z,
                 ps.is_sneaking,
-                false,
+                wearing_leather_boots,
                 ps.fall_distance,
                 in_vehicle,
+                client_version,
                 false,
                 &mut boxes,
             );
@@ -317,6 +324,7 @@ impl PredictionChecks {
     }
 
     /// `NoFall` check on non-position flying packets.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_no_fall_packet(
         &mut self,
         on_ground_claimed: bool,
@@ -325,7 +333,10 @@ impl PredictionChecks {
         inside_unloaded: bool,
         ps: &PhysicsState,
         world: &CompensatedWorld,
+        entities: &CompensatedEntities,
         in_vehicle: bool,
+        wearing_leather_boots: bool,
+        client_version: JavaMinecraftVersion,
         flags: &mut Vec<FlagEvent>,
         disable_grim: bool,
         exp_enabled: bool,
@@ -334,14 +345,32 @@ impl PredictionChecks {
     ) -> Option<bool> {
         let mut rewrite_ground = None;
         if on_ground_claimed && !has_pos_changed && !inside_unloaded && !block_offsets {
-            let feet_bb = Aabb::from_pos_size(ps.x, ps.y, ps.z, 0.6, 0.001)
+            let scale = entities.self_entity.attributes.scale.get() as f32;
+            let feet_bb = Aabb::from_pos_size(ps.x, ps.y, ps.z, 0.6 * scale, 0.001)
                 .expand_uniform(ps.movement_threshold());
             let mut boxes = Vec::new();
-            let _ = Collisions::get_collision_boxes(
-                world, feet_bb, ps.last_x, ps.last_y, ps.last_z, ps.is_sneaking, false, ps.fall_distance, in_vehicle, false, &mut boxes,
+            let _ = Collisions::get_collision_boxes_versioned(
+                world,
+                feet_bb,
+                ps.last_x,
+                ps.last_y,
+                ps.last_z,
+                ps.is_sneaking,
+                wearing_leather_boots,
+                ps.fall_distance,
+                in_vehicle,
+                client_version,
+                false,
+                &mut boxes,
             );
+            let hard_area = feet_bb.expand_uniform(4.0);
+            let near_hard_entity = entities.entity_map.values().any(|e| {
+                matches!(e.kind, EntityKind::Boat | EntityKind::Shulker | EntityKind::HappyGhast)
+                    && e.possible_collision_boxes().is_collided(hard_area)
+            });
             let near = boxes.iter().any(|b| feet_bb.collides_vertically(*b))
-                || world.is_near_hard_entity_blocks(feet_bb.expand_uniform(4.0));
+                || world.is_near_hard_entity_blocks(hard_area)
+                || near_hard_entity;
             if !near {
                 let _ = self.no_fall.flag(flags, "", disable_grim, exp_enabled, true, global_no_setback);
                 if self.no_fall.should_modify_packets(disable_grim, global_no_modify)

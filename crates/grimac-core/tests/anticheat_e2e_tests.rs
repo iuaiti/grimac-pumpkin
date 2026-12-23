@@ -3129,3 +3129,1085 @@ fn cheat_jump_reach_and_keepsprint_still_flagged() {
         );
     }
 }
+
+// ============================================================================
+// PARITY TEST HELPERS FOR ALL 7 USER-REPORTED FALSE-FLAG SCENARIOS
+// ============================================================================
+
+fn send_block_update(h: &mut SessionHarness, x: i32, y: i32, z: i32, state_id: BlockStateId) {
+    let mut buf = Vec::new();
+    let pos = BlockPos::new(x, y, z);
+    let out_ver = h.outbound_wire_version();
+    assert!(buf.write_block_pos(&pos, &out_ver).is_ok());
+    assert!(buf.write_var_int(&VarInt(i32::from(state_id.as_u16()))).is_ok());
+    h.send_outbound(clientbound::play::BLOCK_UPDATE.0, &buf);
+}
+
+fn send_set_player_inventory_slot(h: &mut SessionHarness, direct_slot: i32, stack: ItemStack) {
+    let mut buf = Vec::new();
+    assert!(buf.write_var_int(&VarInt(direct_slot)).is_ok());
+    assert!(ItemStackSerializer::from(stack).write_with_version(&mut buf, &V2641).is_ok());
+    h.send_outbound(clientbound::play::SET_PLAYER_INVENTORY.0, &buf);
+    h.ack_all_pings();
+}
+
+fn assert_no_false_flags(h: &SessionHarness, all_fx: &[SideEffect], scenario: &str) {
+    let bad_fx: Vec<&SideEffect> = all_fx
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                SideEffect::BroadcastAlert { .. }
+                    | SideEffect::WarnPlayer { .. }
+                    | SideEffect::Kick { .. }
+                    | SideEffect::Ban { .. }
+                    | SideEffect::SendRawPacket { packet_id: 74, .. }
+            )
+        })
+        .collect();
+    let logs = h.rt.datastore.recent_logs(1, 20).0;
+    assert!(
+        bad_fx.is_empty() && logs.is_empty(),
+        "Scenario '{scenario}' must produce ZERO false flags/setbacks! bad_fx={bad_fx:?}, logs={logs:?}"
+    );
+}
+
+fn reset_timer(h: &mut SessionHarness) {
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.checks.timer.reset_for_teleport();
+    }
+}
+
+// ============================================================================
+// PARITY 1: Swimming, 2-deep still water (0 phantom current), Dolphin's Grace
+//           (0-indexed effect IDs), shallow-water jump, ROT while floating,
+//           and water step-out across 26.4.1 & 1.21.11!
+// ============================================================================
+#[test]
+fn parity_1_swimming_water_still_pool_shallow_jump_dolphins_grace_and_surface() {
+    // 1A. Verify 0-indexed StatusEffect IDs match pumpkin_data verbatim!
+    assert_eq!(
+        grimac_core::collisions::effect_ids::SPEED,
+        i32::from(pumpkin_data::effect::StatusEffect::SPEED.id)
+    );
+    assert_eq!(
+        grimac_core::collisions::effect_ids::DOLPHINS_GRACE,
+        i32::from(pumpkin_data::effect::StatusEffect::DOLPHINS_GRACE.id)
+    );
+    assert_eq!(
+        grimac_core::collisions::effect_ids::SLOW_FALLING,
+        i32::from(pumpkin_data::effect::StatusEffect::SLOW_FALLING.id)
+    );
+    assert_eq!(
+        grimac_core::collisions::effect_ids::LEVITATION,
+        i32::from(pumpkin_data::effect::StatusEffect::LEVITATION.id)
+    );
+    assert_eq!(
+        grimac_core::collisions::effect_ids::WEAVING,
+        i32::from(pumpkin_data::effect::StatusEffect::WEAVING.id)
+    );
+    assert_eq!(
+        grimac_core::collisions::effect_ids::JUMP_BOOST,
+        i32::from(pumpkin_data::effect::StatusEffect::JUMP_BOOST.id)
+    );
+
+    // 1B. Verify 2-deep still water pool next to 1-deep ledge produces ZERO phantom current!
+    for ver in [V2641, V12111] {
+        let order = if ver == V2641 {
+            ViaOrder::Native
+        } else {
+            ViaOrder::GrimBeforeVia
+        };
+        let mut h = SessionHarness::new(
+            &format!("parity_swim_{ver:?}"),
+            "SwimmerLegit",
+            ver,
+            order,
+            true,
+            None,
+            |_| {},
+        );
+        let water_src = Block::WATER.default_state.id;
+        // Carve a 2-deep still water pool at x=6..=10, z=6..=12, y=62..=64 (stone floor at y=61, ledge at x=11, y=64)
+        for x in 6..=10 {
+            for z in 6..=12 {
+                send_block_update(&mut h, x, 61, z, Block::STONE.default_state.id);
+                send_block_update(&mut h, x, 62, z, water_src);
+                send_block_update(&mut h, x, 63, z, water_src);
+                send_block_update(&mut h, x, 64, z, water_src);
+            }
+        }
+        // Adjacent 1-deep water at x=11, y=64 on stone y=63
+        for z in 6..=12 {
+            send_block_update(&mut h, 11, 63, z, Block::STONE.default_state.id);
+            send_block_update(&mut h, 11, 64, z, water_src);
+        }
+        h.ack_all_pings();
+
+        // Check `get_fluid_flow_versioned` in still 2-deep water next to 1-deep water is ZERO!
+        let flow = h
+            .rt
+            .players
+            .get(&h.uuid)
+            .map_or(Vec3d::ZERO, |gp| gp.world.get_fluid_flow_versioned(10, 64, 8, ver));
+        assert!(
+            flow.length_sq() < 1.0E-12,
+            "Still 2-deep water next to 1-deep water must have ZERO flow (got {flow:?})"
+        );
+
+        // Give Dolphin's Grace (0-indexed ID = 29) via UPDATE_MOB_EFFECT
+        let mut eff_buf = Vec::new();
+        assert!(eff_buf.write_var_int(&VarInt(100)).is_ok()); // entity_id
+        assert!(
+            eff_buf
+                .write_var_int(&VarInt(i32::from(
+                    pumpkin_data::effect::StatusEffect::DOLPHINS_GRACE.id
+                )))
+                .is_ok()
+        );
+        assert!(eff_buf.write_var_int(&VarInt(0)).is_ok()); // amp 0
+        assert!(eff_buf.write_var_int(&VarInt(200)).is_ok()); // duration
+        assert!(eff_buf.write_u8(0).is_ok()); // flags
+        h.send_outbound(clientbound::play::UPDATE_MOB_EFFECT.0, &eff_buf);
+        h.ack_all_pings();
+
+        // Teleport player into the water pool (y=63.2, eyes submerged at 63.2+1.62=64.82 < 64.888)
+        let tp = CPlayerPosition::new(
+            VarInt(10),
+            Vector3::new(8.5, 63.2, 8.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+        h.ack_all_pings();
+        let _ = h.confirm_teleport(10, 8.5, 63.2, 8.5, 0.0, 0.0);
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.setback.post_teleport_grace_ticks = 0;
+        }
+
+        let mut all_fx = Vec::new();
+        // Rotate camera in water (ROT-only packet must NOT corrupt client_velocity!)
+        let rot = SPlayerRotation {
+            yaw: 0.0,
+            pitch: 5.0,
+            ground: false,
+            horizontal_collision: false,
+        };
+        let in_ver = h.inbound_wire_version();
+        let (_, fx) = h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&rot, in_ver));
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+
+        // Sprint-swim horizontally forward (+Z) with Dolphin's Grace (0.96 friction!)
+        h.set_sprinting(true);
+        h.send_input(true, false, false);
+        let mut y = 63.2_f64;
+        let mut z = 8.5_f64;
+        let mut vy = 0.0_f64;
+        let mut vz = 0.0_f64;
+        for tick in 0..8 {
+            reset_timer(&mut h);
+            let accel = 0.02_f32 as f64 * 0.98_f32 as f64;
+            vz += accel;
+            // Looking pitch=0 => look_y=0; after tick 1 enters Pose::Swimming
+            if tick >= 2 {
+                vy += (0.0 - vy) * 0.06;
+            }
+            z += vz;
+            y += vy;
+            let (_, fx) = h.send_pos_rot(8.5, y, z, 0.0, 0.0, false);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= 0.96_f32 as f64; // Dolphin's Grace!
+            vy *= 0.8_f32 as f64;
+        }
+
+        // Verify pose switched to Swimming AND bounding_box height was immediately updated to 0.6!
+        if let Some(gp) = h.rt.players.get(&h.uuid) {
+            let bb_h = gp.physics.bounding_box.max_y - gp.physics.bounding_box.min_y;
+            assert!(
+                (bb_h - 0.6).abs() < 0.05,
+                "Swimming pose must immediately update bounding_box height to 0.6 (got {bb_h:.3}, pose={:?})",
+                gp.physics.pose
+            );
+        }
+
+        assert_no_false_flags(&h, &all_fx, &format!("parity_1_swimming_{ver:?}"));
+    }
+
+    // 1C. Shallow-water ground jump (`fluidHeight <= 0.4`, `jump_from_ground = 0.42`) must produce 0 flags!
+    {
+        let mut h = SessionHarness::new("parity_shallow_jump", "ShallowJumper", V2641, ViaOrder::Native, true, None, |_| {});
+        // Flowing shallow water (level 6 -> height ~0.222 <= 0.4) at (8, 64, 8)
+        let shallow_water = Block::WATER
+            .with_property(Block::WATER.default_state.id, Property::Level(6))
+            .unwrap_or(Block::WATER.default_state.id);
+        // Surround with same level so flow = 0
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                send_block_update(&mut h, 8 + dx, 64, 8 + dz, shallow_water);
+            }
+        }
+        h.ack_all_pings();
+
+        let mut all_fx = Vec::new();
+        // Tick 1: stand on ground in shallow water so `was_touching_water = true, fluid_height <= 0.4`
+        reset_timer(&mut h);
+        let (_, fx) = h.send_pos_ground(8.5, 64.0, 8.5, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+
+        // Tick 2: press Jump -> vanilla `jump_from_ground` gives `vy = 0.42`!
+        reset_timer(&mut h);
+        h.send_input(false, true, false);
+        let (_, fx) = h.send_pos_ground(8.5, 64.42_f32 as f64, 8.5, false);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+
+        assert_no_false_flags(&h, &all_fx, "parity_1_shallow_water_jump");
+    }
+}
+
+// ============================================================================
+// PARITY 2: Landing on Hay Bale, Bed (26.4.1 `0.75` & 1.21.11 `0.66` + sneak),
+//           Slime Block (bounce + slow walk), Cobweb (enter + exit), and
+//           Overhanging Scaffolding (`bottom=true, distance=1` while sneaking)!
+// ============================================================================
+#[test]
+fn parity_2_fall_damage_blocks_bed_hay_slime_honey_cobweb_scaffolding() {
+    // 2A. Bed bounce on BOTH 26.4.1 (26.3+ 0.75 restitution) AND 1.21.11 (<26.2 0.66 restitution)
+    for ver in [V2641, V12111] {
+        let order = if ver == V2641 {
+            ViaOrder::Native
+        } else {
+            ViaOrder::GrimBeforeVia
+        };
+        let mut h = SessionHarness::new(
+            &format!("parity_bed_{ver:?}"),
+            "BedBouncer",
+            ver,
+            order,
+            true,
+            None,
+            |_| {},
+        );
+        send_block_update(&mut h, 8, 64, 8, Block::RED_BED.default_state.id);
+        h.ack_all_pings();
+
+        // Teleport 4 blocks above bed (`y = 68.5625`)
+        let tp = CPlayerPosition::new(
+            VarInt(20),
+            Vector3::new(8.5, 68.5625, 8.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+        h.ack_all_pings();
+        let _ = h.confirm_teleport(20, 8.5, 68.5625, 8.5, 0.0, 0.0);
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.setback.post_teleport_grace_ticks = 0;
+        }
+
+        let mut all_fx = Vec::new();
+        let bed_top = 64.5625_f64;
+        let mut y = 68.5625_f64;
+        let mut vy = 0.0_f64;
+        let drag = 0.98_f32 as f64;
+        let mut bounced = false;
+        for _ in 0..16 {
+            reset_timer(&mut h);
+            let next_y = y + vy;
+            if next_y <= bed_top && vy < 0.0 {
+                let move_y = bed_top - y;
+                y = bed_top;
+                let (_, fx) = h.send_pos_ground(8.5, y, 8.5, true);
+                all_fx.extend(fx);
+                let _ = h.send_tick_end();
+                // Version-exact vanilla bed bounce velocity!
+                let after_bounce = if ver >= JavaMinecraftVersion::V_26_3 {
+                    let p = move_y / vy;
+                    (p * 0.08 - vy) * (1.0 + p * (drag - 1.0)) * 0.75
+                } else {
+                    -vy * 0.66
+                };
+                vy = (after_bounce - 0.08) * drag;
+                bounced = true;
+            } else {
+                y = next_y;
+                let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+                all_fx.extend(fx);
+                let _ = h.send_tick_end();
+                vy = (vy - 0.08) * drag;
+            }
+            if bounced && vy < 0.0 {
+                break;
+            }
+        }
+        assert!(bounced, "Must have completed bed impact and bounce on {ver:?}");
+        assert_no_false_flags(&h, &all_fx, &format!("parity_2_bed_bounce_{ver:?}"));
+    }
+
+    // 2B. Hay Bale fall landing + Slime Block slow walk + Cobweb entry & EXIT tick
+    {
+        let mut h = SessionHarness::new("parity_hay_slime_web", "ParkourLegit", V2641, ViaOrder::Native, true, None, |_| {});
+        // Hay bale at (8, 63, 8), slime blocks at z=9..=11 y=63, cobweb at (8, 64, 12)
+        send_block_update(&mut h, 8, 63, 8, Block::HAY_BLOCK.default_state.id);
+        for z in 9..=11 {
+            send_block_update(&mut h, 8, 63, z, Block::SLIME_BLOCK.default_state.id);
+        }
+        send_block_update(&mut h, 8, 64, 12, Block::COBWEB.default_state.id);
+        h.ack_all_pings();
+
+        let mut all_fx = Vec::new();
+        // Walk onto slime block and move with vanilla SlimeBlock.stepOn slowdown (`* 0.4`)!
+        h.send_input(true, false, false);
+        let mut z = 8.5_f64;
+        let mut vz = 0.0_f64;
+        for _ in 0..8 {
+            reset_timer(&mut h);
+            let on_slime = z >= 9.0 && z < 12.0;
+            let bf = if on_slime { 0.8_f32 } else { 0.6_f32 };
+            let speed = if bf <= 0.6 {
+                0.1_f32
+            } else {
+                0.1_f32 * (0.216_000_02_f32 / (bf * bf * bf))
+            };
+            vz += f64::from(speed * 0.98_f32);
+            z += vz;
+            let (_, fx) = h.send_pos_ground(8.5, 64.0, z, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= f64::from(bf * 0.91_f32);
+            if on_slime {
+                // Vanilla `SlimeBlock.stepOn`: slows horizontal velocity to `0.4 + |vy| * 0.2`
+                vz *= 0.4;
+            }
+        }
+        assert_no_false_flags(&h, &all_fx, "parity_2_slime_walk");
+
+        // Cobweb entry and EXIT test: teleport inside cobweb at z=12.6, move slowly out to z=13.35
+        let tp = CPlayerPosition::new(
+            VarInt(21),
+            Vector3::new(8.5, 64.0, 12.6),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+        h.ack_all_pings();
+        let _ = h.confirm_teleport(21, 8.5, 64.0, 12.6, 0.0, 0.0);
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.setback.post_teleport_grace_ticks = 0;
+        }
+        let mut cz = 12.6_f64;
+        for _ in 0..10 {
+            reset_timer(&mut h);
+            // Inside cobweb: `stuckSpeedMultiplier.z = 0.25`, velocity resets to 0 after each tick
+            let in_web = cz - 0.3 < 13.0;
+            let step = if in_web {
+                (0.1_f32 as f64 * 0.98_f32 as f64) * 0.25
+            } else {
+                0.1_f32 as f64 * 0.98_f32 as f64
+            };
+            cz += step;
+            let (_, fx) = h.send_pos_ground(8.5, 64.0, cz, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+        }
+        assert!(cz > 13.4, "Player must have exited cobweb cleanly (cz={cz:.3})");
+        assert_no_false_flags(&h, &all_fx, "parity_2_cobweb_enter_and_exit");
+    }
+
+    // 2C. Overhanging Scaffolding (`distance=1, bottom=true`) while SNEAKING stops at `y + 0.125`!
+    {
+        let mut h = SessionHarness::new("parity_scaff_bottom", "ScaffSneaker", V2641, ViaOrder::Native, true, None, |_| {});
+        let scaff_base = Block::SCAFFOLDING.default_state.id;
+        let scaff_d1 = Block::SCAFFOLDING
+            .with_property(scaff_base, Property::Distance(1))
+            .unwrap_or(scaff_base);
+        let scaff_overhang = Block::SCAFFOLDING
+            .with_property(scaff_d1, Property::Bottom(true))
+            .unwrap_or(scaff_d1);
+        send_block_update(&mut h, 8, 65, 8, scaff_overhang);
+        h.ack_all_pings();
+
+        let tp = CPlayerPosition::new(
+            VarInt(22),
+            Vector3::new(8.5, 65.5, 8.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+        h.ack_all_pings();
+        let _ = h.confirm_teleport(22, 8.5, 65.5, 8.5, 0.0, 0.0);
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.setback.post_teleport_grace_ticks = 0;
+        }
+
+        let mut all_fx = Vec::new();
+        h.send_input(false, false, false);
+        // Hold sneak while descending onto overhanging scaffolding bottom slab (`y = 65.125`)!
+        let in_ver = h.inbound_wire_version();
+        let sneak_pkt = SPlayerInput { input: 1 << 5 }; // shift
+        let _ = h.send_inbound_raw(serverbound::play::PLAYER_INPUT.0, &enc(&sneak_pkt, in_ver));
+        let mut y = 65.5_f64;
+        let mut vy = 0.0_f64;
+        for _ in 0..8 {
+            reset_timer(&mut h);
+            let next_y = y + vy;
+            let landed = next_y <= 65.125;
+            y = next_y.max(65.125);
+            let (_, fx) = h.send_pos_ground(8.5, y, 8.5, landed);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vy = if landed { -0.08 * (0.98_f32 as f64) } else { (vy - 0.08) * (0.98_f32 as f64) };
+        }
+        assert_no_false_flags(&h, &all_fx, "parity_2_scaffolding_bottom_sneak");
+    }
+}
+
+// ============================================================================
+// PARITY 3: Wind Charge launch on 26.4.1 (`ADD_ENTITY_MOTION`), 1.21.11
+//           (`EXPLODE` knockback), and 1.21.4 (`SET_ENTITY_MOTION` i16/8000),
+//           PLUS verifying ignoring a Wind Charge STILL flags AntiExplosion!
+// ============================================================================
+#[test]
+fn parity_3_wind_charge_launch_26_4_1_1_21_11_1_21_4_and_antiexplosion_cheat() {
+    // 3A. Legit 26.4.1 Wind Charge via `ADD_ENTITY_MOTION`
+    {
+        let mut h = SessionHarness::new("parity_wind_2641", "WindLegit2641", V2641, ViaOrder::Native, true, None, |_| {});
+        let mut buf = Vec::new();
+        assert!(buf.write_var_int(&VarInt(100)).is_ok()); // self entity_id
+        assert!(
+            pumpkin_protocol::codec::lp_vector_3d::LpVector3d(Vector3::new(0.0, 1.25, 0.0))
+                .write(&mut buf)
+                .is_ok()
+        );
+        h.send_outbound(clientbound::play::ADD_ENTITY_MOTION.0, &buf);
+        h.ack_all_pings();
+
+        let mut all_fx = Vec::new();
+        let mut y = 64.0_f64;
+        // Ground end-of-tick gravity `-0.0784` + Wind Charge `+1.25` (additive!)
+        let mut vy = (-0.08_f64 * 0.98_f32 as f64) + 1.25_f64;
+        for tick in 0..8 {
+            reset_timer(&mut h);
+            y += vy;
+            let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            // Also rotate camera mid-air on tick 3 (must NOT corrupt velocity!)
+            if tick == 3 {
+                let rot = SPlayerRotation {
+                    yaw: 45.0,
+                    pitch: -10.0,
+                    ground: false,
+                    horizontal_collision: false,
+                };
+                let (_, rfx) = h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&rot, V2641));
+                all_fx.extend(rfx);
+                let _ = h.send_tick_end();
+            }
+            vy = (vy - 0.08_f64) * (0.98_f32 as f64);
+        }
+        assert_no_false_flags(&h, &all_fx, "parity_3_wind_charge_2641");
+    }
+
+    // 3B. Legit 1.21.4 Wind Charge via PumpkinMC `SET_ENTITY_MOTION` (legacy `i16 / 8000` quantization!)
+    {
+        let mut h = SessionHarness::new(
+            "parity_wind_1214",
+            "WindLegit1214",
+            V1214,
+            ViaOrder::ViaBeforeGrim,
+            true,
+            None,
+            |_| {},
+        );
+        // Legacy 1.21.4 SET_ENTITY_MOTION: VarInt(entity_id) + 3x i16(v * 8000)
+        let mut buf = Vec::new();
+        assert!(buf.write_var_int(&VarInt(100)).is_ok());
+        assert!(buf.write_i16_be(0).is_ok());
+        assert!(buf.write_i16_be(9_600).is_ok()); // 1.20 exact in legacy i16/8000
+        assert!(buf.write_i16_be(0).is_ok());
+        h.send_outbound(clientbound::play::SET_ENTITY_MOTION.0, &buf);
+        h.ack_all_pings();
+
+        let mut all_fx = Vec::new();
+        let mut y = 64.0_f64;
+        let mut vy = 9_600.0_f64 / 8000.0_f64;
+        for _ in 0..6 {
+            reset_timer(&mut h);
+            y += vy;
+            let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vy = (vy - 0.08_f64) * (0.98_f32 as f64);
+        }
+        assert_no_false_flags(&h, &all_fx, "parity_3_wind_charge_1214");
+    }
+
+    // 3C. CHEAT check: ignoring a required Wind Charge explosion MUST STILL flag AntiExplosion!
+    {
+        let mut h = SessionHarness::new("cheat_antiexp", "AntiExpCheater", V2641, ViaOrder::Native, true, None, |_| {});
+        let mut buf = Vec::new();
+        assert!(buf.write_var_int(&VarInt(100)).is_ok());
+        assert!(
+            pumpkin_protocol::codec::lp_vector_3d::LpVector3d(Vector3::new(0.0, 1.25, 0.0))
+                .write(&mut buf)
+                .is_ok()
+        );
+        h.send_outbound(clientbound::play::ADD_ENTITY_MOTION.0, &buf);
+        h.ack_all_pings();
+
+        let mut saw_exp_flag = false;
+        for _ in 0..4 {
+            reset_timer(&mut h);
+            let (_, fx) = h.send_pos_ground(8.5, 64.0, 8.5, true);
+            let _ = h.send_tick_end();
+            if fx.iter().any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("AntiExplosion")))
+                || h.rt.datastore.recent_logs(1, 10).0.iter().any(|r| r.check_name == "AntiExplosion")
+            {
+                saw_exp_flag = true;
+            }
+        }
+        assert!(saw_exp_flag, "Ignoring Wind Charge explosion must STILL flag AntiExplosion!");
+    }
+}
+
+// ============================================================================
+// PARITY 4: Elytra equip (direct slot 38 AND shift-click CONTAINER_CLICK),
+//           midair takeoff, Firework Rocket boost (`SET_ENTITY_DATA` index 9),
+//           and 1.21.11+/26.4.1 gliding through vines (`can_glide_through`)!
+// ============================================================================
+#[test]
+fn parity_4_elytra_equip_takeoff_firework_boost_and_vine_glide() {
+    let mut h = SessionHarness::new("parity_elytra", "ElytraFlier", V2641, ViaOrder::Native, true, None, |_| {});
+
+    // 4A. Verify direct armor slot mapping (`36=FEET->8`, `37=LEGS->7`, `38=CHEST->6`, `39=HEAD->5`)!
+    assert_eq!(grimac_core::entities::CompensatedInventory::map_direct_slot(36), Some(8));
+    assert_eq!(grimac_core::entities::CompensatedInventory::map_direct_slot(37), Some(7));
+    assert_eq!(grimac_core::entities::CompensatedInventory::map_direct_slot(38), Some(6));
+    assert_eq!(grimac_core::entities::CompensatedInventory::map_direct_slot(39), Some(5));
+
+    // Put Elytra into hotbar slot 0 (inventory slot 36) then shift-click it into chestplate (slot 6)!
+    send_set_player_inventory_slot(&mut h, 0, ItemStack::new(1, &Item::ELYTRA));
+    let mut click_buf = Vec::new();
+    assert!(click_buf.write_var_int(&VarInt(0)).is_ok()); // window 0
+    assert!(click_buf.write_var_int(&VarInt(1)).is_ok()); // revision
+    assert!(click_buf.write_i16_be(36).is_ok()); // hotbar slot 0
+    assert!(click_buf.write_i8(0).is_ok()); // left click
+    assert!(click_buf.write_var_int(&VarInt(1)).is_ok()); // QUICK_MOVE (shift-click)
+    let _ = h.send_inbound_raw(serverbound::play::CONTAINER_CLICK.0, &click_buf);
+    assert!(
+        h.rt.players.get(&h.uuid).is_some_and(|gp| gp.physics.can_glide(&gp.inventory)),
+        "Shift-clicking Elytra in inventory must equip it into chestplate immediately!"
+    );
+
+    // Place a vine at (8, 80, 12) so gliding through it verifies `can_glide_through`!
+    send_block_update(&mut h, 8, 80, 12, Block::VINE.default_state.id);
+    h.ack_all_pings();
+
+    // Teleport player high in midair (`y = 82.0`) and fall 2 ticks so `on_ground == false && last_on_ground == false`
+    let tp = CPlayerPosition::new(
+        VarInt(40),
+        Vector3::new(8.5, 82.0, 8.5),
+        Vector3::new(0.0, 0.0, 0.0),
+        0.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+    h.ack_all_pings();
+    let _ = h.confirm_teleport(40, 8.5, 82.0, 8.5, 0.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+    }
+
+    let mut all_fx = Vec::new();
+    let mut y = 82.0_f64;
+    let mut z = 8.5_f64;
+    let mut vy = 0.0_f64;
+    let mut vz = 0.0_f64;
+
+    // 2 falling ticks (not holding jump)
+    for _ in 0..2 {
+        reset_timer(&mut h);
+        y += vy;
+        let (_, fx) = h.send_pos_rot(8.5, y, z, 0.0, 0.0, false);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        vy = (vy - 0.08_f64) * (0.98_f32 as f64);
+    }
+
+    // Start gliding: `StartFlyingElytra` followed by `PLAYER_INPUT(jump=true)` (vanilla order!)
+    let start_cmd = SPlayerCommand {
+        entity_id: VarInt(100),
+        action: PlayerCmdAction::StartFlyingElytra,
+        jump_boost: VarInt(0),
+    };
+    let (cancelled, fx) = h.send_inbound_raw(serverbound::play::PLAYER_COMMAND.0, &enc(&start_cmd, V2641));
+    assert!(!cancelled, "Legit mid-air StartFlyingElytra must NOT be cancelled!");
+    all_fx.extend(fx);
+    h.send_input(false, true, false);
+
+    // Glide 3 unboosted ticks with exact vanilla `get_elytra_movement`!
+    let trig = grimac_core::math::TrigHandler::default();
+    let look = grimac_core::math::ReachUtils::get_look(0.0, 0.0, &trig);
+    for _ in 0..3 {
+        reset_timer(&mut h);
+        let mut vel = grimac_core::prediction::engines::PredictionEngine::get_elytra_movement(
+            Vec3d::new(0.0, vy, vz),
+            look,
+            0.0,
+            0.08,
+            false,
+            &trig,
+        );
+        vel = vel.mul_components(0.99_f32 as f64, 0.98_f32 as f64, 0.99_f32 as f64);
+        vy = vel.y;
+        vz = vel.z;
+        y += vy;
+        z += vz;
+        let (_, fx) = h.send_pos_rot(8.5, y, z, 0.0, 0.0, false);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+    }
+
+    // Spawn a FireworkRocket (entity_id=501, data=0 like PumpkinMC!) and attach via `SET_ENTITY_DATA` index 9!
+    h.send_outbound(
+        clientbound::play::ADD_ENTITY.0,
+        &encode_add_entity_versioned(501, i32::from(EntityType::FIREWORK_ROCKET.id), 8.5, y, z, V2641),
+    );
+    let mut fw_meta = Vec::new();
+    assert!(fw_meta.write_var_int(&VarInt(501)).is_ok()); // firework entity_id
+    assert!(fw_meta.write_u8(9).is_ok()); // index 9 = ATTACHED_TO_TARGET
+    assert!(
+        fw_meta
+            .write_var_int(&VarInt(pumpkin_data::meta_data_type::MetaDataType::OPTIONAL_UNSIGNED_INT.id))
+            .is_ok()
+    );
+    assert!(fw_meta.write_var_int(&VarInt(100 + 1)).is_ok()); // VarInt(player_id + 1)
+    assert!(fw_meta.write_u8(0xFF).is_ok());
+    h.send_outbound(clientbound::play::SET_ENTITY_DATA.0, &fw_meta);
+    h.ack_all_pings();
+
+    assert!(
+        h.rt.players.get(&h.uuid).is_some_and(|gp| gp.fireworks.has_firework(501)),
+        "FireworkRocket attached via SET_ENTITY_DATA index 9 must be tracked in CompensatedFireworks!"
+    );
+
+    // One unboosted tick populates `fireworks.possible_velocities` in `on_prediction_complete`,
+    // then 4 firework-boosted ticks fly forward smoothly!
+    for tick in 0..5 {
+        reset_timer(&mut h);
+        let start_vel = if tick >= 1 {
+            grimac_core::entities::CompensatedFireworks::boost(Vec3d::new(0.0, vy, vz), look)
+        } else {
+            Vec3d::new(0.0, vy, vz)
+        };
+        let mut vel = grimac_core::prediction::engines::PredictionEngine::get_elytra_movement(
+            start_vel,
+            look,
+            0.0,
+            0.08,
+            false,
+            &trig,
+        );
+        vel = vel.mul_components(0.99_f32 as f64, 0.98_f32 as f64, 0.99_f32 as f64);
+        vy = vel.y;
+        vz = vel.z;
+        y += vy;
+        z += vz;
+        let (_, fx) = h.send_pos_rot(8.5, y, z, 0.0, 0.0, false);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+    }
+
+    assert_no_false_flags(&h, &all_fx, "parity_4_elytra_and_firework_boost");
+}
+
+// ============================================================================
+// PARITY 5: Step-up / step-down 1 block, standing & walking straight next to
+//           a slab (regression for `f64::signum(0.0) == 1.0` phantom step-up!),
+//           0.5-block slab step-up, 1-block jump up & step down, and fence support!
+// ============================================================================
+#[test]
+fn parity_5_step_up_step_down_1_block_slabs_and_fences() {
+    let mut h = SessionHarness::new("parity_step", "StepLegit", V2641, ViaOrder::Native, true, None, |_| {});
+    // Bottom oak_slab at (9, 64, 8) (right next to player on +X!) and at (8, 64, 10)
+    send_block_update(&mut h, 9, 64, 8, Block::OAK_SLAB.default_state.id);
+    send_block_update(&mut h, 9, 64, 9, Block::OAK_SLAB.default_state.id);
+    send_block_update(&mut h, 8, 64, 10, Block::OAK_SLAB.default_state.id);
+    // Full stone block ledge at (8, 64, 11) and (8, 64, 12)
+    send_block_update(&mut h, 8, 64, 11, Block::STONE.default_state.id);
+    send_block_update(&mut h, 8, 64, 12, Block::STONE.default_state.id);
+    // Fence at (8, 64, 14) (1.5 tall => top at y = 65.5!)
+    send_block_update(&mut h, 8, 64, 14, Block::OAK_FENCE.default_state.id);
+    h.ack_all_pings();
+
+    let mut all_fx = Vec::new();
+    // 5A. REGRESSION TEST for `f64::signum(0.0) == +1.0` phantom step-up!
+    // Stand flush against the +X slab (`x = 8.7`, `player max_x = 9.0 == slab min_x`) and walk straight along +Z (`dx = 0`)!
+    let tp = CPlayerPosition::new(
+        VarInt(50),
+        Vector3::new(8.7, 64.0, 8.2),
+        Vector3::new(0.0, 0.0, 0.0),
+        0.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+    h.ack_all_pings();
+    let _ = h.confirm_teleport(50, 8.7, 64.0, 8.2, 0.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+    }
+
+    // Stand completely still (`dx=0, dz=0`) flush against +X slab for 3 ticks
+    for _ in 0..3 {
+        reset_timer(&mut h);
+        let (_, fx) = h.send_pos_ground(8.7, 64.0, 8.2, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+    }
+
+    // Walk straight along +Z (`dx = 0`) flush against the +X slab!
+    let ground_fric = 0.6_f32 as f64 * 0.91_f32 as f64;
+    let mut z = 8.2_f64;
+    let mut vz = 0.0_f64;
+    h.send_input(true, false, false);
+    for _ in 0..5 {
+        reset_timer(&mut h);
+        vz += 0.1_f32 as f64 * 0.98_f32 as f64;
+        z += vz;
+        let (_, fx) = h.send_pos_ground(8.7, 64.0, z, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        vz *= ground_fric;
+    }
+
+    // 5B. Step UP 0.5 blocks onto slab at z=10, then step UP 0.5 more onto stone at z=11, then step DOWN 1 block off z=12!
+    let tp2 = CPlayerPosition::new(
+        VarInt(51),
+        Vector3::new(8.5, 64.0, 9.65),
+        Vector3::new(0.0, 0.0, 0.0),
+        0.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp2, V2641));
+    h.ack_all_pings();
+    let _ = h.confirm_teleport(51, 8.5, 64.0, 9.65, 0.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+    }
+
+    let mut y = 64.0_f64;
+    z = 9.65_f64;
+    vz = 0.0_f64;
+    let mut vy = 0.0_f64;
+    for _ in 0..24 {
+        reset_timer(&mut h);
+        let on_g = y <= 64.0 + 1e-6
+            || (z + 0.3 > 10.0 && z - 0.3 < 11.0 && (y - 64.5).abs() < 1e-5)
+            || (z + 0.3 > 11.0 && z - 0.3 < 13.0 && (y - 65.0).abs() < 1e-5);
+        let accel = if on_g {
+            0.1_f32 as f64 * 0.98_f32 as f64
+        } else {
+            0.02_f32 as f64 * 0.98_f32 as f64
+        };
+        vz += accel;
+        let next_z = z + vz;
+        // Step up smoothly onto slab (64.5) and full block (65.0), or fall down 1 block past z=13.3!
+        let floor_y = if next_z + 0.3 > 11.0 && next_z - 0.3 < 13.0 {
+            65.0
+        } else if next_z + 0.3 > 10.0 && next_z - 0.3 < 11.0 {
+            64.5
+        } else {
+            64.0
+        };
+        let (next_y, next_g) = if y >= floor_y - 0.6 && y <= floor_y + 1e-6 && on_g {
+            (floor_y, true)
+        } else if y + vy <= floor_y {
+            (floor_y, true)
+        } else {
+            (y + vy, false)
+        };
+        z = next_z;
+        y = next_y;
+        let (_, fx) = h.send_pos_ground(8.5, y, z, next_g);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        vz *= if on_g { ground_fric } else { 0.91_f32 as f64 };
+        vy = if next_g {
+            -0.08 * (0.98_f32 as f64)
+        } else {
+            (vy - 0.08) * (0.98_f32 as f64)
+        };
+        if z > 13.8 && next_g && (y - 64.0).abs() < 1e-6 {
+            break;
+        }
+    }
+
+    // 5C. Verify `MainSupportingBlockPosFinder` finds 1.5-block-tall `oak_fence` at y=64 when standing at y=65.5!
+    let fence_support = h.rt.players.get(&h.uuid).map(|gp| {
+        let bb = grimac_core::math::Aabb::from_pos_size(8.5, 65.5, 14.5, 0.6, 1.8);
+        grimac_core::collisions::Collisions::find_main_supporting_block_ex(
+            &gp.world,
+            bb,
+            Vec3d::new(8.5, 65.5, 14.5),
+            Vec3d::new(8.5, 65.5, 14.5),
+            true,
+            false,
+            false,
+            0.0,
+            false,
+            V2641,
+            grimac_core::data::MainSupportingBlockData::AIR_OFF_GROUND,
+            None,
+        )
+    });
+    assert_eq!(
+        fence_support.and_then(|s| s.block_pos),
+        Some(BlockPos::new(8, 64, 14)),
+        "MainSupportingBlockPosFinder must find 1.5-tall oak_fence at (8, 64, 14)!"
+    );
+
+    assert_no_false_flags(&h, &all_fx, "parity_5_step_up_down_slabs_fences");
+}
+
+// ============================================================================
+// PARITY 6: Corner lag / L-corner collision + sneak-edge backoff (`SneakingEstimator`)
+//           + client door opening (`tick_openable`) + non-teleporting `ConfirmPrediction`!
+// ============================================================================
+#[test]
+fn parity_6_corner_lag_sneak_edge_and_door_open() {
+    let mut h = SessionHarness::new(
+        "parity_corner",
+        "CornerLegit",
+        V2641,
+        ViaOrder::Native,
+        true,
+        Some(10), // stone wall at x = 10, y = 64..=66
+        |_| {},
+    );
+    // Build perpendicular stone wall at z = 10, x = 8..=10, y = 64..=66 (L-corner!)
+    for x in 8..=10 {
+        for y in 64..=66 {
+            send_block_update(&mut h, x, y, 10, Block::STONE.default_state.id);
+        }
+    }
+    // Closed oak door at (8, 64, 6) + upper half at (8, 65, 6)
+    send_block_update(&mut h, 8, 64, 6, Block::OAK_DOOR.default_state.id);
+    if let Some(upper) = Block::OAK_DOOR.with_property(
+        Block::OAK_DOOR.default_state.id,
+        Property::DoubleBlockHalf(pumpkin_data::block_properties::DoubleBlockHalf::Upper),
+    ) {
+        send_block_update(&mut h, 8, 65, 6, upper);
+    }
+    h.ack_all_pings();
+
+    let mut all_fx = Vec::new();
+    // 6A. Walk diagonally right into the L-corner at (9.7, 64.0, 9.7) (clamped by both walls!)
+    let tp = CPlayerPosition::new(
+        VarInt(60),
+        Vector3::new(9.5, 64.0, 9.5),
+        Vector3::new(0.0, 0.0, 0.0),
+        -45.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+    h.ack_all_pings();
+    let _ = h.confirm_teleport(60, 9.5, 64.0, 9.5, -45.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+    }
+
+    h.send_input(true, false, false);
+    for _ in 0..6 {
+        reset_timer(&mut h);
+        // Moving into corner clamps position cleanly at (9.7, 64.0, 9.7)
+        let (_, fx) = h.send_pos_rot(9.7, 64.0, 9.7, -45.0, 0.0, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+    }
+
+    // 6B. Right-click closed oak door at (8, 64, 6) (`USE_ITEM_ON`) and walk through BEFORE server `BLOCK_UPDATE`!
+    let tp_door = CPlayerPosition::new(
+        VarInt(61),
+        Vector3::new(8.5, 64.0, 7.2),
+        Vector3::new(0.0, 0.0, 0.0),
+        180.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_door, V2641));
+    h.ack_all_pings();
+    let _ = h.confirm_teleport(61, 8.5, 64.0, 7.2, 180.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+    }
+
+    let use_door = pumpkin_protocol::java::server::play::SUseItemOn {
+        hand: VarInt(0),
+        position: BlockPos::new(8, 64, 6),
+        face: VarInt(3), // South
+        cursor_pos: Vector3::new(0.5_f32, 0.5_f32, 1.0_f32),
+        inside_block: false,
+        is_against_world_border: false,
+        sequence: VarInt(7),
+    };
+    let (cancelled, fx) = h.send_inbound_raw(serverbound::play::USE_ITEM_ON.0, &enc(&use_door, V2641));
+    assert!(!cancelled, "Opening oak door must not be cancelled");
+    all_fx.extend(fx);
+    assert!(
+        h.rt.players.get(&h.uuid).is_some_and(|gp| {
+            let sid = gp.world.get_block_state_id(8, 64, 6);
+            matches!(
+                sid.to_block().get_property(sid, pumpkin_data::PropertyKey::Open),
+                Some(Property::Open(true))
+            )
+        }),
+        "Right-clicking door must predict Open(true) via tick_openable!"
+    );
+
+    // 6C. ConfirmPrediction on non-colliding reverted block must NOT teleport player backwards!
+    let mut ack_buf = Vec::new();
+    assert!(ack_buf.write_var_int(&VarInt(7)).is_ok());
+    let before_pos = h
+        .rt
+        .players
+        .get(&h.uuid)
+        .map_or(Vec3d::ZERO, |gp| Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z));
+    // Walk slightly away first
+    reset_timer(&mut h);
+    let (_, fx) = h.send_pos_rot(8.5, 64.0, 7.3, 180.0, 0.0, true);
+    all_fx.extend(fx);
+    let _ = h.send_tick_end();
+    h.send_outbound(clientbound::play::BLOCK_CHANGED_ACK.0, &ack_buf);
+    h.ack_all_pings();
+    let after_pos = h
+        .rt
+        .players
+        .get(&h.uuid)
+        .map_or(Vec3d::ZERO, |gp| Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z));
+    assert!(
+        (after_pos.z - 7.3).abs() < 1e-6 && (after_pos.z - before_pos.z).abs() > 0.05,
+        "ConfirmPrediction on non-colliding block must NOT snap physics.z backwards! got {after_pos:?}"
+    );
+
+    assert_no_false_flags(&h, &all_fx, "parity_6_corner_door_ack");
+}
+
+// ============================================================================
+// PARITY 7: Walking on TOP of Powder Snow + Climbing UP & Exiting Powder Snow
+//           with Leather Boots (`SET_PLAYER_INVENTORY` direct slot 36 -> 8)!
+// ============================================================================
+#[test]
+fn parity_7_powder_snow_walk_climb_and_exit_with_leather_boots() {
+    let mut h = SessionHarness::new(
+        "parity_powder_snow",
+        "SnowClimber",
+        V2641,
+        ViaOrder::Native,
+        true,
+        None,
+        |_| {},
+    );
+
+    // Equip Leather Boots via `SET_PLAYER_INVENTORY` direct slot 36 (FEET -> container slot 8)!
+    send_set_player_inventory_slot(&mut h, 36, ItemStack::new(1, &Item::LEATHER_BOOTS));
+    assert_eq!(
+        h.rt.players.get(&h.uuid).map(|gp| gp.inventory.boots().item_id),
+        Some(Item::LEATHER_BOOTS.id),
+        "SET_PLAYER_INVENTORY slot 36 must equip Leather Boots into SLOT_BOOTS (8)!"
+    );
+
+    // Build a 3-block-tall Powder Snow column at (8, 64..=66, 8) and a walk platform at (8, 64, 9..=11)
+    for y in 64..=66 {
+        send_block_update(&mut h, 8, y, 8, Block::POWDER_SNOW.default_state.id);
+    }
+    for z in 9..=11 {
+        send_block_update(&mut h, 8, 64, z, Block::POWDER_SNOW.default_state.id);
+    }
+    h.ack_all_pings();
+
+    // 7A. Walk ON TOP of Powder Snow platform (`y = 65.0`, `on_ground = true`) with Leather Boots!
+    let tp_top = CPlayerPosition::new(
+        VarInt(70),
+        Vector3::new(8.5, 65.0, 9.5),
+        Vector3::new(0.0, 0.0, 0.0),
+        0.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_top, V2641));
+    h.ack_all_pings();
+    let _ = h.confirm_teleport(70, 8.5, 65.0, 9.5, 0.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+    }
+
+    let mut all_fx = Vec::new();
+    h.send_input(true, false, false);
+    let ground_fric = 0.6_f32 as f64 * 0.91_f32 as f64;
+    let mut z = 9.5_f64;
+    let mut vz = 0.0_f64;
+    for _ in 0..8 {
+        reset_timer(&mut h);
+        vz += 0.1_f32 as f64 * 0.98_f32 as f64;
+        z += vz;
+        let (_, fx) = h.send_pos_ground(8.5, 65.0, z, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        vz *= ground_fric;
+    }
+    assert_no_false_flags(&h, &all_fx, "parity_7_powder_snow_walk_on_top");
+
+    // 7B. Climb UP inside the Powder Snow column (`y = 64.0 -> 67.0`) and EXIT out the top!
+    let tp_in = CPlayerPosition::new(
+        VarInt(71),
+        Vector3::new(8.5, 64.0, 8.5),
+        Vector3::new(0.0, 0.0, 0.0),
+        0.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_in, V2641));
+    h.ack_all_pings();
+    let _ = h.confirm_teleport(71, 8.5, 64.0, 8.5, 0.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+    }
+
+    h.send_input(false, true, false); // holding Jump to climb inside powder snow!
+    let mut y = 64.0_f64;
+    // Tick 1 inside powder snow: arm `stuck_speed = POWDER_SNOW` and `last_was_climbing = (0.2 - 0.08) * 0.98 = 0.1176`
+    reset_timer(&mut h);
+    let (_, fx) = h.send_pos_ground(8.5, y, 8.5, true);
+    all_fx.extend(fx);
+    let _ = h.send_tick_end();
+
+    let climb_step = ((0.2_f64 - 0.08_f64) * (0.98_f32 as f64)) * 1.5_f64; // 0.1176 * 1.5 = 0.1764
+    for _ in 0..18 {
+        reset_timer(&mut h);
+        y += climb_step;
+        let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        if y >= 67.0 {
+            break;
+        }
+    }
+    assert!(y >= 67.0, "Player must have climbed out the top of powder snow column (y={y:.3})");
+    assert_no_false_flags(&h, &all_fx, "parity_7_powder_snow_climb_and_exit");
+}

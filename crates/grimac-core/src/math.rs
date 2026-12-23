@@ -10,6 +10,7 @@ use pumpkin_data::BlockDirection;
 use pumpkin_util::math::boundingbox::BoundingBox as PumpkinBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
+use pumpkin_util::version::JavaMinecraftVersion;
 
 /// Exact GrimAC / vanilla AABB collision epsilon (`Collisions.COLLISION_EPSILON`).
 pub const COLLISION_EPSILON: f64 = 1.0E-7;
@@ -398,9 +399,51 @@ impl GrimMath {
         let rem = position % (1.0 / 640.0);
         rem.abs().min((rem.abs() - (1.0 / 640.0)).abs())
     }
+
+    /// Java `Math.signum(double)`: returns `0.0` for `0.0` (unlike Rust `f64::signum(0.0) == 1.0`).
+    #[inline]
+    #[must_use]
+    pub fn signum_java(v: f64) -> f64 {
+        if v > 0.0 {
+            1.0
+        } else if v < 0.0 {
+            -1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// `GrimMath.sign(double)` returning `-1`, `0`, or `1`.
+    #[inline]
+    #[must_use]
+    pub fn sign(v: f64) -> i32 {
+        if v > 0.0 {
+            1
+        } else if v < 0.0 {
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// Fractional part matching `GrimMath.frac(double)` (`v - floor(v)`).
+    #[inline]
+    #[must_use]
+    pub fn frac(v: f64) -> f64 {
+        v - v.floor()
+    }
 }
 
-/// Vanilla 26.4 `SIN[65536]` table with exact cardinal overrides.
+/// Vanilla `1.21.4..=1.21.10` `SIN[65536]` table (`VanillaMath.java`).
+static LEGACY_SIN: LazyLock<[f32; 65_536]> = LazyLock::new(|| {
+    let mut table = [0.0_f32; 65_536];
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = ((i as f64) * PI * 2.0 / 65_536.0).sin() as f32;
+    }
+    table
+});
+
+/// Vanilla `1.21.11+` / `26.4` `SIN[65536]` table with exact cardinal overrides.
 static V26_4_SIN: LazyLock<[f32; 65_536]> = LazyLock::new(|| {
     let mut table = [0.0_f32; 65_536];
     for (i, slot) in table.iter_mut().enumerate() {
@@ -423,10 +466,12 @@ static OPTIFINE_SIN: LazyLock<[f32; 4_096]> = LazyLock::new(|| {
     table
 });
 
-/// Per-player trig handler mirroring `TrigHandler` (auto-detects OptiFine FastMath).
+/// Per-player trig handler mirroring `TrigHandler` (auto-detects OptiFine FastMath
+/// and matches exact `1.21.4..=1.21.10` vs `1.21.11..=26.4.1` vanilla sin tables).
 #[derive(Debug, Clone)]
 pub struct TrigHandler {
     pub is_vanilla_math: bool,
+    pub client_version: JavaMinecraftVersion,
     buffer: f64,
 }
 
@@ -434,6 +479,7 @@ impl Default for TrigHandler {
     fn default() -> Self {
         Self {
             is_vanilla_math: true,
+            client_version: JavaMinecraftVersion::V_26_4_1,
             buffer: 0.0,
         }
     }
@@ -443,7 +489,11 @@ impl TrigHandler {
     #[must_use]
     pub fn sin(&self, angle: f32) -> f32 {
         if self.is_vanilla_math {
-            Self::vanilla_sin_26_4(f64::from(angle))
+            if self.client_version <= JavaMinecraftVersion::V_1_21_10 {
+                Self::vanilla_sin_legacy(angle)
+            } else {
+                Self::vanilla_sin_26_4(f64::from(angle))
+            }
         } else {
             OPTIFINE_SIN[((angle * 651.8986_f32) as i32 as usize) & 4095]
         }
@@ -452,10 +502,24 @@ impl TrigHandler {
     #[must_use]
     pub fn cos(&self, angle: f32) -> f32 {
         if self.is_vanilla_math {
-            Self::vanilla_cos_26_4(f64::from(angle))
+            if self.client_version <= JavaMinecraftVersion::V_1_21_10 {
+                Self::vanilla_cos_legacy(angle)
+            } else {
+                Self::vanilla_cos_26_4(f64::from(angle))
+            }
         } else {
             OPTIFINE_SIN[((angle * 651.8986_f32 + 1024.0_f32) as i32 as usize) & 4095]
         }
+    }
+
+    #[must_use]
+    pub fn vanilla_sin_legacy(angle: f32) -> f32 {
+        LEGACY_SIN[((angle * 10_430.378_f32) as i32 as usize) & 65_535]
+    }
+
+    #[must_use]
+    pub fn vanilla_cos_legacy(angle: f32) -> f32 {
+        LEGACY_SIN[((angle * 10_430.378_f32 + 16_384.0_f32) as i32 as usize) & 65_535]
     }
 
     #[must_use]
@@ -497,10 +561,15 @@ impl TrigHandler {
                 let z = (f64::from(-sin) * true_move.x + f64::from(cos) * true_move.z) / denom / 0.1;
                 x.abs().min(z.abs()).min((x.abs() - z.abs()).abs())
             };
-            let v_err = eval(
-                Self::vanilla_sin_26_4(f64::from(rad)),
-                Self::vanilla_cos_26_4(f64::from(rad)),
-            );
+            let (vs, vc) = if self.client_version <= JavaMinecraftVersion::V_1_21_10 {
+                (Self::vanilla_sin_legacy(rad), Self::vanilla_cos_legacy(rad))
+            } else {
+                (
+                    Self::vanilla_sin_26_4(f64::from(rad)),
+                    Self::vanilla_cos_26_4(f64::from(rad)),
+                )
+            };
+            let v_err = eval(vs, vc);
             let f_err = eval(
                 OPTIFINE_SIN[((rad * 651.8986_f32) as i32 as usize) & 4095],
                 OPTIFINE_SIN[((rad * 651.8986_f32 + 1024.0_f32) as i32 as usize) & 4095],
@@ -678,10 +747,7 @@ impl Aabb {
 
     #[must_use]
     pub fn expand_to_absolute_coordinates(self, x: f64, y: f64, z: f64) -> Self {
-        let mid_x = (self.min_x + self.max_x) * 0.5;
-        let mid_y = (self.min_y + self.max_y) * 0.5;
-        let mid_z = (self.min_z + self.max_z) * 0.5;
-        self.expand_to_coordinate(x - mid_x, y - mid_y, z - mid_z)
+        self.combine_to_minimum(x, y, z)
     }
 
     #[must_use]
@@ -965,16 +1031,30 @@ impl Aabb {
     #[must_use]
     pub fn between_corners_in_direction(self, dir: Vec3d) -> Vec<BlockPos> {
         let s = self.sort();
-        let p0 = [
+        Self::between_corners_in_direction_bounds(
             GrimMath::floor(s.min_x),
             GrimMath::floor(s.min_y),
             GrimMath::floor(s.min_z),
-        ];
-        let p1 = [
             GrimMath::floor(s.max_x),
             GrimMath::floor(s.max_y),
             GrimMath::floor(s.max_z),
-        ];
+            dir,
+        )
+    }
+
+    /// Mirrors `SimpleCollisionBox.betweenCornersInDirection(x0, y0, z0, x1, y1, z1, dir)`.
+    #[must_use]
+    pub fn between_corners_in_direction_bounds(
+        ax: i32,
+        ay: i32,
+        az: i32,
+        bx: i32,
+        by: i32,
+        bz: i32,
+        dir: Vec3d,
+    ) -> Vec<BlockPos> {
+        let p0 = [ax.min(bx), ay.min(by), az.min(bz)];
+        let p1 = [ax.max(bx), ay.max(by), az.max(bz)];
         let order = if dir.x.abs() < dir.z.abs() {
             [1_usize, 2, 0]
         } else {

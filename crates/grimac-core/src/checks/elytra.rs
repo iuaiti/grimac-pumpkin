@@ -89,7 +89,9 @@ impl ElytraChecks {
         let mut cancel = false;
         let mut check_one = |st: &mut CheckState, cond: bool, verbose: &str| {
             if cond && st.flag(flags, verbose, disable, exp, false, no_setback) {
-                self.pending_setback = true;
+                if st.should_setback(no_setback) {
+                    self.pending_setback = true;
+                }
                 if st.should_modify_packets(disable, no_mod) {
                     cancel = true;
                 }
@@ -118,13 +120,29 @@ impl ElytraChecks {
     pub fn on_update_input(&mut self, jump_pressed: bool, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool, no_setback: bool) {
         if self.input_pending_glide && !jump_pressed
             && self.input.flag(flags, "no jump", disable, exp, false, no_setback)
+            && self.input.should_setback(no_setback)
         {
             self.pending_setback = true;
         }
         self.input_pending_glide = false;
     }
 
-    pub fn on_tick_reset(&mut self, camera_is_self: bool) {
+    /// Mirrors `ElytraInput.java:49-56`: clear/flag stale `input_pending_glide` on flying/tick_end/pong.
+    pub fn on_non_input_tick(&mut self, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool, no_setback: bool) {
+        if self.input_pending_glide {
+            self.input_pending_glide = false;
+            if self.input.flag(flags, "no input", disable, exp, false, no_setback)
+                && self.input.should_setback(no_setback)
+            {
+                self.pending_setback = true;
+            }
+        }
+    }
+
+    pub fn on_tick_reset(&mut self, camera_is_self: bool, is_teleport: bool) {
+        if is_teleport {
+            return;
+        }
         if !camera_is_self {
             self.freq_this_tick = false;
             self.freq_last_tick = false;

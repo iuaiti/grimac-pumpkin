@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 
+use pumpkin_data::block_properties::{DoubleBlockHalf, Facing};
 use pumpkin_data::block_state::BlockState;
 use pumpkin_data::fluid::Fluid;
-use pumpkin_data::{Block, BlockDirection, BlockStateId};
+use pumpkin_data::{Block, BlockDirection, BlockId, BlockStateId, Property, PropertyKey};
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::version::JavaMinecraftVersion;
 use rustc_hash::FxHashMap;
 
 use crate::data::{PistonData, ShulkerData};
@@ -319,6 +321,7 @@ pub struct CompensatedWorld {
     pub chunks: FxHashMap<u64, ChunkColumn>,
     pub min_height: i32,
     pub max_height: i32,
+    pub fast_lava: bool,
     pub is_raining: bool,
     pub active_pistons: Vec<PistonData>,
     pub open_shulker_boxes: Vec<ShulkerData>,
@@ -337,6 +340,7 @@ impl Default for CompensatedWorld {
             chunks: FxHashMap::default(),
             min_height: -64,
             max_height: 320,
+            fast_lava: false,
             is_raining: false,
             active_pistons: Vec::new(),
             open_shulker_boxes: Vec::new(),
@@ -354,6 +358,13 @@ impl CompensatedWorld {
     pub fn set_dimension(&mut self, min_y: i32, height: i32) {
         self.min_height = min_y;
         self.max_height = min_y + height;
+        self.fast_lava = false;
+    }
+
+    pub fn set_dimension_with_lava(&mut self, min_y: i32, height: i32, fast_lava: bool) {
+        self.min_height = min_y;
+        self.max_height = min_y + height;
+        self.fast_lava = fast_lava;
     }
 
     pub fn clear_for_world_change(&mut self) {
@@ -607,21 +618,134 @@ impl CompensatedWorld {
         fluid.id == Fluid::WATER.id && state.is_source
     }
 
-    /// Modern `FluidTypeFlowing.getFlow(player, x, y, z)` using `pumpkin_data::Fluid`.
+    /// `FluidTypeFlowing.ownHeight`: ignores fluid above unlike `get_*_fluid_level_at`.
+    /// Returns `(fluid_id, height)` where `height` is `8/9` for sources/falling/waterlogged/kelp.
     #[must_use]
-    pub fn get_fluid_flow(&self, x: i32, y: i32, z: i32) -> Vec3d {
+    pub fn own_fluid_level_at(&self, x: i32, y: i32, z: i32) -> (u16, f32) {
+        let id = self.get_block_state_id(x, y, z);
+        let (fluid, state) = Fluid::fluid_state_of(id);
+        if fluid.id == Fluid::EMPTY.id {
+            return (Fluid::EMPTY.id, 0.0);
+        }
+        let h = if state.falling || state.is_source {
+            8.0 / 9.0
+        } else {
+            state.height
+        };
+        (fluid.id, h)
+    }
+
+    /// Mirrors `Materials.isSolidBlockingBlacklist` for 1.16+ (`true` = does NOT block fluid flow).
+    #[must_use]
+    pub fn is_solid_blocking_blacklist(block: &'static Block, state: &'static BlockState) -> bool {
+        if state.is_air() || state.is_liquid() {
+            return true;
+        }
+        let name = block.name;
+        if name.ends_with("_sign")
+            || name.ends_with("_banner")
+            || name.ends_with("_carpet")
+            || name.ends_with("_button")
+            || name.ends_with("_pressure_plate")
+            || name.ends_with("rail")
+            || name.ends_with("_sapling")
+            || name.ends_with("torch")
+            || name.ends_with("_candle")
+            || name.ends_with("coral_fan")
+        {
+            return true;
+        }
+        !state.is_solid()
+    }
+
+    /// Check whether `(x + dir.x, y, z + dir.z)` presents a solid face to falling fluid (`FluidTypeFlowing.isSolidFace`).
+    #[must_use]
+    fn is_fluid_solid_face(
+        &self,
+        orig_x: i32,
+        y: i32,
+        orig_z: i32,
+        orig_fluid_id: u16,
+        dir: BlockDirection,
+        client_version: JavaMinecraftVersion,
+    ) -> bool {
+        let off = dir.to_offset();
+        let x = orig_x + off.x;
+        let z = orig_z + off.z;
+        let sid = self.get_block_state_id(x, y, z);
+        if Fluid::of_block_state(sid).id == orig_fluid_id {
+            return false;
+        }
+        let block = sid.to_block();
+        let name = block.name;
+        if matches!(name, "ice" | "frosted_ice" | "brittle_ice") || name.ends_with("_leaves") {
+            return false;
+        }
+        if name == "snow" {
+            return matches!(
+                block.get_property(sid, PropertyKey::Layers),
+                Some(Property::Layers(8))
+            );
+        }
+        if matches!(name, "composter" | "soul_sand" | "mud") {
+            return true;
+        }
+        if name == "honey_block" && client_version >= JavaMinecraftVersion::V_26_4 {
+            return true;
+        }
+        let dir_facing = match dir {
+            BlockDirection::North => Facing::North,
+            BlockDirection::South => Facing::South,
+            BlockDirection::East => Facing::East,
+            BlockDirection::West => Facing::West,
+            BlockDirection::Up => Facing::Up,
+            BlockDirection::Down => Facing::Down,
+        };
+        let opp_facing = match dir.opposite() {
+            BlockDirection::North => Facing::North,
+            BlockDirection::South => Facing::South,
+            BlockDirection::East => Facing::East,
+            BlockDirection::West => Facing::West,
+            BlockDirection::Up => Facing::Up,
+            BlockDirection::Down => Facing::Down,
+        };
+        if name == "piston" || name == "sticky_piston" {
+            if block.get_property(sid, PropertyKey::Facing) == Some(Property::Facing(opp_facing)) {
+                return true;
+            }
+            return sid.to_state().is_full_cube();
+        }
+        if name == "piston_head" {
+            return block.get_property(sid, PropertyKey::Facing) == Some(Property::Facing(dir_facing));
+        }
+        if name == "ladder" {
+            return block.get_property(sid, PropertyKey::Facing) == Some(Property::Facing(opp_facing));
+        }
+        if name.ends_with("_trapdoor") {
+            return matches!(block.get_property(sid, PropertyKey::Open), Some(Property::Open(true)))
+                && block.get_property(sid, PropertyKey::Facing) == Some(Property::Facing(opp_facing));
+        }
+        if name.ends_with("_stairs") {
+            return sid.to_state().is_side_solid(dir.opposite());
+        }
+        sid.to_state().is_full_cube()
+    }
+
+    /// Modern `FluidTypeFlowing.getFlow(player, x, y, z)` using `ownHeight` (never creates phantom currents in 2-deep still water!).
+    #[must_use]
+    pub fn get_fluid_flow_versioned(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        client_version: JavaMinecraftVersion,
+    ) -> Vec3d {
         let id = self.get_block_state_id(x, y, z);
         let (fluid, state) = Fluid::fluid_state_of(id);
         if fluid.id == Fluid::EMPTY.id {
             return Vec3d::ZERO;
         }
-        let self_level = if fluid.id == Fluid::WATER.id {
-            self.get_water_fluid_level_at(x, y, z)
-        } else if fluid.id == Fluid::LAVA.id {
-            self.get_lava_fluid_level_at(x, y, z)
-        } else {
-            0.0
-        };
+        let (_, self_level) = self.own_fluid_level_at(x, y, z);
         if self_level <= 0.0 {
             return Vec3d::ZERO;
         }
@@ -631,12 +755,9 @@ impl CompensatedWorld {
             let of = Fluid::of_block_state(oid);
             of.id == Fluid::EMPTY.id || of.id == fluid.id
         };
-        let level_of = |ox: i32, oy: i32, oz: i32| -> f32 {
-            if fluid.id == Fluid::WATER.id {
-                self.get_water_fluid_level_at(ox, oy, oz)
-            } else {
-                self.get_lava_fluid_level_at(ox, oy, oz)
-            }
+        let own_same = |ox: i32, oy: i32, oz: i32| -> f32 {
+            let (fid, h) = self.own_fluid_level_at(ox, oy, oz);
+            if fid == fluid.id { h } else { 0.0 }
         };
 
         let mut vx = 0.0_f64;
@@ -653,12 +774,14 @@ impl CompensatedWorld {
             if !affects_flow(nx, y, nz) {
                 continue;
             }
-            let adj = level_of(nx, y, nz);
+            let adj = own_same(nx, y, nz);
             let mut flow = 0.0_f32;
             if adj == 0.0 {
-                let nstate = self.get_block_state(nx, y, nz);
-                if !nstate.is_solid_block() && affects_flow(nx, y - 1, nz) {
-                    let adj_below = level_of(nx, y - 1, nz);
+                let nst = self.get_block_state(nx, y, nz);
+                if Self::is_solid_blocking_blacklist(nst.id.to_block(), nst)
+                    && affects_flow(nx, y - 1, nz)
+                {
+                    let adj_below = own_same(nx, y - 1, nz);
                     if adj_below > 0.0 {
                         flow = self_level - (adj_below - 0.888_888_9_f32);
                     }
@@ -673,7 +796,8 @@ impl CompensatedWorld {
         }
 
         let mut vec = Vec3d::new(vx, 0.0, vz);
-        if state.falling {
+        let block_name = id.to_block().name;
+        if (block_name == "water" || block_name == "lava") && state.falling {
             let solid_side = [
                 BlockDirection::North,
                 BlockDirection::East,
@@ -682,17 +806,144 @@ impl CompensatedWorld {
             ]
             .into_iter()
             .any(|dir| {
-                let off = dir.to_offset();
-                let opp = dir.opposite();
-                let s0 = self.get_block_state(x + off.x, y, z + off.z);
-                let s1 = self.get_block_state(x + off.x, y + 1, z + off.z);
-                s0.is_side_solid(opp) || s1.is_side_solid(opp)
+                self.is_fluid_solid_face(x, y, z, fluid.id, dir, client_version)
+                    || self.is_fluid_solid_face(x, y + 1, z, fluid.id, dir, client_version)
             });
             if solid_side {
                 vec = vec.normalize_vanilla().add_xyz(0.0, -6.0, 0.0);
             }
         }
         vec.normalize_vanilla()
+    }
+
+    /// `26.4.1` wrapper for `get_fluid_flow_versioned`.
+    #[must_use]
+    pub fn get_fluid_flow(&self, x: i32, y: i32, z: i32) -> Vec3d {
+        self.get_fluid_flow_versioned(x, y, z, JavaMinecraftVersion::V_26_4_1)
+    }
+
+    /// Predict client-side toggling of doors, trapdoors, and fence gates (`CompensatedWorld.tickOpenable`).
+    pub fn tick_openable(&mut self, x: i32, y: i32, z: i32, sequence: i32, player_pos: Vec3d) -> bool {
+        let sid = self.get_block_state_id(x, y, z);
+        let block = sid.to_block();
+        let name = block.name;
+        if matches!(name, "iron_door" | "iron_trapdoor") {
+            return false;
+        }
+        let is_door = name.ends_with("_door");
+        let is_trapdoor = name.ends_with("_trapdoor");
+        let is_gate = name.ends_with("_fence_gate");
+        if !is_door && !is_trapdoor && !is_gate {
+            return false;
+        }
+        let Some(Property::Open(currently_open)) = block.get_property(sid, PropertyKey::Open) else {
+            return false;
+        };
+        let Some(toggled) = block.with_property(sid, Property::Open(!currently_open)) else {
+            return false;
+        };
+        self.start_predicting();
+        let _ = self.update_block(x, y, z, toggled, player_pos);
+        if is_door {
+            let other_y = match block.get_property(sid, PropertyKey::DoubleBlockHalf) {
+                Some(Property::DoubleBlockHalf(DoubleBlockHalf::Upper)) => y - 1,
+                _ => y + 1,
+            };
+            let osid = self.get_block_state_id(x, other_y, z);
+            let oblock = osid.to_block();
+            if oblock.id == block.id
+                && let Some(otoggled) = oblock.with_property(osid, Property::Open(!currently_open))
+            {
+                let _ = self.update_block(x, other_y, z, otoggled, player_pos);
+            }
+        }
+        self.stop_predicting(sequence);
+        true
+    }
+
+    /// Mirrors `CompensatedWorld.isStuckInRevertedBlock` for `BLOCK_CHANGED_ACK` (`ConfirmPrediction`).
+    #[must_use]
+    pub fn is_stuck_in_reverted_block(
+        &self,
+        pos: BlockPos,
+        reverted_state: BlockStateId,
+        player_bb: Aabb,
+    ) -> bool {
+        let st = reverted_state.to_state();
+        if st.is_air() || st.is_liquid() {
+            return false;
+        }
+        st.get_block_collision_shapes_at(&pos).any(|s| {
+            Aabb::from_pumpkin(s)
+                .offset(f64::from(pos.0.x), f64::from(pos.0.y), f64::from(pos.0.z))
+                .is_intersected(player_bb)
+        })
+    }
+
+    /// Record a `BLOCK_EVENT` piston extend/retract or shulker lid open/close into compensation lists.
+    pub fn record_block_event(
+        &mut self,
+        pos: BlockPos,
+        action_id: u8,
+        action_param: u8,
+        block_id: u16,
+        tx_sent: i32,
+    ) {
+        let Some(block) = BlockId::new(block_id).map(BlockId::to_block) else {
+            return;
+        };
+        if block.name == "piston" || block.name == "sticky_piston" {
+            let dir = match action_param & 7 {
+                0 => BlockDirection::Down,
+                1 => BlockDirection::Up,
+                2 => BlockDirection::North,
+                3 => BlockDirection::South,
+                4 => BlockDirection::West,
+                _ => BlockDirection::East,
+            };
+            let push_dir = if action_id == 0 { dir } else { dir.opposite() };
+            let off = push_dir.to_offset();
+            let head_pos = BlockPos::new(pos.0.x + off.x, pos.0.y + off.y, pos.0.z + off.z);
+            let boxes = vec![
+                Aabb::unit_at(pos.0.x, pos.0.y, pos.0.z),
+                Aabb::unit_at(head_pos.0.x, head_pos.0.y, head_pos.0.z),
+            ];
+            let has_slime = self.get_block(head_pos.0.x, head_pos.0.y, head_pos.0.z).name == "slime_block"
+                || self
+                    .get_block(
+                        head_pos.0.x + off.x,
+                        head_pos.0.y + off.y,
+                        head_pos.0.z + off.z,
+                    )
+                    .name
+                    == "slime_block";
+            self.active_pistons.push(PistonData {
+                direction: push_dir,
+                boxes,
+                is_pushing: action_id == 0,
+                has_slime_block: has_slime,
+                has_honey_block: false,
+                ticks_processed: 0,
+                last_transaction_sent: tx_sent,
+            });
+        } else if block.name.ends_with("shulker_box") && action_id == 1 {
+            if action_param > 0 {
+                self.open_shulker_boxes.push(ShulkerData {
+                    block_pos: Some(pos),
+                    entity_id: None,
+                    last_transaction_sent: tx_sent,
+                    is_closing: false,
+                    ticks_of_opening: 0,
+                });
+            } else {
+                for s in &mut self.open_shulker_boxes {
+                    if s.block_pos == Some(pos) {
+                        s.is_closing = true;
+                        s.last_transaction_sent = tx_sent;
+                    }
+                }
+            }
+        }
     }
 
     #[must_use]

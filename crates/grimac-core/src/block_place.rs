@@ -1,7 +1,7 @@
 //! Complete 73-variant `BlockPlaceResult` table ported from
 //! `ac.grim.grimac.utils.blockplace.BlockPlaceResult`, backed by `pumpkin_data`.
 
-use pumpkin_data::block_properties::{Axis, Facing, Half};
+use pumpkin_data::block_properties::{Axis, BedPart, Facing, Half, SlabType};
 use pumpkin_data::fluid::Fluid;
 use pumpkin_data::item::Item;
 use pumpkin_data::{Block, BlockDirection, BlockStateId, Property, PropertyKey};
@@ -211,7 +211,7 @@ impl BlockPlaceRule {
 pub struct PlacementOutcome {
     pub primary_pos: BlockPos,
     pub primary_state: BlockStateId,
-    pub above_state: Option<BlockStateId>,
+    pub secondary: Option<(BlockPos, BlockStateId)>,
     pub replace_clicked: bool,
 }
 
@@ -313,7 +313,7 @@ pub fn predict_placement(
     };
     let block = block_opt?;
     let mut state_id = block.default_state.id;
-    let mut above_state = None;
+    let mut secondary: Option<(BlockPos, BlockStateId)> = None;
     let pfacing = horizontal_facing(yaw);
     let tx = target.0.x;
     let ty = target.0.y;
@@ -340,8 +340,18 @@ pub fn predict_placement(
         }
         BlockPlaceRule::Bed => {
             let foff = pfacing.to_offset();
-            if !world.get_block_state(tx + foff.x, ty, tz + foff.z).replaceable() {
+            let head_pos = BlockPos::new(tx + foff.x, ty, tz + foff.z);
+            if !world.get_block_state(head_pos.0.x, head_pos.0.y, head_pos.0.z).replaceable() {
                 return None;
+            }
+            if let Some(next) = block.with_property(state_id, Property::Facing(to_prop_facing(pfacing))) {
+                state_id = next;
+            }
+            if let Some(foot) = block.with_property(state_id, Property::Part(BedPart::Foot)) {
+                state_id = foot;
+            }
+            if let Some(head) = block.with_property(state_id, Property::Part(BedPart::Head)) {
+                secondary = Some((head_pos, head));
             }
         }
         BlockPlaceRule::Snow => {
@@ -365,9 +375,45 @@ pub fn predict_placement(
             }
         }
         BlockPlaceRule::Slab => {
-            let clicked_top = face != BlockDirection::Down
-                && (face == BlockDirection::Up || ctx.cursor.y <= 0.5);
-            let _ = clicked_top;
+            let existing_at_clicked = existing_clicked.id.to_block().id == block.id;
+            let existing_at_target = world.get_block(tx, ty, tz).id == block.id;
+            if existing_at_clicked {
+                let clicked_type = existing_clicked.id.to_block().get_property(existing_clicked.id, PropertyKey::SlabType);
+                let merge = matches!(
+                    (clicked_type, face),
+                    (Some(Property::SlabType(SlabType::Bottom)), BlockDirection::Up)
+                        | (Some(Property::SlabType(SlabType::Top)), BlockDirection::Down)
+                ) || (!matches!(face, BlockDirection::Up | BlockDirection::Down)
+                    && matches!(
+                        (clicked_type, ctx.cursor.y > 0.5),
+                        (Some(Property::SlabType(SlabType::Bottom)), false)
+                            | (Some(Property::SlabType(SlabType::Top)), true)
+                    ));
+                if merge
+                    && let Some(dbl) = block.with_property(state_id, Property::SlabType(SlabType::Double))
+                {
+                    state_id = dbl;
+                    target = clicked;
+                }
+            }
+            if target != clicked {
+                if existing_at_target
+                    && let Some(dbl) = block.with_property(state_id, Property::SlabType(SlabType::Double))
+                {
+                    state_id = dbl;
+                } else {
+                    let slab_type = if face == BlockDirection::Down
+                        || (face != BlockDirection::Up && ctx.cursor.y > 0.5)
+                    {
+                        SlabType::Top
+                    } else {
+                        SlabType::Bottom
+                    };
+                    if let Some(next) = block.with_property(state_id, Property::SlabType(slab_type)) {
+                        state_id = next;
+                    }
+                }
+            }
         }
         BlockPlaceRule::Stairs => {
             let half = if face != BlockDirection::Down
@@ -444,13 +490,13 @@ pub fn predict_placement(
             ) {
                 state_id = next;
             }
-            above_state = Some(state_id);
+            secondary = Some((BlockPos::new(tx, ty + 1, tz), state_id));
         }
         BlockPlaceRule::DoublePlant => {
             if !(is_dirt_like(below_name) || below_name == "farmland") || !above_st.replaceable() {
                 return None;
             }
-            above_state = Some(state_id);
+            secondary = Some((BlockPos::new(tx, ty + 1, tz), state_id));
         }
         BlockPlaceRule::Scaffolding => {
             if existing_clicked.id.to_block().name == "scaffolding" {
@@ -485,8 +531,30 @@ pub fn predict_placement(
                 target = found?;
             }
             let sturdy_below = is_full_face(world, target.0.x, target.0.y - 1, target.0.z, BlockDirection::Up);
-            let scaff_below = world.get_block(target.0.x, target.0.y - 1, target.0.z).name == "scaffolding";
-            let is_bottom = !sturdy_below && !scaff_below;
+            let below_sid = world.get_block_state_id(target.0.x, target.0.y - 1, target.0.z);
+            let scaff_below = below_sid.to_block().name == "scaffolding";
+            let mut dist = if sturdy_below {
+                0_u8
+            } else if scaff_below {
+                match below_sid.to_block().get_property(below_sid, PropertyKey::Distance) {
+                    Some(Property::Distance(d)) => d,
+                    _ => 7,
+                }
+            } else {
+                7_u8
+            };
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nsid = world.get_block_state_id(target.0.x + dx, target.0.y, target.0.z + dz);
+                if nsid.to_block().name == "scaffolding"
+                    && let Some(Property::Distance(d)) = nsid.to_block().get_property(nsid, PropertyKey::Distance)
+                {
+                    dist = dist.min(d.saturating_add(1).min(7));
+                }
+            }
+            let is_bottom = dist > 0 && !sturdy_below && !scaff_below;
+            if let Some(next) = block.with_property(state_id, Property::Distance(dist)) {
+                state_id = next;
+            }
             if let Some(next) = block.with_property(state_id, Property::Bottom(is_bottom)) {
                 state_id = next;
             }
@@ -606,7 +674,7 @@ pub fn predict_placement(
     Some(PlacementOutcome {
         primary_pos: target,
         primary_state: state_id,
-        above_state,
+        secondary,
         replace_clicked,
     })
 }
@@ -629,12 +697,12 @@ pub fn apply_predicted_placement(
         outcome.primary_state,
         player_pos,
     );
-    if let Some(above) = outcome.above_state {
+    if let Some((sec_pos, sec_state)) = outcome.secondary {
         let _ = world.update_block(
-            outcome.primary_pos.0.x,
-            outcome.primary_pos.0.y + 1,
-            outcome.primary_pos.0.z,
-            above,
+            sec_pos.0.x,
+            sec_pos.0.y,
+            sec_pos.0.z,
+            sec_state,
             player_pos,
         );
     }

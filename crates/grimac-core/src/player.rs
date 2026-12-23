@@ -5,7 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use pumpkin_data::BlockStateId;
-use pumpkin_protocol::java::client::play::{CPlayPing, CPlayerPosition};
+use pumpkin_data::meta_data_type::MetaDataType;
+use pumpkin_protocol::java::client::play::{CPlayPing, CPlayerPosition, CSetEntityMetadata};
 use pumpkin_protocol::{ClientPacket, PositionFlag, VarInt};
 use pumpkin_util::GameMode;
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -367,6 +368,37 @@ impl GrimPlayer {
         }
     }
 
+    /// Resync client-side gliding metadata bit (index 0, bit 7) when cancelling `StartFlyingElytra`
+    /// (`PacketEntityAction.java:63-74` / `GrimPlayer.resyncPose`).
+    pub fn resync_gliding_state(&self, effects: &mut Vec<SideEffect>) {
+        let mut flags = 0_u8;
+        if self.physics.is_sneaking {
+            flags |= 1 << 1;
+        }
+        if self.physics.is_sprinting {
+            flags |= 1 << 3;
+        }
+        if self.physics.is_swimming {
+            flags |= 1 << 4;
+        }
+        if self.physics.is_gliding {
+            flags |= 1 << 7;
+        }
+        let meta = vec![0_u8, MetaDataType::BYTE.id as u8, flags, 0xFF_u8];
+        let pkt = CSetEntityMetadata::new(VarInt(self.entity_id), meta.into_boxed_slice());
+        let mut payload = Vec::with_capacity(16);
+        if pkt
+            .write_packet_data(&mut payload, &JavaMinecraftVersion::V_26_4_1)
+            .is_ok()
+        {
+            effects.push(SideEffect::SendRawPacket {
+                uuid: self.uuid,
+                packet_id: pumpkin_data::packet::clientbound::play::SET_ENTITY_DATA.0,
+                payload,
+            });
+        }
+    }
+
     pub fn schedule_or_apply(&mut self, tx_id: i32, task: LatencyTask) {
         let last_rx = self.tx.last_received_id();
         if let Some(immediate) = self.latency.push_or_ready(tx_id, last_rx, task) {
@@ -385,13 +417,17 @@ impl GrimPlayer {
     fn apply_latency_task(&mut self, task: LatencyTask) {
         match task {
             LatencyTask::WorldBlock { x, y, z, state_id } => {
+                let bsid = BlockStateId::new_or_air(state_id);
                 let _ = self.world.update_block(
                     x,
                     y,
                     z,
-                    BlockStateId::new_or_air(state_id),
+                    bsid,
                     Vec3d::new(self.physics.x, self.physics.y, self.physics.z),
                 );
+                let mut pt3 = self.physics.point_three.clone();
+                pt3.handle_change_block(x, y, z, bsid, &self.physics, &self.world, &self.inventory, &self.entities);
+                self.physics.point_three = pt3;
             }
             LatencyTask::UnloadChunk { cx, cz } => {
                 self.world.remove_chunk(cx, cz);
@@ -401,11 +437,13 @@ impl GrimPlayer {
             }
             LatencyTask::MultiBlockUpdate(updates) => {
                 let ppos = Vec3d::new(self.physics.x, self.physics.y, self.physics.z);
+                let mut pt3 = self.physics.point_three.clone();
                 for (x, y, z, state_id) in updates {
-                    let _ = self
-                        .world
-                        .update_block(x, y, z, BlockStateId::new_or_air(state_id), ppos);
+                    let bsid = BlockStateId::new_or_air(state_id);
+                    let _ = self.world.update_block(x, y, z, bsid, ppos);
+                    pt3.handle_change_block(x, y, z, bsid, &self.physics, &self.world, &self.inventory, &self.entities);
                 }
+                self.physics.point_three = pt3;
             }
             LatencyTask::SpawnEntity(s) => {
                 if s.entity_id != self.entity_id {
@@ -431,7 +469,9 @@ impl GrimPlayer {
                         },
                     );
                     self.entities.entity_map.insert(s.entity_id, ent);
-                    if s.kind == crate::entities::EntityKind::FireworkRocket && s.data > 0 {
+                    // Only attach on spawn if `data` matches this player's entity_id; PumpkinMC
+                    // sends `data = 0` on spawn and attaches via `SET_ENTITY_DATA` index 9.
+                    if s.kind == crate::entities::EntityKind::FireworkRocket && s.data == self.entity_id {
                         self.fireworks.add(s.entity_id);
                     }
                 }
@@ -549,6 +589,7 @@ impl GrimPlayer {
                 entity_id,
                 health,
                 slime_size,
+                attached_entity_id,
             } => {
                 if let Some(ent) = self.entities.entity_map.get_mut(&entity_id) {
                     if let Some(hp) = health {
@@ -558,6 +599,12 @@ impl GrimPlayer {
                         && ent.kind == crate::entities::EntityKind::SlimeLike
                     {
                         ent.size = sz.clamp(1, 127);
+                    }
+                    if let Some(target_id) = attached_entity_id
+                        && ent.kind == crate::entities::EntityKind::FireworkRocket
+                        && target_id == self.entity_id
+                    {
+                        self.fireworks.add(entity_id);
                     }
                 }
             }
@@ -583,9 +630,22 @@ impl GrimPlayer {
                     if self.camera.camera_id == id {
                         self.camera.reset();
                     }
-                    self.fireworks.remove(id);
                     self.entities.entities_removed_this_tick.insert(id);
                 }
+            }
+            LatencyTask::RemoveFireworks(ids) => {
+                for id in ids {
+                    self.fireworks.remove(id);
+                }
+            }
+            LatencyTask::BlockEvent { ev, tx_sent } => {
+                self.world.record_block_event(
+                    ev.pos,
+                    ev.action_id,
+                    ev.action_param,
+                    ev.block_id,
+                    tx_sent,
+                );
             }
             LatencyTask::SetPassengers {
                 vehicle_id,
@@ -673,6 +733,7 @@ impl GrimPlayer {
                 entity_id,
                 min_y,
                 height,
+                fast_lava,
                 gamemode,
                 data_kept,
                 is_respawn,
@@ -683,7 +744,7 @@ impl GrimPlayer {
                     self.camera.self_id = eid;
                     self.camera.reset();
                 }
-                self.world.set_dimension(min_y, height);
+                self.world.set_dimension_with_lava(min_y, height, fast_lava);
                 self.world.clear_for_world_change();
                 self.entities.entity_map.clear();
                 self.entities.server_positions.clear();
@@ -703,6 +764,7 @@ impl GrimPlayer {
                     }
                     self.entities.self_entity.is_dead = false;
                     self.checks.badpackets.on_respawn();
+                    self.checks.elytra.freq_exempt = true;
                     self.tx.mark_respawn_now();
                 }
                 self.checks.timer.reset_for_teleport();
@@ -716,10 +778,12 @@ impl GrimPlayer {
                 item,
             } => {
                 self.inventory.state_id = state_id;
-                if direct {
+                if direct || window_id == -2 {
                     if let Some(idx) = crate::entities::CompensatedInventory::map_direct_slot(slot) {
                         self.inventory.set_slot(idx, item);
                     }
+                } else if window_id == -1 {
+                    self.inventory.cursor = item;
                 } else if window_id == 0 && slot >= 0 {
                     self.inventory.set_slot(slot as usize, item);
                 }
@@ -733,6 +797,12 @@ impl GrimPlayer {
                 if window_id == 0 {
                     for (idx, item) in items.into_iter().enumerate() {
                         self.inventory.set_slot(idx, item);
+                    }
+                } else if window_id > 0 && items.len() >= 36 {
+                    // Player main + hotbar occupy the trailing 36 slots (`9..45`) of any open container.
+                    let base = items.len() - 36;
+                    for (offset, item) in items.into_iter().skip(base).enumerate() {
+                        self.inventory.set_slot(9 + offset, item);
                     }
                 }
             }
@@ -780,12 +850,14 @@ impl GrimPlayer {
                 frozen_ticks,
                 is_riptide,
                 active_use,
+                sleeping_pos,
                 marked_tx,
             } => {
                 if let Some(g) = is_gliding {
                     if g != self.physics.is_gliding {
                         self.packet_state.gliding_change_transaction = marked_tx;
-                        self.physics.point_three.is_gliding = g;
+                        // Verbatim `updatePlayerGliding()`: mark `point_three.is_gliding = true` on ANY transition!
+                        self.physics.point_three.is_gliding = true;
                     }
                     self.physics.is_gliding = g;
                 }
@@ -806,6 +878,10 @@ impl GrimPlayer {
                 }
                 if let Some(rip) = is_riptide {
                     self.physics.is_riptide_pose = rip;
+                }
+                if let Some(bed_opt) = sleeping_pos {
+                    self.physics.is_in_bed = bed_opt.is_some();
+                    self.physics.bed_position = bed_opt.map(|(x, y, z)| Vec3d::new(x, y, z));
                 }
                 if let Some((active, offhand)) = active_use
                     && self.packet_state.slowed_by_using_item_transaction < marked_tx
@@ -836,21 +912,28 @@ impl GrimPlayer {
                 self.packet_state.set_slowed_by_using_item(slowed);
             }
             LatencyTask::ConfirmPrediction(seq) => {
+                // Verbatim `CompensatedWorld.java:196-222`: ONLY snap player back if actually stuck
+                // inside a reverted solid block, and update `phase_old_bb` when snapping!
                 let reverted = self.world.confirm_prediction(seq);
-                if let Some((_, _, snap_pos)) = reverted.last() {
-                    self.physics.last_x = self.physics.x;
-                    self.physics.last_y = self.physics.y;
-                    self.physics.last_z = self.physics.z;
-                    self.physics.x = snap_pos.x;
-                    self.physics.y = snap_pos.y;
-                    self.physics.z = snap_pos.z;
-                    self.physics.bounding_box = Aabb::from_pos_size(
-                        snap_pos.x,
-                        snap_pos.y,
-                        snap_pos.z,
-                        self.physics.pose.width(),
-                        self.physics.pose.height(),
-                    );
+                for (pos, orig_state, snap_pos) in reverted {
+                    if self.world.is_stuck_in_reverted_block(pos, orig_state, self.physics.bounding_box) {
+                        self.physics.last_x = self.physics.x;
+                        self.physics.last_y = self.physics.y;
+                        self.physics.last_z = self.physics.z;
+                        self.physics.x = snap_pos.x;
+                        self.physics.y = snap_pos.y;
+                        self.physics.z = snap_pos.z;
+                        let scale = self.entities.self_entity.attributes.scale.get() as f32;
+                        self.physics.bounding_box = Aabb::from_pos_size(
+                            snap_pos.x,
+                            snap_pos.y,
+                            snap_pos.z,
+                            self.physics.pose.width() * scale,
+                            self.physics.pose.height() * scale,
+                        );
+                        self.checks.prediction.phase_old_bb = self.physics.bounding_box;
+                        break;
+                    }
                 }
             }
             LatencyTask::Custom(f) => f(),
@@ -1161,13 +1244,17 @@ impl GrimPlayer {
         base_cooldown_ms: u64,
         effects: &mut Vec<SideEffect>,
     ) {
+        let in_vehicle = self.entities.self_entity.riding.is_some();
+        let wearing_boots = self.physics.wearing_leather_boots(&self.inventory, in_vehicle);
         let action = self.setback.build_setback(
             &self.world,
             simulate_next_tick,
             is_resync,
             self.tx.last_sent_id(),
             self.physics.is_flying,
-            self.entities.self_entity.riding.is_some(),
+            in_vehicle,
+            wearing_boots,
+            self.client_version,
             self.physics.pose.width(),
             self.physics.pose.height(),
             self.physics.gravity,

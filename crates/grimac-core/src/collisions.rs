@@ -5,11 +5,13 @@
 use std::collections::HashSet;
 
 use pumpkin_data::block_state::BlockState;
+use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::{Block, Property, PropertyKey};
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::version::JavaMinecraftVersion;
 
 use crate::data::{MainSupportingBlockData, Movement, StuckSpeed};
-use crate::math::{Aabb, Axis, COLLISION_EPSILON, GrimMath, TrigHandler, Vec3d};
+use crate::math::{Aabb, Axis, COLLISION_EPSILON, GrimMath, ReachUtils, TrigHandler, Vec3d};
 use crate::world::CompensatedWorld;
 
 #[inline]
@@ -73,19 +75,21 @@ pub const ALL_AXIS_ORDERS: [[Axis; 3]; 6] = [
     [Axis::Z, Axis::Y, Axis::X],
 ];
 
-/// Vanilla status effect numeric IDs (26.4.1 registry order).
+/// Vanilla status effect numeric IDs (0-indexed `pumpkin_data::effect::StatusEffect` registry IDs!).
 pub mod effect_ids {
-    pub const SPEED: i32 = 1;
-    pub const SLOWNESS: i32 = 2;
-    pub const HASTE: i32 = 3;
-    pub const MINING_FATIGUE: i32 = 4;
-    pub const JUMP_BOOST: i32 = 8;
-    pub const BLINDNESS: i32 = 15;
-    pub const LEVITATION: i32 = 25;
-    pub const SLOW_FALLING: i32 = 28;
-    pub const CONDUIT_POWER: i32 = 29;
-    pub const DOLPHINS_GRACE: i32 = 30;
-    pub const WEAVING: i32 = 38;
+    use super::StatusEffect;
+
+    pub const SPEED: i32 = StatusEffect::SPEED.id as i32;
+    pub const SLOWNESS: i32 = StatusEffect::SLOWNESS.id as i32;
+    pub const HASTE: i32 = StatusEffect::HASTE.id as i32;
+    pub const MINING_FATIGUE: i32 = StatusEffect::MINING_FATIGUE.id as i32;
+    pub const JUMP_BOOST: i32 = StatusEffect::JUMP_BOOST.id as i32;
+    pub const BLINDNESS: i32 = StatusEffect::BLINDNESS.id as i32;
+    pub const LEVITATION: i32 = StatusEffect::LEVITATION.id as i32;
+    pub const SLOW_FALLING: i32 = StatusEffect::SLOW_FALLING.id as i32;
+    pub const CONDUIT_POWER: i32 = StatusEffect::CONDUIT_POWER.id as i32;
+    pub const DOLPHINS_GRACE: i32 = StatusEffect::DOLPHINS_GRACE.id as i32;
+    pub const WEAVING: i32 = StatusEffect::WEAVING.id as i32;
 }
 
 /// Static block property lookups backed by `pumpkin_data::Block` & `BlockState`.
@@ -151,10 +155,10 @@ impl BlockProperties {
     ) -> BlockPos {
         if let Some(bp) = supporting.block_pos {
             let b = world.get_block_pos(bp);
-            let is_fence_like = b.name.ends_with("_fence")
-                || b.name.ends_with("_wall")
-                || b.name.ends_with("_fence_gate");
-            if is_fence_like && search_below <= 0.5_f32 {
+            let is_fence = b.name.ends_with("_fence");
+            let is_wall_or_gate =
+                b.name.ends_with("_wall") || b.name.ends_with("_fence_gate");
+            if is_wall_or_gate || (is_fence && search_below <= 0.5_f32) {
                 return bp;
             }
             BlockPos::new(
@@ -214,20 +218,61 @@ impl BlockProperties {
         if here.name == "honey_block" {
             return true;
         }
-        let below = Self::get_on_pos(pos, supporting, world, 0.2_f32);
+        let below = Self::get_on_pos(pos, supporting, world, 0.500_001_f32);
         world.get_block_pos(below).name == "honey_block"
     }
 
-    /// `BlockProperties.getBlockBounceRestitution` (26.3+ / 26.4.1).
+    /// `BlockProperties.getBlockBounceRestitution` across `1.21.4..=26.4.1`.
+    #[must_use]
+    pub fn bounce_restitution_versioned(
+        block: &'static Block,
+        client_version: JavaMinecraftVersion,
+    ) -> f32 {
+        match block.name {
+            "slime_block" => 1.0_f32,
+            "straw_bed" => {
+                if client_version >= JavaMinecraftVersion::V_26_3 {
+                    0.0_f32
+                } else if client_version >= JavaMinecraftVersion::V_26_2 {
+                    0.75_f32
+                } else {
+                    0.66_f32
+                }
+            }
+            "shelf_mushroom" => {
+                if client_version >= JavaMinecraftVersion::V_26_3 {
+                    0.75_f32
+                } else {
+                    0.0_f32
+                }
+            }
+            name if name.ends_with("_bed") => {
+                if client_version >= JavaMinecraftVersion::V_26_2 {
+                    0.75_f32
+                } else {
+                    0.66_f32
+                }
+            }
+            _ => {
+                if client_version >= JavaMinecraftVersion::V_26_2 {
+                    block.bounce_restitution
+                } else {
+                    0.0_f32
+                }
+            }
+        }
+    }
+
+    /// `26.4.1` wrapper for `bounce_restitution_versioned`.
     #[must_use]
     pub fn bounce_restitution(block: &'static Block) -> f32 {
-        match block.name {
-            "straw_bed" => 0.0_f32,
-            "shelf_mushroom" => 0.75_f32,
-            "slime_block" => 1.0_f32,
-            name if name.ends_with("_bed") => 0.75_f32,
-            _ => block.bounce_restitution,
-        }
+        Self::bounce_restitution_versioned(block, JavaMinecraftVersion::V_26_4_1)
+    }
+
+    /// `BlockTags.SUPPRESSES_BOUNCE` (`26.2+`: honey_block).
+    #[must_use]
+    pub fn suppresses_bounce(block: &'static Block, client_version: JavaMinecraftVersion) -> bool {
+        client_version >= JavaMinecraftVersion::V_26_2 && block.name == "honey_block"
     }
 
     /// 26.2+ horizontal collision bounce formula.
@@ -236,7 +281,36 @@ impl BlockProperties {
         -vel * f64::from(bounciness)
     }
 
-    /// 26.3+/26.4.1 vertical collision bounce formula.
+    /// Version-exact vertical collision bounce formula (`<26.2`, `26.2`, `>=26.3`).
+    #[must_use]
+    pub fn velocity_after_vertical_collision_versioned(
+        vel: f64,
+        move_y: f64,
+        restitution: f32,
+        effective_gravity: f64,
+        air_drag_modifier: f32,
+        client_version: JavaMinecraftVersion,
+    ) -> f64 {
+        if restitution <= 0.0_f32 {
+            return 0.0;
+        }
+        if client_version < JavaMinecraftVersion::V_26_2 {
+            return -vel * f64::from(restitution);
+        }
+        let suppressed_by_gravity = if client_version == JavaMinecraftVersion::V_26_2 {
+            vel < 0.0 && -vel < effective_gravity
+        } else {
+            vel < 0.0 && -vel <= effective_gravity
+        };
+        if suppressed_by_gravity {
+            return 0.0;
+        }
+        let p = if vel == 0.0 { 0.0 } else { move_y / vel };
+        let drag = f64::from(Self::modified_air_drag(0.98_f32, air_drag_modifier));
+        (p * effective_gravity - vel) * GrimMath::lerp(p, 1.0, drag) * f64::from(restitution)
+    }
+
+    /// `26.4.1` wrapper for `velocity_after_vertical_collision_versioned`.
     #[must_use]
     pub fn velocity_after_vertical_collision(
         vel: f64,
@@ -245,12 +319,14 @@ impl BlockProperties {
         effective_gravity: f64,
         air_drag_modifier: f32,
     ) -> f64 {
-        if restitution <= 0.0_f32 || (vel < 0.0 && -vel <= effective_gravity) {
-            return 0.0;
-        }
-        let p = if vel == 0.0 { 0.0 } else { move_y / vel };
-        let drag = f64::from(Self::modified_air_drag(0.98_f32, air_drag_modifier));
-        (p * effective_gravity - vel) * GrimMath::lerp(p, 1.0, drag) * f64::from(restitution)
+        Self::velocity_after_vertical_collision_versioned(
+            vel,
+            move_y,
+            restitution,
+            effective_gravity,
+            air_drag_modifier,
+            JavaMinecraftVersion::V_26_4_1,
+        )
     }
 
     #[must_use]
@@ -365,8 +441,10 @@ impl Collisions {
         }
     }
 
-    /// Collect collision boxes intersecting `wanted`, honoring dynamic scaffolding & powder snow.
-    pub fn get_collision_boxes(
+    /// Collect collision boxes intersecting `wanted`, honoring dynamic scaffolding, powder snow,
+    /// chorus plant, open fence gates, and version-specific bed shapes (`CollisionData.java`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_collision_boxes_versioned(
         world: &CompensatedWorld,
         wanted: Aabb,
         last_x: f64,
@@ -376,6 +454,7 @@ impl Collisions {
         wearing_leather_boots: bool,
         fall_distance: f64,
         in_vehicle: bool,
+        client_version: JavaMinecraftVersion,
         only_check_collide: bool,
         out: &mut Vec<Aabb>,
     ) -> bool {
@@ -404,21 +483,26 @@ impl Collisions {
                     let block = st.id.to_block();
                     let pos = BlockPos::new(x, y, z);
                     if block.name == "powder_snow" {
-                        let solid_snow = fall_distance > 2.5
-                            || (last_y > f64::from(y) + 1.0 - COLLISION_EPSILON
-                                && wearing_leather_boots
-                                && !is_sneaking
-                                && !in_vehicle);
-                        if solid_snow {
-                            let b = if fall_distance > 2.5 {
-                                Aabb::new(
-                                    f64::from(x),
-                                    f64::from(y),
-                                    f64::from(z),
-                                    f64::from(x + 1),
-                                    f64::from(y) + 0.9,
-                                    f64::from(z + 1),
-                                )
+                        // GrimAC `CollisionData.java:1012-1020`: uses `1.0E-5` epsilon,
+                        // and `1.21.4` uses a full block when `fall_distance > 2.5`.
+                        let top_solid = last_y > f64::from(y) + 1.0 - 1.0E-5
+                            && wearing_leather_boots
+                            && !is_sneaking
+                            && !in_vehicle;
+                        if fall_distance > 2.5 || top_solid {
+                            let b = if fall_distance > 2.5 && !top_solid {
+                                if client_version <= JavaMinecraftVersion::V_1_21_4 {
+                                    Aabb::unit_at(x, y, z)
+                                } else {
+                                    Aabb::new(
+                                        f64::from(x),
+                                        f64::from(y),
+                                        f64::from(z),
+                                        f64::from(x + 1),
+                                        f64::from(y) + 0.9,
+                                        f64::from(z + 1),
+                                    )
+                                }
                             } else {
                                 Aabb::unit_at(x, y, z)
                             };
@@ -434,39 +518,39 @@ impl Collisions {
                         continue;
                     }
                     if block.name == "scaffolding" {
+                        // GrimAC `CollisionData.java:322-339`:
+                        // - Standing on top (`!is_sneaking && last_y > y + 1 - 1e-5`): top 2px slab + 4 corner posts
+                        // - Bottom slab (`distance != 0 && is_bottom && last_y > y - 1e-5`): solid EVEN WHEN SNEAKING!
                         let is_bottom = matches!(
                             block.get_property(state_id_of(st), PropertyKey::Bottom),
                             Some(Property::Bottom(true))
                         );
-                        let _distance = match block.get_property(state_id_of(st), PropertyKey::Distance) {
+                        let distance = match block.get_property(state_id_of(st), PropertyKey::Distance) {
                             Some(Property::Distance(d)) => d,
                             _ => 0,
                         };
-                        if !is_sneaking && last_y > f64::from(y) + 1.0 - COLLISION_EPSILON {
-                            let top = Aabb::new(
-                                f64::from(x),
-                                f64::from(y) + 14.0 / 16.0,
-                                f64::from(z),
-                                f64::from(x + 1),
-                                f64::from(y + 1),
-                                f64::from(z + 1),
-                            );
-                            if only_check_collide {
-                                if top.is_collided(wanted) {
-                                    return true;
+                        let xf = f64::from(x);
+                        let yf = f64::from(y);
+                        let zf = f64::from(z);
+                        if !is_sneaking && last_y > yf + 1.0 - 1.0E-5 {
+                            let parts = [
+                                Aabb::new(xf, yf + 14.0 / 16.0, zf, xf + 1.0, yf + 1.0, zf + 1.0),
+                                Aabb::new(xf, yf, zf, xf + 2.0 / 16.0, yf + 1.0, zf + 2.0 / 16.0),
+                                Aabb::new(xf + 14.0 / 16.0, yf, zf, xf + 1.0, yf + 1.0, zf + 2.0 / 16.0),
+                                Aabb::new(xf, yf, zf + 14.0 / 16.0, xf + 2.0 / 16.0, yf + 1.0, zf + 1.0),
+                                Aabb::new(xf + 14.0 / 16.0, yf, zf + 14.0 / 16.0, xf + 1.0, yf + 1.0, zf + 1.0),
+                            ];
+                            for part in parts {
+                                if only_check_collide {
+                                    if part.is_collided(wanted) {
+                                        return true;
+                                    }
+                                } else {
+                                    out.push(part);
                                 }
-                            } else {
-                                out.push(top);
                             }
-                        } else if is_bottom && !is_sneaking && last_y > f64::from(y) + 0.125 - COLLISION_EPSILON {
-                            let bottom = Aabb::new(
-                                f64::from(x),
-                                f64::from(y),
-                                f64::from(z),
-                                f64::from(x + 1),
-                                f64::from(y) + 2.0 / 16.0,
-                                f64::from(z + 1),
-                            );
+                        } else if distance != 0 && is_bottom && last_y > yf - 1.0E-5 {
+                            let bottom = Aabb::new(xf, yf, zf, xf + 1.0, yf + 2.0 / 16.0, zf + 1.0);
                             if only_check_collide {
                                 if bottom.is_collided(wanted) {
                                     return true;
@@ -474,6 +558,26 @@ impl Collisions {
                             } else {
                                 out.push(bottom);
                             }
+                        }
+                        y += 1;
+                        continue;
+                    }
+                    if block.name == "straw_bed" && client_version < JavaMinecraftVersion::V_26_3 {
+                        // ViaBackwards maps `straw_bed` to a standard bed (`0..9/16`) on `< 26.3`.
+                        let b = Aabb::new(
+                            f64::from(x),
+                            f64::from(y),
+                            f64::from(z),
+                            f64::from(x + 1),
+                            f64::from(y) + 9.0 / 16.0,
+                            f64::from(z + 1),
+                        );
+                        if only_check_collide {
+                            if b.is_collided(wanted) {
+                                return true;
+                            }
+                        } else {
+                            out.push(b);
                         }
                         y += 1;
                         continue;
@@ -527,6 +631,69 @@ impl Collisions {
         false
     }
 
+    /// `26.4.1` wrapper for `get_collision_boxes_versioned`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_collision_boxes(
+        world: &CompensatedWorld,
+        wanted: Aabb,
+        last_x: f64,
+        last_y: f64,
+        last_z: f64,
+        is_sneaking: bool,
+        wearing_leather_boots: bool,
+        fall_distance: f64,
+        in_vehicle: bool,
+        only_check_collide: bool,
+        out: &mut Vec<Aabb>,
+    ) -> bool {
+        Self::get_collision_boxes_versioned(
+            world,
+            wanted,
+            last_x,
+            last_y,
+            last_z,
+            is_sneaking,
+            wearing_leather_boots,
+            fall_distance,
+            in_vehicle,
+            JavaMinecraftVersion::V_26_4_1,
+            only_check_collide,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn is_empty_versioned(
+        world: &CompensatedWorld,
+        box_: Aabb,
+        last_x: f64,
+        last_y: f64,
+        last_z: f64,
+        is_sneaking: bool,
+        wearing_leather_boots: bool,
+        fall_distance: f64,
+        in_vehicle: bool,
+        client_version: JavaMinecraftVersion,
+    ) -> bool {
+        let mut dummy = Vec::new();
+        !Self::get_collision_boxes_versioned(
+            world,
+            box_,
+            last_x,
+            last_y,
+            last_z,
+            is_sneaking,
+            wearing_leather_boots,
+            fall_distance,
+            in_vehicle,
+            client_version,
+            true,
+            &mut dummy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn is_empty(
         world: &CompensatedWorld,
@@ -539,8 +706,7 @@ impl Collisions {
         fall_distance: f64,
         in_vehicle: bool,
     ) -> bool {
-        let mut dummy = Vec::new();
-        !Self::get_collision_boxes(
+        Self::is_empty_versioned(
             world,
             box_,
             last_x,
@@ -550,8 +716,7 @@ impl Collisions {
             wearing_leather_boots,
             fall_distance,
             in_vehicle,
-            true,
-            &mut dummy,
+            JavaMinecraftVersion::V_26_4_1,
         )
     }
 
@@ -606,9 +771,12 @@ impl Collisions {
         heights
     }
 
-    /// Full `Collisions.collide` with 1.21+ step-up and `YXZ`/`YZX` (or all 6 for `0.03`).
+    /// Full `Collisions.collide` matching `Collisions.java:128-186` verbatim:
+    /// - Sets `*is_step_movement = true` immediately upon entering the step-up branch (sticky across axis orders).
+    /// - Adds `+1.0` ground-spoof accuracy penalty when `check_ground_spoof(desired.y, res.y)` is true.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub fn collide(
+    pub fn collide_ex(
         world: &CompensatedWorld,
         player_bb: Aabb,
         last_pos: Vec3d,
@@ -623,9 +791,12 @@ impl Collisions {
         fall_distance: f64,
         in_vehicle: bool,
         disallow_stepping: bool,
+        client_version: JavaMinecraftVersion,
+        is_step_movement: &mut bool,
+        mut check_ground_spoof: impl FnMut(f64, f64, bool) -> bool,
     ) -> (Vec3d, bool) {
         if desired.is_zero() {
-            return (Vec3d::ZERO, false);
+            return (Vec3d::ZERO, *is_step_movement);
         }
 
         let grab = if desired.x == 0.0 && desired.z == 0.0 {
@@ -652,7 +823,7 @@ impl Collisions {
         };
 
         let mut boxes = Vec::new();
-        let _ = Self::get_collision_boxes(
+        let _ = Self::get_collision_boxes_versioned(
             world,
             grab,
             last_pos.x,
@@ -662,6 +833,7 @@ impl Collisions {
             wearing_leather_boots,
             fall_distance,
             in_vehicle,
+            client_version,
             false,
             &mut boxes,
         );
@@ -688,20 +860,20 @@ impl Collisions {
 
         let mut best_res = desired;
         let mut best_acc = f64::MAX;
-        let mut stepped = false;
 
         for &order in orders {
             let mut res = Self::collide_bounding_box_legacy(desired, player_bb, &boxes, order);
             let moving_into_ground_real =
                 res.y != desired.y && (desired.y < 0.0 || client_vel_y < 0.0);
             let moving_into_ground = last_on_ground || moving_into_ground_real;
-            let mut did_step = false;
 
             if !disallow_stepping
                 && step_up_height > 0.0_f32
                 && moving_into_ground
                 && (res.x != desired.x || res.z != desired.z)
             {
+                // Verbatim `Collisions.java:136`: sticky immediately upon entering step-up branch!
+                *is_step_movement = true;
                 let start_box = if moving_into_ground_real {
                     player_bb.offset(0.0, res.y, 0.0)
                 } else {
@@ -713,7 +885,7 @@ impl Collisions {
                     offset_box = offset_box.expand_to_coordinate(0.0, -1.0E-5_f32 as f64, 0.0);
                 }
                 let mut step_boxes = Vec::new();
-                let _ = Self::get_collision_boxes(
+                let _ = Self::get_collision_boxes_versioned(
                     world,
                     offset_box,
                     last_pos.x,
@@ -723,6 +895,7 @@ impl Collisions {
                     wearing_leather_boots,
                     fall_distance,
                     in_vehicle,
+                    client_version,
                     false,
                     &mut step_boxes,
                 );
@@ -742,23 +915,65 @@ impl Collisions {
                     );
                     if cand.horiz_length_sq() > base_h_sq {
                         res = cand.add_xyz(0.0, -(player_bb.min_y - start_box.min_y), 0.0);
-                        did_step = true;
                         break;
                     }
                 }
             }
 
-            let acc = res.distance_sq(best_theoretical);
+            let mut acc = res.distance_sq(best_theoretical);
+            if check_ground_spoof(desired.y, res.y, *is_step_movement) {
+                acc += 1.0;
+            }
             if acc < best_acc {
                 best_acc = acc;
                 best_res = res;
-                stepped = did_step;
             }
             if best_acc < 1.0E-10 || zero_count >= 2 {
                 break;
             }
         }
-        (best_res, stepped)
+        (best_res, *is_step_movement)
+    }
+
+    /// Backwards-compatible `Collisions.collide` wrapper (`26.4.1`).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn collide(
+        world: &CompensatedWorld,
+        player_bb: Aabb,
+        last_pos: Vec3d,
+        actual_movement: Vec3d,
+        desired: Vec3d,
+        client_vel_y: f64,
+        step_up_height: f32,
+        last_on_ground: bool,
+        is_003: bool,
+        is_sneaking: bool,
+        wearing_leather_boots: bool,
+        fall_distance: f64,
+        in_vehicle: bool,
+        disallow_stepping: bool,
+    ) -> (Vec3d, bool) {
+        let mut step = false;
+        Self::collide_ex(
+            world,
+            player_bb,
+            last_pos,
+            actual_movement,
+            desired,
+            client_vel_y,
+            step_up_height,
+            last_on_ground,
+            is_003,
+            is_sneaking,
+            wearing_leather_boots,
+            fall_distance,
+            in_vehicle,
+            disallow_stepping,
+            JavaMinecraftVersion::V_26_4_1,
+            &mut step,
+            |_, _, _| false,
+        )
     }
 
     #[must_use]
@@ -806,12 +1021,13 @@ impl Collisions {
     }
 
     #[must_use]
-    pub fn on_climbable(
+    pub fn on_climbable_versioned(
         world: &CompensatedWorld,
         x: f64,
         y: f64,
         z: f64,
         is_gliding: bool,
+        client_version: JavaMinecraftVersion,
     ) -> bool {
         let bx = GrimMath::floor(x);
         let by = GrimMath::floor(y);
@@ -819,7 +1035,8 @@ impl Collisions {
         let state_id = world.get_block_state_id(bx, by, bz);
         let block = state_id.to_block();
         // Vanilla 1.21.11+ `minecraft:can_glide_through` tag (vines only, not ladders/scaffolding).
-        if is_gliding
+        if client_version >= JavaMinecraftVersion::V_1_21_11
+            && is_gliding
             && matches!(
                 block.name,
                 "vine"
@@ -837,6 +1054,77 @@ impl Collisions {
             return true;
         }
         Self::trapdoor_usable_as_ladder(world, bx, by, bz, block, state_id)
+    }
+
+    #[must_use]
+    pub fn on_climbable(
+        world: &CompensatedWorld,
+        x: f64,
+        y: f64,
+        z: f64,
+        is_gliding: bool,
+    ) -> bool {
+        Self::on_climbable_versioned(world, x, y, z, is_gliding, JavaMinecraftVersion::V_26_4_1)
+    }
+
+    /// Mirrors `Collisions.doesBlockSuffocate` for `moveTowardsClosestSpace`.
+    #[must_use]
+    pub fn does_block_suffocate(world: &CompensatedWorld, x: i32, y: i32, z: i32) -> bool {
+        let st = world.get_block_state(x, y, z);
+        if st.is_air() || st.is_liquid() {
+            return false;
+        }
+        st.is_suffocating()
+    }
+
+    /// Mirrors `Collisions.suffocatesAt` for `PlayerBaseTick.moveTowardsClosestSpaceModern`.
+    #[must_use]
+    pub fn suffocates_at(
+        world: &CompensatedWorld,
+        player_bb: Aabb,
+        last_x: f64,
+        last_y: f64,
+        last_z: f64,
+        is_sneaking: bool,
+        wearing_leather_boots: bool,
+        fall_distance: f64,
+        in_vehicle: bool,
+        client_version: JavaMinecraftVersion,
+    ) -> bool {
+        let min_y = GrimMath::floor(player_bb.min_y);
+        let max_y = GrimMath::ceil(player_bb.max_y);
+        let min_z = GrimMath::floor(player_bb.min_z);
+        let max_z = GrimMath::ceil(player_bb.max_z);
+        let min_x = GrimMath::floor(player_bb.min_x);
+        let max_x = GrimMath::ceil(player_bb.max_x);
+        for y in min_y..max_y {
+            for z in min_z..max_z {
+                for x in min_x..max_x {
+                    if Self::does_block_suffocate(world, x, y, z) {
+                        let single = Aabb::unit_at(x, y, z);
+                        let mut boxes = Vec::new();
+                        let _ = Self::get_collision_boxes_versioned(
+                            world,
+                            single.expand_uniform(-COLLISION_EPSILON),
+                            last_x,
+                            last_y,
+                            last_z,
+                            is_sneaking,
+                            wearing_leather_boots,
+                            fall_distance,
+                            in_vehicle,
+                            client_version,
+                            false,
+                            &mut boxes,
+                        );
+                        if boxes.iter().any(|b| b.is_intersected(player_bb)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// `StuckSpeed.checkStuckSpeed`.
@@ -888,13 +1176,16 @@ impl Collisions {
         mask
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub fn slow_could_point_three_hit_ground(
+    pub fn slow_could_point_three_hit_ground_ex(
         world: &CompensatedWorld,
         x: f64,
         y: f64,
         z: f64,
         threshold: f64,
+        wearing_leather_boots: bool,
+        client_version: JavaMinecraftVersion,
     ) -> bool {
         let bb = Aabb::from_pos_size(x, y, z, 0.6, 0.06);
         let last = Vec3d::new(x, y, z);
@@ -904,7 +1195,8 @@ impl Collisions {
             (threshold, -threshold),
             (-threshold, -threshold),
         ] {
-            let (res, _) = Self::collide(
+            let mut step = false;
+            let (res, _) = Self::collide_ex(
                 world,
                 bb,
                 last,
@@ -915,16 +1207,67 @@ impl Collisions {
                 false,
                 false,
                 false,
-                false,
+                wearing_leather_boots,
                 0.0,
                 false,
                 true,
+                client_version,
+                &mut step,
+                |_, _, _| false,
             );
             if res.y != -threshold {
                 return true;
             }
         }
         false
+    }
+
+    #[must_use]
+    pub fn slow_could_point_three_hit_ground(
+        world: &CompensatedWorld,
+        x: f64,
+        y: f64,
+        z: f64,
+        threshold: f64,
+    ) -> bool {
+        Self::slow_could_point_three_hit_ground_ex(
+            world,
+            x,
+            y,
+            z,
+            threshold,
+            false,
+            JavaMinecraftVersion::V_26_4_1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn is_above_ground_ex(
+        world: &CompensatedWorld,
+        bb: Aabb,
+        last_pos: Vec3d,
+        last_on_ground: bool,
+        fall_distance: f64,
+        max_up_step: f32,
+        wearing_leather_boots: bool,
+        client_version: JavaMinecraftVersion,
+    ) -> bool {
+        if last_on_ground {
+            return true;
+        }
+        let step = f64::from(max_up_step);
+        fall_distance < step
+            && !Self::can_fall_at_least_ex(
+                world,
+                bb,
+                last_pos,
+                0.0,
+                0.0,
+                step - fall_distance,
+                wearing_leather_boots,
+                client_version,
+            )
     }
 
     #[must_use]
@@ -936,12 +1279,55 @@ impl Collisions {
         fall_distance: f64,
         max_up_step: f32,
     ) -> bool {
-        if last_on_ground {
-            return true;
-        }
-        let step = f64::from(max_up_step);
-        fall_distance < step
-            && !Self::can_fall_at_least(world, bb, last_pos, 0.0, 0.0, step - fall_distance)
+        Self::is_above_ground_ex(
+            world,
+            bb,
+            last_pos,
+            last_on_ground,
+            fall_distance,
+            max_up_step,
+            false,
+            JavaMinecraftVersion::V_26_4_1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn can_fall_at_least_ex(
+        world: &CompensatedWorld,
+        bb: Aabb,
+        last_pos: Vec3d,
+        dx: f64,
+        dz: f64,
+        height: f64,
+        wearing_leather_boots: bool,
+        client_version: JavaMinecraftVersion,
+    ) -> bool {
+        let eps_y = if client_version <= JavaMinecraftVersion::V_1_21_4 {
+            1.0E-5_f32 as f64
+        } else {
+            COLLISION_EPSILON
+        };
+        let probe = Aabb::new(
+            bb.min_x + COLLISION_EPSILON + dx,
+            bb.min_y - height - eps_y,
+            bb.min_z + COLLISION_EPSILON + dz,
+            bb.max_x - COLLISION_EPSILON + dx,
+            bb.min_y - COLLISION_EPSILON,
+            bb.max_z - COLLISION_EPSILON + dz,
+        );
+        Self::is_empty_versioned(
+            world,
+            probe,
+            last_pos.x,
+            last_pos.y,
+            last_pos.z,
+            false,
+            wearing_leather_boots,
+            0.0,
+            false,
+            client_version,
+        )
     }
 
     #[must_use]
@@ -953,20 +1339,22 @@ impl Collisions {
         dz: f64,
         height: f64,
     ) -> bool {
-        let probe = Aabb::new(
-            bb.min_x + COLLISION_EPSILON + dx,
-            bb.min_y - height - COLLISION_EPSILON,
-            bb.min_z + COLLISION_EPSILON + dz,
-            bb.max_x - COLLISION_EPSILON + dx,
-            bb.min_y - COLLISION_EPSILON,
-            bb.max_z - COLLISION_EPSILON + dz,
-        );
-        Self::is_empty(world, probe, last_pos.x, last_pos.y, last_pos.z, false, false, 0.0, false)
+        Self::can_fall_at_least_ex(
+            world,
+            bb,
+            last_pos,
+            dx,
+            dz,
+            height,
+            false,
+            JavaMinecraftVersion::V_26_4_1,
+        )
     }
 
     /// `Collisions.maybeBackOffFromEdge` (returns clamped `(dx, dz)`).
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub fn maybe_back_off_from_edge(
+    pub fn maybe_back_off_from_edge_ex(
         world: &CompensatedWorld,
         bb: Aabb,
         last_pos: Vec3d,
@@ -975,8 +1363,19 @@ impl Collisions {
         max_up_step: f32,
         last_on_ground: bool,
         fall_distance: f64,
+        wearing_leather_boots: bool,
+        client_version: JavaMinecraftVersion,
     ) -> (f64, f64) {
-        if !Self::is_above_ground(world, bb, last_pos, last_on_ground, fall_distance, max_up_step) {
+        if !Self::is_above_ground_ex(
+            world,
+            bb,
+            last_pos,
+            last_on_ground,
+            fall_distance,
+            max_up_step,
+            wearing_leather_boots,
+            client_version,
+        ) {
             return (dx, dz);
         }
         let step = f64::from(max_up_step);
@@ -991,25 +1390,96 @@ impl Collisions {
                 v + 0.05
             }
         };
-        while dx != 0.0 && Self::can_fall_at_least(world, bb, last_pos, dx, 0.0, step) {
+        while dx != 0.0
+            && Self::can_fall_at_least_ex(
+                world,
+                bb,
+                last_pos,
+                dx,
+                0.0,
+                step,
+                wearing_leather_boots,
+                client_version,
+            )
+        {
             dx = step_down(dx);
         }
-        while dz != 0.0 && Self::can_fall_at_least(world, bb, last_pos, 0.0, dz, step) {
+        while dz != 0.0
+            && Self::can_fall_at_least_ex(
+                world,
+                bb,
+                last_pos,
+                0.0,
+                dz,
+                step,
+                wearing_leather_boots,
+                client_version,
+            )
+        {
             dz = step_down(dz);
         }
-        while dx != 0.0 && dz != 0.0 && Self::can_fall_at_least(world, bb, last_pos, dx, dz, step) {
+        while dx != 0.0
+            && dz != 0.0
+            && Self::can_fall_at_least_ex(
+                world,
+                bb,
+                last_pos,
+                dx,
+                dz,
+                step,
+                wearing_leather_boots,
+                client_version,
+            )
+        {
             dx = step_down(dx);
             dz = step_down(dz);
         }
         (dx, dz)
     }
 
-    /// `MainSupportingBlockPosFinder`.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub fn find_main_supporting_block(
+    pub fn maybe_back_off_from_edge(
         world: &CompensatedWorld,
         bb: Aabb,
+        last_pos: Vec3d,
+        dx: f64,
+        dz: f64,
+        max_up_step: f32,
+        last_on_ground: bool,
+        fall_distance: f64,
+    ) -> (f64, f64) {
+        Self::maybe_back_off_from_edge_ex(
+            world,
+            bb,
+            last_pos,
+            dx,
+            dz,
+            max_up_step,
+            last_on_ground,
+            fall_distance,
+            false,
+            JavaMinecraftVersion::V_26_4_1,
+        )
+    }
+
+    /// `MainSupportingBlockPosFinder` matching `MainSupportingBlockPosFinder.java:16-60`:
+    /// - Searches `floor(min - 1e-7) - 1 ..= floor(max + 1e-7) + 1` (finds 1.5-tall fences/walls/gates!).
+    /// - Uses dynamic `get_collision_boxes_versioned` (honors powder snow, scaffolding, open fence gates).
+    /// - Measures distance from `(player_pos.x, player_pos.y, player_pos.z)` (not `search_box.center()`).
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn find_main_supporting_block_ex(
+        world: &CompensatedWorld,
+        bb: Aabb,
+        player_pos: Vec3d,
+        last_pos: Vec3d,
         is_on_ground: bool,
+        is_sneaking: bool,
+        wearing_leather_boots: bool,
+        fall_distance: f64,
+        in_vehicle: bool,
+        client_version: JavaMinecraftVersion,
         last_supporting: MainSupportingBlockData,
         last_movement: Option<Vec3d>,
     ) -> MainSupportingBlockData {
@@ -1020,25 +1490,55 @@ impl Collisions {
         let find_in = |search_box: Aabb| -> Option<BlockPos> {
             let mut best: Option<BlockPos> = None;
             let mut best_dist = f64::MAX;
-            let min_x = GrimMath::floor(search_box.min_x);
-            let min_y = GrimMath::floor(search_box.min_y);
-            let min_z = GrimMath::floor(search_box.min_z);
-            let max_x = GrimMath::floor(search_box.max_x);
-            let max_y = GrimMath::floor(search_box.max_y);
-            let max_z = GrimMath::floor(search_box.max_z);
-            let center = search_box.center();
+            let min_x = GrimMath::floor(search_box.min_x - COLLISION_EPSILON) - 1;
+            let min_y = (GrimMath::floor(search_box.min_y - COLLISION_EPSILON) - 1).max(world.min_height);
+            let min_z = GrimMath::floor(search_box.min_z - COLLISION_EPSILON) - 1;
+            let max_x = GrimMath::floor(search_box.max_x + COLLISION_EPSILON) + 1;
+            let max_y = (GrimMath::floor(search_box.max_y + COLLISION_EPSILON) + 1).min(world.max_height - 1);
+            let max_z = GrimMath::floor(search_box.max_z + COLLISION_EPSILON) + 1;
+            let mut single_boxes = Vec::new();
             for y in min_y..=max_y {
                 for z in min_z..=max_z {
+                    if !world.is_chunk_loaded(min_x >> 4, z >> 4)
+                        && !world.is_chunk_loaded(max_x >> 4, z >> 4)
+                    {
+                        continue;
+                    }
                     for x in min_x..=max_x {
                         let st = world.get_block_state(x, y, z);
+                        if st.is_air() {
+                            continue;
+                        }
                         let pos = BlockPos::new(x, y, z);
-                        let hit = st.get_block_collision_shapes_at(&pos).any(|s| {
-                            Aabb::from_pumpkin(s)
-                                .offset(f64::from(x), f64::from(y), f64::from(z))
-                                .is_intersected(search_box)
-                        });
+                        let block = st.id.to_block();
+                        let hit = if matches!(block.name, "powder_snow" | "scaffolding" | "chorus_plant" | "straw_bed")
+                            || block.name.ends_with("_fence_gate")
+                        {
+                            single_boxes.clear();
+                            let _ = Self::get_collision_boxes_versioned(
+                                world,
+                                Aabb::unit_at(x, y, z).expand_uniform(-COLLISION_EPSILON),
+                                last_pos.x,
+                                last_pos.y,
+                                last_pos.z,
+                                is_sneaking,
+                                wearing_leather_boots,
+                                fall_distance,
+                                in_vehicle,
+                                client_version,
+                                false,
+                                &mut single_boxes,
+                            );
+                            single_boxes.iter().any(|b| b.is_intersected(search_box))
+                        } else {
+                            st.get_block_collision_shapes_at(&pos).any(|s| {
+                                Aabb::from_pumpkin(s)
+                                    .offset(f64::from(x), f64::from(y), f64::from(z))
+                                    .is_intersected(search_box)
+                            })
+                        };
                         if hit {
-                            let d = center.distance_sq(Vec3d::new(
+                            let d = player_pos.distance_sq(Vec3d::new(
                                 f64::from(x) + 0.5,
                                 f64::from(y) + 0.5,
                                 f64::from(z) + 0.5,
@@ -1083,10 +1583,200 @@ impl Collisions {
         }
     }
 
-    /// Context passed into `BlockEffectsResolverV1_21_10` + `on_inside_block`.
-    pub fn apply_block_effects_v1_21_10(
+    #[must_use]
+    pub fn find_main_supporting_block(
         world: &CompensatedWorld,
-        movements: &[Movement],
+        bb: Aabb,
+        is_on_ground: bool,
+        last_supporting: MainSupportingBlockData,
+        last_movement: Option<Vec3d>,
+    ) -> MainSupportingBlockData {
+        let ppos = Vec3d::new(
+            (bb.min_x + bb.max_x) * 0.5,
+            bb.min_y,
+            (bb.min_z + bb.max_z) * 0.5,
+        );
+        Self::find_main_supporting_block_ex(
+            world,
+            bb,
+            ppos,
+            ppos,
+            is_on_ground,
+            false,
+            false,
+            0.0,
+            false,
+            JavaMinecraftVersion::V_26_4_1,
+            last_supporting,
+            last_movement,
+        )
+    }
+
+    /// `BlockCollisions.axisStepOrder`.
+    #[must_use]
+    fn axis_step_order(v: Vec3d) -> [Axis; 3] {
+        if v.x.abs() < v.z.abs() {
+            [Axis::Y, Axis::Z, Axis::X]
+        } else {
+            [Axis::Y, Axis::X, Axis::Z]
+        }
+    }
+
+    /// `BlockCollisions.getFurthestCorner`.
+    #[must_use]
+    fn furthest_corner(dir: Vec3d) -> (i32, i32, i32) {
+        (
+            if dir.x < 0.0 { -1 } else { 1 },
+            if dir.y < 0.0 { -1 } else { 1 },
+            if dir.z < 0.0 { -1 } else { 1 },
+        )
+    }
+
+    /// `BlockCollisions.clip` (slab ray-AABB clip matching `BlockEffectsResolverV1_21_10.java`).
+    #[must_use]
+    fn clip_unit_box(bx: i32, by: i32, bz: i32, start: Vec3d, end: Vec3d) -> Option<Vec3d> {
+        let box_ = Aabb::unit_at(bx, by, bz);
+        if ReachUtils::is_vec_inside(box_, start) {
+            return Some(start);
+        }
+        ReachUtils::calculate_intercept(box_, start, end).map(|(hit, _)| hit)
+    }
+
+    /// `BlockEffectsResolverV1_21_10.collidedAlongVector`.
+    #[must_use]
+    fn collided_along_vector(
+        from: Vec3d,
+        to: Vec3d,
+        pose_width: f32,
+        pose_height: f32,
+        shape: Aabb,
+    ) -> bool {
+        let box_ = Aabb::from_pos_size(from.x, from.y, from.z, pose_width, pose_height);
+        let hx = (box_.max_x - box_.min_x) * 0.5;
+        let hy = (box_.max_y - box_.min_y) * 0.5;
+        let hz = (box_.max_z - box_.min_z) * 0.5;
+        let center = Vec3d::new(box_.min_x + hx, box_.min_y + hy, box_.min_z + hz);
+        let end = center + (to - from);
+        let inflated = shape.expand(hx - COLLISION_EPSILON, hy - COLLISION_EPSILON, hz - COLLISION_EPSILON);
+        ReachUtils::is_vec_inside(inflated, end)
+            || ReachUtils::is_vec_inside(inflated, center)
+            || ReachUtils::calculate_intercept(inflated, center, end).is_some()
+    }
+
+    /// Exact port of `BlockEffectsResolverV1_21_10.addCollisionsAlongTravel`.
+    fn add_collisions_along_travel(
+        already_visited: &mut HashSet<i64>,
+        dir: Vec3d,
+        bb: Aabb,
+        visitor: &mut impl FnMut(BlockPos, i32) -> bool,
+    ) -> i32 {
+        let size_x = bb.max_x - bb.min_x;
+        let size_y = bb.max_y - bb.min_y;
+        let size_z = bb.max_z - bb.min_z;
+        let (fx, fy, fz) = Self::furthest_corner(dir);
+        let center = bb.center();
+        let end = Vec3d::new(
+            center.x + size_x * 0.5 * f64::from(fx),
+            center.y + size_y * 0.5 * f64::from(fy),
+            center.z + size_z * 0.5 * f64::from(fz),
+        );
+        let start = end - dir;
+        let mut cur_x = GrimMath::floor(start.x);
+        let mut cur_y = GrimMath::floor(start.y);
+        let mut cur_z = GrimMath::floor(start.z);
+        let step_x = GrimMath::sign(dir.x);
+        let step_y = GrimMath::sign(dir.y);
+        let step_z = GrimMath::sign(dir.z);
+        let t_max_x = if step_x == 0 { f64::MAX } else { f64::from(step_x) / dir.x };
+        let t_max_y = if step_y == 0 { f64::MAX } else { f64::from(step_y) / dir.y };
+        let t_max_z = if step_z == 0 { f64::MAX } else { f64::from(step_z) / dir.z };
+        let mut t_delta_x = t_max_x * if step_x > 0 { 1.0 - GrimMath::frac(start.x) } else { GrimMath::frac(start.x) };
+        let mut t_delta_y = t_max_y * if step_y > 0 { 1.0 - GrimMath::frac(start.y) } else { GrimMath::frac(start.y) };
+        let mut t_delta_z = t_max_z * if step_z > 0 { 1.0 - GrimMath::frac(start.z) } else { GrimMath::frac(start.z) };
+        let mut iter_count = 0_i32;
+
+        while t_delta_x <= 1.0 || t_delta_y <= 1.0 || t_delta_z <= 1.0 {
+            if t_delta_x < t_delta_y {
+                if t_delta_x < t_delta_z {
+                    cur_x += step_x;
+                    t_delta_x += t_max_x;
+                } else {
+                    cur_z += step_z;
+                    t_delta_z += t_max_z;
+                }
+            } else if t_delta_y < t_delta_z {
+                cur_y += step_y;
+                t_delta_y += t_max_y;
+            } else {
+                cur_z += step_z;
+                t_delta_z += t_max_z;
+            }
+            if let Some(hit) = Self::clip_unit_box(cur_x, cur_y, cur_z, start, end) {
+                iter_count += 1;
+                let eps = 1.0E-5_f32 as f64;
+                let cx = hit.x.clamp(f64::from(cur_x) + eps, f64::from(cur_x) + 1.0 - eps);
+                let cy = hit.y.clamp(f64::from(cur_y) + eps, f64::from(cur_y) + 1.0 - eps);
+                let cz = hit.z.clamp(f64::from(cur_z) + eps, f64::from(cur_z) + 1.0 - eps);
+                let ex = GrimMath::floor(cx - size_x * f64::from(fx));
+                let ey = GrimMath::floor(cy - size_y * f64::from(fy));
+                let ez = GrimMath::floor(cz - size_z * f64::from(fz));
+                for bp in Aabb::between_corners_in_direction_bounds(cur_x, cur_y, cur_z, ex, ey, ez, dir) {
+                    if already_visited.insert(GrimMath::as_long(bp.0.x, bp.0.y, bp.0.z))
+                        && !visitor(bp, iter_count)
+                    {
+                        return -1;
+                    }
+                }
+            }
+            if iter_count > 64 {
+                break;
+            }
+        }
+        iter_count
+    }
+
+    fn for_each_block_intersected_between(
+        start: Vec3d,
+        end: Vec3d,
+        bb: Aabb,
+        visitor: &mut impl FnMut(BlockPos, i32) -> bool,
+    ) {
+        let dir = end - start;
+        if dir.length_sq() < f64::from(GrimMath::square_f32(1.0E-5_f32)) {
+            for bp in bb.between_closed() {
+                if !visitor(bp, 0) {
+                    return;
+                }
+            }
+            return;
+        }
+        let mut already_visited = HashSet::new();
+        for bp in bb.offset(-dir.x, -dir.y, -dir.z).between_corners_in_direction(dir) {
+            if !visitor(bp, 0) {
+                return;
+            }
+            already_visited.insert(GrimMath::as_long(bp.0.x, bp.0.y, bp.0.z));
+        }
+        let iter_count = Self::add_collisions_along_travel(&mut already_visited, dir, bb, visitor);
+        if iter_count < 0 {
+            return;
+        }
+        for bp in bb.between_corners_in_direction(dir) {
+            if already_visited.insert(GrimMath::as_long(bp.0.x, bp.0.y, bp.0.z))
+                && !visitor(bp, iter_count + 1)
+            {
+                return;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_inside_blocks_v1_21_10(
+        world: &CompensatedWorld,
+        from: Vec3d,
+        to: Vec3d,
+        visited: &mut HashSet<i64>,
+        max_steps: i32,
         pose_width: f32,
         pose_height: f32,
         is_living: bool,
@@ -1095,44 +1785,34 @@ impl Collisions {
         only_apply_velocity: bool,
         on_ground: bool,
         player_pos: Vec3d,
+        client_version: JavaMinecraftVersion,
         client_velocity: &mut Vec3d,
         fall_distance: &mut f64,
         stuck_speed: &mut StuckSpeed,
         intersected_portal: &mut bool,
         touched_water_while_moving: &mut bool,
-    ) {
-        let mut visited: HashSet<i64> = HashSet::new();
-        for mv in movements {
-            let dir = mv.to - mv.from;
-            let far_enough = mv.from.distance_sq(mv.to) > GrimMath::square(0.999_990_000_000_252_6);
-            let bb = Aabb::from_pos_size(mv.to.x, mv.to.y, mv.to.z, pose_width, pose_height)
-                .expand_uniform(-(1.0E-5_f32 as f64));
-            let positions = if dir.length_sq() < f64::from(GrimMath::square_f32(1.0E-5_f32)) {
-                bb.between_closed()
-            } else {
-                let mut v = bb.offset(-dir.x, -dir.y, -dir.z).between_corners_in_direction(dir);
-                v.extend(bb.between_corners_in_direction(dir));
-                v
-            };
+    ) -> i32 {
+        let bb = Aabb::from_pos_size(to.x, to.y, to.z, pose_width, pose_height)
+            .expand_uniform(-(1.0E-5_f32 as f64));
+        let far_enough = from.distance_sq(to) > GrimMath::square(0.999_990_000_000_252_6);
+        let pre_1_21_10 = client_version <= JavaMinecraftVersion::V_1_21_7;
+        let is_26_4_plus = client_version >= JavaMinecraftVersion::V_26_4;
+        let mut last_step = 0_i32;
 
-            let mut budget = 16_i32;
-            for bp in positions {
-                if budget <= 0 {
-                    break;
-                }
-                let key = GrimMath::as_long(bp.0.x, bp.0.y, bp.0.z);
-                if !visited.insert(key) {
-                    continue;
-                }
-                budget -= 1;
-                let magic = far_enough || bb.is_intersected(Aabb::unit_at(bp.0.x, bp.0.y, bp.0.z));
-                let st = world.get_block_state(bp.0.x, bp.0.y, bp.0.z);
-                if !only_apply_velocity && !*touched_water_while_moving {
-                    let wh = world.get_water_fluid_level_at(bp.0.x, bp.0.y, bp.0.z);
-                    if wh > 0.0_f32 {
-                        *touched_water_while_moving = true;
-                    }
-                }
+        Self::for_each_block_intersected_between(from, to, bb, &mut |bp, local_step| {
+            if local_step >= max_steps {
+                return false;
+            }
+            last_step = local_step;
+            let st = world.get_block_state(bp.0.x, bp.0.y, bp.0.z);
+            if st.is_air() {
+                return true;
+            }
+            let key = GrimMath::as_long(bp.0.x, bp.0.y, bp.0.z);
+            if visited.insert(key) {
+                let magic = pre_1_21_10
+                    || far_enough
+                    || bb.is_intersected(Aabb::unit_at(bp.0.x, bp.0.y, bp.0.z));
                 Self::on_inside_block(
                     world,
                     bp,
@@ -1150,8 +1830,173 @@ impl Collisions {
                     stuck_speed,
                     intersected_portal,
                 );
+                if !only_apply_velocity && !*touched_water_while_moving && is_26_4_plus {
+                    let wh = world.get_water_fluid_level_at(bp.0.x, bp.0.y, bp.0.z);
+                    if wh > 0.0_f32 {
+                        let water_box = Aabb::new(
+                            f64::from(bp.0.x),
+                            f64::from(bp.0.y),
+                            f64::from(bp.0.z),
+                            f64::from(bp.0.x + 1),
+                            f64::from(bp.0.y) + f64::from(wh),
+                            f64::from(bp.0.z + 1),
+                        );
+                        if Self::collided_along_vector(from, to, pose_width, pose_height, water_box) {
+                            *touched_water_while_moving = true;
+                        }
+                    }
+                }
+            }
+            true
+        });
+        last_step + 1
+    }
+
+    /// Full verbatim `BlockEffectsResolverV1_21_10` (axis stepping + 3D voxel DDA + air-skip + fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_block_effects_v1_21_10_ex(
+        world: &CompensatedWorld,
+        movements: &[Movement],
+        pose_width: f32,
+        pose_height: f32,
+        is_living: bool,
+        has_weaving: bool,
+        is_boat: bool,
+        only_apply_velocity: bool,
+        on_ground: bool,
+        player_pos: Vec3d,
+        client_version: JavaMinecraftVersion,
+        client_velocity: &mut Vec3d,
+        fall_distance: &mut f64,
+        stuck_speed: &mut StuckSpeed,
+        intersected_portal: &mut bool,
+        touched_water_while_moving: &mut bool,
+    ) {
+        let mut visited: HashSet<i64> = HashSet::new();
+        for mv in movements {
+            let mut from = mv.from;
+            let delta = mv.to - mv.from;
+            let mut iter_budget = 16_i32;
+
+            if let Some(orig) = mv.axis_dependent_original_movement
+                && delta.length_sq() > 0.0
+            {
+                for axis in Self::axis_step_order(orig) {
+                    let val = delta.get_axis(axis);
+                    if val != 0.0 {
+                        let mut next = from;
+                        next.set_axis(axis, from.get_axis(axis) + val);
+                        iter_budget -= Self::check_inside_blocks_v1_21_10(
+                            world,
+                            from,
+                            next,
+                            &mut visited,
+                            iter_budget,
+                            pose_width,
+                            pose_height,
+                            is_living,
+                            has_weaving,
+                            is_boat,
+                            only_apply_velocity,
+                            on_ground,
+                            player_pos,
+                            client_version,
+                            client_velocity,
+                            fall_distance,
+                            stuck_speed,
+                            intersected_portal,
+                            touched_water_while_moving,
+                        );
+                        from = next;
+                    }
+                }
+            } else {
+                iter_budget -= Self::check_inside_blocks_v1_21_10(
+                    world,
+                    mv.from,
+                    mv.to,
+                    &mut visited,
+                    16,
+                    pose_width,
+                    pose_height,
+                    is_living,
+                    has_weaving,
+                    is_boat,
+                    only_apply_velocity,
+                    on_ground,
+                    player_pos,
+                    client_version,
+                    client_velocity,
+                    fall_distance,
+                    stuck_speed,
+                    intersected_portal,
+                    touched_water_while_moving,
+                );
+            }
+
+            if iter_budget <= 0 {
+                let _ = Self::check_inside_blocks_v1_21_10(
+                    world,
+                    mv.to,
+                    mv.to,
+                    &mut visited,
+                    1,
+                    pose_width,
+                    pose_height,
+                    is_living,
+                    has_weaving,
+                    is_boat,
+                    only_apply_velocity,
+                    on_ground,
+                    player_pos,
+                    client_version,
+                    client_velocity,
+                    fall_distance,
+                    stuck_speed,
+                    intersected_portal,
+                    touched_water_while_moving,
+                );
             }
         }
+    }
+
+    /// `26.4.1` wrapper for `apply_block_effects_v1_21_10_ex`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_block_effects_v1_21_10(
+        world: &CompensatedWorld,
+        movements: &[Movement],
+        pose_width: f32,
+        pose_height: f32,
+        is_living: bool,
+        has_weaving: bool,
+        is_boat: bool,
+        only_apply_velocity: bool,
+        on_ground: bool,
+        player_pos: Vec3d,
+        client_velocity: &mut Vec3d,
+        fall_distance: &mut f64,
+        stuck_speed: &mut StuckSpeed,
+        intersected_portal: &mut bool,
+        touched_water_while_moving: &mut bool,
+    ) {
+        Self::apply_block_effects_v1_21_10_ex(
+            world,
+            movements,
+            pose_width,
+            pose_height,
+            is_living,
+            has_weaving,
+            is_boat,
+            only_apply_velocity,
+            on_ground,
+            player_pos,
+            JavaMinecraftVersion::V_26_4_1,
+            client_velocity,
+            fall_distance,
+            stuck_speed,
+            intersected_portal,
+            touched_water_while_moving,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

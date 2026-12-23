@@ -1,11 +1,13 @@
 //! `MovementTicker` base + player and all rideable subclasses
 //! (`Horse`, `Camel`, `HappyGhast`, `Nautilus`, `Pig`, `Strider`).
 
+use pumpkin_util::version::JavaMinecraftVersion;
+
 use crate::collisions::{
     BlockProperties, Collisions, effect_ids, fluid_falling_adjusted_movement,
 };
 use crate::config::GrimConfig;
-use crate::data::{Movement, PacketStateData, StuckSpeed, VectorData, VehicleData, VelocityData};
+use crate::data::{Movement, PacketStateData, StuckSpeed, VehicleData, VelocityData};
 use crate::entities::{CompensatedEntities, CompensatedFireworks, CompensatedInventory, EntityKind};
 use crate::math::{Aabb, GrimMath, Vec3d};
 use crate::world::CompensatedWorld;
@@ -30,6 +32,8 @@ impl MovementTicker {
         first_bread_kb: Option<&VelocityData>,
         likely_exp: Option<&VelocityData>,
         first_bread_exp: Option<&VelocityData>,
+        kb_offset_to_flag: f64,
+        exp_offset_to_flag: f64,
         disallow_stepping: bool,
         on_kb_analysis: &mut impl FnMut(f64, bool),
         on_exp_analysis: &mut impl FnMut(f64, bool),
@@ -53,6 +57,8 @@ impl MovementTicker {
             first_bread_kb,
             likely_exp,
             first_bread_exp,
+            kb_offset_to_flag,
+            exp_offset_to_flag,
             disallow_stepping,
             on_kb_analysis,
             on_exp_analysis,
@@ -94,6 +100,8 @@ impl MovementTicker {
         first_bread_kb: Option<&VelocityData>,
         likely_exp: Option<&VelocityData>,
         first_bread_exp: Option<&VelocityData>,
+        kb_offset_to_flag: f64,
+        exp_offset_to_flag: f64,
         disallow_stepping: bool,
         on_kb_analysis: &mut impl FnMut(f64, bool),
         on_exp_analysis: &mut impl FnMut(f64, bool),
@@ -119,12 +127,14 @@ impl MovementTicker {
                 first_bread_kb,
                 likely_exp,
                 first_bread_exp,
+                kb_offset_to_flag,
+                exp_offset_to_flag,
                 disallow_stepping,
                 on_kb_analysis,
                 on_exp_analysis,
                 on_noslow_analysis,
             );
-            Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
+            Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
             Self::apply_end_of_tick_blocks(ps, world, entities);
             return;
         }
@@ -233,6 +243,8 @@ impl MovementTicker {
             first_bread_kb,
             likely_exp,
             first_bread_exp,
+            kb_offset_to_flag,
+            exp_offset_to_flag,
             disallow_stepping,
             on_kb_analysis,
             on_exp_analysis,
@@ -299,6 +311,8 @@ impl MovementTicker {
         first_bread_kb: Option<&VelocityData>,
         likely_exp: Option<&VelocityData>,
         first_bread_exp: Option<&VelocityData>,
+        kb_offset_to_flag: f64,
+        exp_offset_to_flag: f64,
         disallow_stepping: bool,
         on_kb_analysis: &mut impl FnMut(f64, bool),
         on_exp_analysis: &mut impl FnMut(f64, bool),
@@ -368,20 +382,23 @@ impl MovementTicker {
                 first_bread_kb,
                 likely_exp,
                 first_bread_exp,
+                kb_offset_to_flag,
+                exp_offset_to_flag,
                 disallow_stepping,
                 on_kb_analysis,
                 on_exp_analysis,
                 on_noslow_analysis,
             );
-            Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
+            Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
             ps.last_was_climbing = 0.0;
+            ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities, inv);
             ps.client_velocity = ps.client_velocity.mul_components(
                 f64::from(swim_friction),
                 0.8_f32 as f64,
                 f64::from(swim_friction),
             );
             ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
-            ps.is_climbing = Collisions::on_climbable(world, ps.x, ps.y, ps.z, ps.is_gliding);
+            ps.is_climbing = Collisions::on_climbable_versioned(world, ps.x, ps.y, ps.z, ps.is_gliding, ps.client_version);
             if ps.is_climbing || ps.point_three.is_near_climbable {
                 ps.last_was_climbing = fluid_falling_adjusted_movement(
                     g,
@@ -392,7 +409,6 @@ impl MovementTicker {
                 )
                 .y;
             }
-            ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities);
         }
         // Branch B: Lava
         else if ps.was_touching_lava && !ps.is_flying && !(lava_level > 0.0 && can_stand_lava) {
@@ -418,13 +434,16 @@ impl MovementTicker {
                 first_bread_kb,
                 likely_exp,
                 first_bread_exp,
+                kb_offset_to_flag,
+                exp_offset_to_flag,
                 disallow_stepping,
                 on_kb_analysis,
                 on_exp_analysis,
                 on_noslow_analysis,
             );
-            Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
+            Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
             ps.last_was_climbing = 0.0;
+            ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities, inv);
             if ps.fluid_height_lava <= 0.4 {
                 ps.client_velocity = ps.client_velocity.mul_components(0.5, 0.800_000_011_920_929, 0.5);
                 ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
@@ -434,17 +453,18 @@ impl MovementTicker {
             if ps.has_gravity {
                 ps.client_velocity.y += -g / 4.0;
             }
-            ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities);
         }
         // Branch C: Elytra gliding
         else if ps.is_gliding {
             ps.can_float_while_ridden = false;
-            if Collisions::on_climbable(world, ps.last_x, ps.last_y, ps.last_z, false) {
-                let bf = BlockProperties::material_friction(world.get_block(
-                    GrimMath::floor(ps.last_x),
-                    GrimMath::floor(ps.last_y - 0.500_001),
-                    GrimMath::floor(ps.last_z),
-                ));
+            if Collisions::on_climbable_versioned(world, ps.last_x, ps.last_y, ps.last_z, ps.is_gliding, ps.client_version) {
+                let on_pos = BlockProperties::get_on_pos(
+                    Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
+                    ps.main_supporting_block,
+                    world,
+                    0.500_001_f32,
+                );
+                let bf = BlockProperties::material_friction(world.get_block_pos(on_pos));
                 let air_drag = BlockProperties::modified_air_drag(0.91_f32, air_drag_mod);
                 ps.friction = if ps.last_on_ground {
                     BlockProperties::modified_friction(bf, friction_mod) * air_drag
@@ -454,21 +474,23 @@ impl MovementTicker {
                 let speed = BlockProperties::friction_influenced_speed(bf, ps.speed, ps.last_on_ground, false, false, ps.fly_speed, ps.is_sprinting, friction_mod);
                 let (before, stepped) = PredictionEngine::guess_best_movement(
                     EngineKind::Normal, speed, ps, world, entities, packet_state, vehicle_data, fireworks, inv, config,
-                    likely_kb, first_bread_kb, likely_exp, first_bread_exp, disallow_stepping,
+                    likely_kb, first_bread_kb, likely_exp, first_bread_exp, kb_offset_to_flag, exp_offset_to_flag, disallow_stepping,
                     on_kb_analysis, on_exp_analysis, on_noslow_analysis,
                 );
-                Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
+                Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
                 ps.last_was_climbing = 0.0;
                 ps.is_gliding = false;
-                ps.is_climbing = Collisions::on_climbable(world, ps.x, ps.y, ps.z, false);
+                ps.point_three.is_gliding = true;
+                ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities, inv);
+                ps.is_climbing = Collisions::on_climbable_versioned(world, ps.x, ps.y, ps.z, false, ps.client_version);
                 let pre_end_y = ps.client_velocity.y;
                 if ps.point_three.is_near_climbable || ps.is_climbing {
                     let mut lv = ps.client_velocity.with_y(0.2);
-                    PredictionEngine::static_normal_end_of_tick(ps, &mut lv, pre_end_y, has_levitation, has_slow_falling, air_drag_mod);
+                    PredictionEngine::static_normal_end_of_tick(ps, &mut lv, pre_end_y, base_g, has_levitation, has_slow_falling, air_drag_mod);
                     ps.last_was_climbing = lv.y;
                 }
                 let mut next_vel = ps.client_velocity;
-                PredictionEngine::static_normal_end_of_tick(ps, &mut next_vel, pre_end_y, has_levitation, has_slow_falling, air_drag_mod);
+                PredictionEngine::static_normal_end_of_tick(ps, &mut next_vel, pre_end_y, base_g, has_levitation, has_slow_falling, air_drag_mod);
                 ps.client_velocity = next_vel;
             } else {
                 ps.friction = 0.99_f32;
@@ -477,11 +499,12 @@ impl MovementTicker {
                 }
                 let (before, stepped) = PredictionEngine::guess_best_movement(
                     EngineKind::Elytra, 0.0, ps, world, entities, packet_state, vehicle_data, fireworks, inv, config,
-                    likely_kb, first_bread_kb, likely_exp, first_bread_exp, disallow_stepping,
+                    likely_kb, first_bread_kb, likely_exp, first_bread_exp, kb_offset_to_flag, exp_offset_to_flag, disallow_stepping,
                     on_kb_analysis, on_exp_analysis, on_noslow_analysis,
                 );
-                Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
+                Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
                 ps.last_was_climbing = 0.0;
+                ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities, inv);
             }
         }
         // Branch D: Normal ground/air
@@ -508,15 +531,13 @@ impl MovementTicker {
             };
             let (before, stepped) = PredictionEngine::guess_best_movement(
                 engine, speed, ps, world, entities, packet_state, vehicle_data, fireworks, inv, config,
-                likely_kb, first_bread_kb, likely_exp, first_bread_exp, disallow_stepping,
+                likely_kb, first_bread_kb, likely_exp, first_bread_exp, kb_offset_to_flag, exp_offset_to_flag, disallow_stepping,
                 on_kb_analysis, on_exp_analysis, on_noslow_analysis,
             );
-            Self::move_entity(ps, world, entities, before, ps.predicted_velocity.vector, stepped);
+            Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
 
-            // End-of-tick drag/gravity + climbable arming matching `PredictionEngineNormal.endOfTick`:
-            // Reset `last_was_climbing` FIRST and re-check `on_climbable` at the NEW position `(x, y, z)`.
             ps.last_was_climbing = 0.0;
-            ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities);
+            ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities, inv);
             let walking_on_powder_snow = !in_vehicle
                 && world
                     .get_block(
@@ -527,15 +548,15 @@ impl MovementTicker {
                     .name
                     == "powder_snow"
                 && inv.boots().item_id == pumpkin_data::item::Item::LEATHER_BOOTS.id;
-            ps.is_climbing = Collisions::on_climbable(world, ps.x, ps.y, ps.z, ps.is_gliding);
+            ps.is_climbing = Collisions::on_climbable_versioned(world, ps.x, ps.y, ps.z, ps.is_gliding, ps.client_version);
             let pre_end_y = ps.client_velocity.y;
             if ps.point_three.is_near_climbable || ps.is_climbing || walking_on_powder_snow {
                 let mut lv = ps.client_velocity.with_y(0.2);
-                PredictionEngine::static_normal_end_of_tick(ps, &mut lv, pre_end_y, has_levitation, has_slow_falling, air_drag_mod);
+                PredictionEngine::static_normal_end_of_tick(ps, &mut lv, pre_end_y, base_g, has_levitation, has_slow_falling, air_drag_mod);
                 ps.last_was_climbing = lv.y;
             }
             let mut next_vel = ps.client_velocity;
-            PredictionEngine::static_normal_end_of_tick(ps, &mut next_vel, pre_end_y, has_levitation, has_slow_falling, air_drag_mod);
+            PredictionEngine::static_normal_end_of_tick(ps, &mut next_vel, pre_end_y, base_g, has_levitation, has_slow_falling, air_drag_mod);
             ps.client_velocity = next_vel;
         }
 
@@ -547,6 +568,7 @@ impl MovementTicker {
         ps: &mut PhysicsState,
         world: &CompensatedWorld,
         entities: &CompensatedEntities,
+        inv: &CompensatedInventory,
         input_vel: Vec3d,
         mut collide: Vec3d,
         stepped: bool,
@@ -556,12 +578,13 @@ impl MovementTicker {
         }
         let delta = ps.client_velocity;
         let in_vehicle = entities.self_entity.riding.is_some();
+        let wearing_boots = ps.wearing_leather_boots(inv, in_vehicle);
         let x_axis = !GrimMath::equal(input_vel.x, collide.x);
         let z_axis = !GrimMath::equal(input_vel.z, collide.z);
         ps.horizontal_collision = x_axis || z_axis;
         ps.soft_horizontal_collision = ps.horizontal_collision && Self::is_horizontal_collision_soft(ps, collide);
         ps.vertical_collision = input_vel.y != collide.y;
-        ps.uncertainty.is_step_movement = stepped;
+        ps.uncertainty.is_step_movement |= stepped;
 
         let mut calc_ground = ps.vertical_collision && input_vel.y < 0.0;
         if input_vel.y == -crate::math::COLLISION_EPSILON
@@ -587,22 +610,30 @@ impl MovementTicker {
             ps.fall_distance -= collide.y;
         }
 
-        let bounciness = if ps.is_sneaking {
+        let ctrl = entities.entity_in_control();
+        let entity_bounciness = if ps.is_sneaking || !ctrl.is_living || ps.client_version < JavaMinecraftVersion::V_26_2 {
             0.0_f32
         } else {
-            entities.entity_in_control().attributes.bounciness.get() as f32
+            ctrl.attributes.bounciness.get() as f32
         };
         if x_axis {
-            ps.client_velocity.x = BlockProperties::velocity_after_horizontal_collision(ps.client_velocity.x, bounciness);
+            ps.client_velocity.x = BlockProperties::velocity_after_horizontal_collision(ps.client_velocity.x, entity_bounciness);
         }
         if z_axis {
-            ps.client_velocity.z = BlockProperties::velocity_after_horizontal_collision(ps.client_velocity.z, bounciness);
+            ps.client_velocity.z = BlockProperties::velocity_after_horizontal_collision(ps.client_velocity.z, entity_bounciness);
         }
 
-        ps.main_supporting_block = Collisions::find_main_supporting_block(
+        ps.main_supporting_block = Collisions::find_main_supporting_block_ex(
             world,
             ps.bounding_box,
+            Vec3d::new(ps.x, ps.y, ps.z),
+            Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
             ps.on_ground,
+            ps.is_sneaking,
+            wearing_boots,
+            ps.fall_distance,
+            in_vehicle,
+            ps.client_version,
             ps.main_supporting_block,
             Some(collide),
         );
@@ -614,24 +645,45 @@ impl MovementTicker {
         );
         let on_block = world.get_block_pos(on_pos);
         if ps.vertical_collision {
-            let mut rest = BlockProperties::bounce_restitution(on_block).max(bounciness);
-            if rest > 0.0_f32 && !ps.is_sneaking && ps.client_velocity.y < 0.0 {
+            let mut block_rest = BlockProperties::bounce_restitution_versioned(on_block, ps.client_version);
+            if entities.riding_entity().is_some_and(|r| !r.is_living) {
+                block_rest *= 0.8_f32;
+            }
+            let suppresses = BlockProperties::suppresses_bounce(on_block, ps.client_version);
+            let effective_entity_bounce = if suppresses { 0.0_f32 } else { entity_bounciness };
+            let rest = if ps.is_sneaking {
+                0.0_f32
+            } else {
+                block_rest.max(effective_entity_bounce)
+            };
+
+            if rest > 0.0_f32 {
                 let mut cur_y = ps.client_velocity.y;
                 if let Some(ref pre) = ps.predicted_velocity.pre_uncertainty
                     && pre.vector.y < cur_y
                 {
                     cur_y = pre.vector.y;
                 }
-                if entities.riding_entity().is_some_and(|r| !r.is_living) {
-                    rest *= 0.8_f32;
+                if cur_y < 0.0 {
+                    let eff_g = BlockProperties::effective_gravity(
+                        cur_y,
+                        ctrl.attributes.gravity.get(),
+                        ctrl.has_potion(effect_ids::SLOW_FALLING),
+                    );
+                    let air_mod = ctrl.attributes.air_drag_modifier.get() as f32;
+                    ps.client_velocity.y = BlockProperties::velocity_after_vertical_collision_versioned(
+                        cur_y,
+                        collide.y,
+                        rest,
+                        eff_g,
+                        air_mod,
+                        ps.client_version,
+                    );
+                } else if ps.client_version >= JavaMinecraftVersion::V_26_2 && effective_entity_bounce > 0.0_f32 {
+                    ps.client_velocity.y = -cur_y * f64::from(effective_entity_bounce);
+                } else if ps.client_version >= JavaMinecraftVersion::V_26_2 {
+                    ps.client_velocity.y = 0.0;
                 }
-                let eff_g = BlockProperties::effective_gravity(
-                    cur_y,
-                    ps.gravity,
-                    entities.entity_in_control().has_potion(effect_ids::SLOW_FALLING),
-                );
-                let air_mod = entities.entity_in_control().attributes.air_drag_modifier.get() as f32;
-                ps.client_velocity.y = BlockProperties::velocity_after_vertical_collision(cur_y, collide.y, rest, eff_g, air_mod);
             } else {
                 ps.client_velocity.y = 0.0;
             }
@@ -646,7 +698,9 @@ impl MovementTicker {
                 axis_dependent_original_movement: Some(delta),
             });
         }
-        ps.predicted_velocity = VectorData::new(collide, ps.predicted_velocity.vector_type);
+        // CRITICAL FIX (`MovementTicker.java:234`): preserve ALL lineage flags on `predicted_velocity`!
+        let vtype = ps.predicted_velocity.vector_type;
+        ps.predicted_velocity = ps.predicted_velocity.return_new_modified(collide, vtype);
         let mov_eff = entities.self_entity.attributes.movement_efficiency.get() as f32;
         let factor = BlockProperties::get_block_speed_factor(
             Vec3d::new(ps.x, ps.y, ps.z),
@@ -711,28 +765,30 @@ impl MovementTicker {
 
         ps.touched_water_while_moving = false;
         let is_boat = entities.riding_entity().is_some_and(|r| r.kind == EntityKind::Boat);
+        let is_living = entities.riding_entity().is_none_or(|r| r.is_living);
         let has_weaving = entities.self_entity.has_potion(effect_ids::WEAVING);
         let scale = entities.self_entity.attributes.scale.get() as f32;
-        Collisions::apply_block_effects_v1_21_10(
+        Collisions::apply_block_effects_v1_21_10_ex(
             world,
             &ps.final_movements_this_tick,
             ps.pose.width() * scale,
             ps.pose.height() * scale,
-            true,
+            is_living,
             has_weaving,
             is_boat,
             false,
             ps.on_ground,
             curr,
+            ps.client_version,
             &mut ps.client_velocity,
             &mut ps.fall_distance,
             &mut ps.stuck_speed_multiplier,
             &mut ps.intersected_with_nether_portal,
             &mut ps.touched_water_while_moving,
         );
-        if ps.touched_water_while_moving {
+        if ps.touched_water_while_moving || ps.was_touching_water {
             ps.fall_distance = 0.0;
-        } else if ps.was_touching_lava {
+        } else if ps.was_touching_lava && ps.client_version >= JavaMinecraftVersion::V_26_4 {
             ps.fall_distance *= 0.5;
         }
         if ps.stuck_speed_multiplier.x < 0.9 {

@@ -391,6 +391,8 @@ impl SetbackTeleportUtil {
         tx_sent: i32,
         is_flying: bool,
         in_vehicle: bool,
+        wearing_leather_boots: bool,
+        client_version: pumpkin_util::version::JavaMinecraftVersion,
         pose_width: f32,
         pose_height: f32,
         gravity: f64,
@@ -420,7 +422,8 @@ impl SetbackTeleportUtil {
         let mut target_vel = good.vector;
         if simulate_next_tick {
             let bb = Aabb::from_pos_size(target_pos.x, target_pos.y, target_pos.z, pose_width, pose_height);
-            let (moved, _) = Collisions::collide(
+            let mut dummy_step = false;
+            let (moved, _) = Collisions::collide_ex(
                 world,
                 bb,
                 target_pos,
@@ -431,10 +434,13 @@ impl SetbackTeleportUtil {
                 false,
                 false,
                 false,
-                false,
+                wearing_leather_boots,
                 0.0,
                 in_vehicle,
                 true,
+                client_version,
+                &mut dummy_step,
+                |_, _, _| false,
             );
             target_pos += moved;
             if moved.x != target_vel.x {
@@ -474,7 +480,7 @@ impl SetbackTeleportUtil {
                 id
             }
         };
-        let on_ground = !Collisions::is_empty(
+        let on_ground = !Collisions::is_empty_versioned(
             world,
             Aabb::from_pos_size(target_pos.x, target_pos.y, target_pos.z, pose_width, 0.0)
                 .expand_min(0.0, -1.0E-7, 0.0),
@@ -482,9 +488,10 @@ impl SetbackTeleportUtil {
             target_pos.y,
             target_pos.z,
             false,
-            false,
+            wearing_leather_boots,
             0.0,
             in_vehicle,
+            client_version,
         );
         self.add_sent_teleport(
             target_pos,
