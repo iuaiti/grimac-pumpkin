@@ -2239,7 +2239,7 @@ fn legit_run_then_stand_still_repeatedly_zero_false_flags() {
                 } else if idle == 7 {
                     let rot_pkt = SPlayerRotation {
                         yaw: 0.0,
-                        pitch: 5.0,
+                        pitch: 5.0 + (cycle as f32) * 3.0,
                         ground: true,
                         horizontal_collision: false,
                     };
@@ -2309,7 +2309,6 @@ fn legit_run_then_stand_still_repeatedly_zero_false_flags() {
             let _ = h.send_tick_end();
             vz *= ground_fric;
         }
-        vz = 0.0;
 
         // Rotate mouse while standing still (`MOVE_PLAYER_ROT`), then immediately sprint-jump!
         if let Some(gp) = h.rt.players.get_mut(&h.uuid) {

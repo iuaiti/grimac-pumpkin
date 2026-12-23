@@ -1308,7 +1308,7 @@ fn run_flying(
 
 fn run_prediction(
     gp: &mut GrimPlayer,
-    effects: &mut Vec<SideEffect>,
+    _effects: &mut Vec<SideEffect>,
     cfg: &crate::config::GrimConfig,
     flag_cfg: &FlagConfig,
     pu: &mut PositionUpdate,
