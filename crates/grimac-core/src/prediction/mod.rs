@@ -1471,7 +1471,7 @@ impl PlayerBaseTick {
             attr.modifiers.push(crate::entities::AttributeModifier {
                 id: "powder_snow".to_owned(),
                 amount: reduction,
-                op: crate::entities::ModifierOp::AddValue,
+                op: crate::entities::ModifierOp::Addition,
             });
         }
         attr.recalculate();

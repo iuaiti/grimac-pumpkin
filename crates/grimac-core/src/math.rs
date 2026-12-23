@@ -489,10 +489,12 @@ impl TrigHandler {
     #[must_use]
     pub fn sin(&self, angle: f32) -> f32 {
         if self.is_vanilla_math {
-            if self.client_version <= JavaMinecraftVersion::V_1_21_10 {
-                Self::vanilla_sin_legacy(angle)
-            } else {
+            if self.client_version >= JavaMinecraftVersion::V_26_4 {
                 Self::vanilla_sin_26_4(f64::from(angle))
+            } else if self.client_version >= JavaMinecraftVersion::V_1_21_11 {
+                Self::vanilla_sin_1_21_11(f64::from(angle))
+            } else {
+                Self::vanilla_sin_legacy(angle)
             }
         } else {
             OPTIFINE_SIN[((angle * 651.8986_f32) as i32 as usize) & 4095]
@@ -502,10 +504,12 @@ impl TrigHandler {
     #[must_use]
     pub fn cos(&self, angle: f32) -> f32 {
         if self.is_vanilla_math {
-            if self.client_version <= JavaMinecraftVersion::V_1_21_10 {
-                Self::vanilla_cos_legacy(angle)
-            } else {
+            if self.client_version >= JavaMinecraftVersion::V_26_4 {
                 Self::vanilla_cos_26_4(f64::from(angle))
+            } else if self.client_version >= JavaMinecraftVersion::V_1_21_11 {
+                Self::vanilla_cos_1_21_11(f64::from(angle))
+            } else {
+                Self::vanilla_cos_legacy(angle)
             }
         } else {
             OPTIFINE_SIN[((angle * 651.8986_f32 + 1024.0_f32) as i32 as usize) & 4095]
@@ -520,6 +524,20 @@ impl TrigHandler {
     #[must_use]
     pub fn vanilla_cos_legacy(angle: f32) -> f32 {
         LEGACY_SIN[((angle * 10_430.378_f32 + 16_384.0_f32) as i32 as usize) & 65_535]
+    }
+
+    /// Mirrors `V1_21_11VanillaMath.sin` (1.21.11 ..= 26.3).
+    #[must_use]
+    pub fn vanilla_sin_1_21_11(v: f64) -> f32 {
+        let idx = ((v * TRIG_SCALE_MODERN) as i64 & 65_535) as usize;
+        V26_4_SIN[idx]
+    }
+
+    /// Mirrors `V1_21_11VanillaMath.cos` (1.21.11 ..= 26.3).
+    #[must_use]
+    pub fn vanilla_cos_1_21_11(v: f64) -> f32 {
+        let idx = ((v * TRIG_SCALE_MODERN + 16_384.0) as i64 & 65_535) as usize;
+        V26_4_SIN[idx]
     }
 
     #[must_use]
@@ -561,13 +579,18 @@ impl TrigHandler {
                 let z = (f64::from(-sin) * true_move.x + f64::from(cos) * true_move.z) / denom / 0.1;
                 x.abs().min(z.abs()).min((x.abs() - z.abs()).abs())
             };
-            let (vs, vc) = if self.client_version <= JavaMinecraftVersion::V_1_21_10 {
-                (Self::vanilla_sin_legacy(rad), Self::vanilla_cos_legacy(rad))
-            } else {
+            let (vs, vc) = if self.client_version >= JavaMinecraftVersion::V_26_4 {
                 (
                     Self::vanilla_sin_26_4(f64::from(rad)),
                     Self::vanilla_cos_26_4(f64::from(rad)),
                 )
+            } else if self.client_version >= JavaMinecraftVersion::V_1_21_11 {
+                (
+                    Self::vanilla_sin_1_21_11(f64::from(rad)),
+                    Self::vanilla_cos_1_21_11(f64::from(rad)),
+                )
+            } else {
+                (Self::vanilla_sin_legacy(rad), Self::vanilla_cos_legacy(rad))
             };
             let v_err = eval(vs, vc);
             let f_err = eval(

@@ -845,7 +845,7 @@ impl CompensatedWorld {
         self.start_predicting();
         let _ = self.update_block(x, y, z, toggled, player_pos);
         if is_door {
-            let other_y = match block.get_property(sid, PropertyKey::DoubleBlockHalf) {
+            let other_y = match block.get_property(sid, PropertyKey::Half) {
                 Some(Property::DoubleBlockHalf(DoubleBlockHalf::Upper)) => y - 1,
                 _ => y + 1,
             };
@@ -920,10 +920,10 @@ impl CompensatedWorld {
             self.active_pistons.push(PistonData {
                 direction: push_dir,
                 boxes,
-                is_pushing: action_id == 0,
+                is_push: action_id == 0,
                 has_slime_block: has_slime,
                 has_honey_block: false,
-                ticks_processed: 0,
+                ticks_alive: 0,
                 last_transaction_sent: tx_sent,
             });
         } else if block.name.ends_with("shulker_box") && action_id == 1 {
@@ -933,7 +933,7 @@ impl CompensatedWorld {
                     entity_id: None,
                     last_transaction_sent: tx_sent,
                     is_closing: false,
-                    ticks_of_opening: 0,
+                    ticks_opening_closing: 0,
                 });
             } else {
                 for s in &mut self.open_shulker_boxes {

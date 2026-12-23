@@ -378,7 +378,7 @@ pub fn predict_placement(
             let existing_at_clicked = existing_clicked.id.to_block().id == block.id;
             let existing_at_target = world.get_block(tx, ty, tz).id == block.id;
             if existing_at_clicked {
-                let clicked_type = existing_clicked.id.to_block().get_property(existing_clicked.id, PropertyKey::SlabType);
+                let clicked_type = existing_clicked.id.to_block().get_property(existing_clicked.id, PropertyKey::Type);
                 let merge = matches!(
                     (clicked_type, face),
                     (Some(Property::SlabType(SlabType::Bottom)), BlockDirection::Up)
