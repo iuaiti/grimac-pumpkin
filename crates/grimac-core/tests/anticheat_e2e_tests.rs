@@ -4621,7 +4621,10 @@ fn m47_happy_ghast_mount_fly_and_dismount() {
         let mut vy = 0.0_f64;
         let mut vz = 0.0_f64;
         let drag = f64::from(0.91_f32);
-        let eff_speed = f64::from(0.05_f32);
+        // Exact vanilla `HappyGhast.travelInAir` (`MovementTickerHappyGhast.java:18-45`):
+        // speed = flying_speed * 5 / 3, input multiplier = 3.9 * flying_speed.
+        let eff_speed = f64::from(0.05_f32 * 5.0_f32 / 3.0_f32);
+        let input_mult = f64::from(3.9_f32) * 0.05_f64;
 
         // Phase A: Hover 4 ticks (zero gravity!)
         for _ in 0..4 {
@@ -4648,8 +4651,8 @@ fn m47_happy_ghast_mount_fly_and_dismount() {
             reset_timer(&mut h);
             let (_, fx_r) = send_player_rot(&mut h, 0.0, 0.0, false);
             all_fx.extend(fx_r);
-            // Input vector: forward = 1.0, up = 0.0, sideways = 0.0; yaw = 0 => +Z
-            vz += eff_speed;
+            // Input vector: (0, 0, 1.0 * 3.9 * 0.05), yaw = 0 => +Z
+            vz += input_mult * eff_speed;
             gx += vx;
             gy += vy;
             gz += vz;
@@ -4662,18 +4665,25 @@ fn m47_happy_ghast_mount_fly_and_dismount() {
         }
 
         // Phase C: Ascend with pitch=-30 deg + W + Space for 6 ticks
+        // Note: `last_jumping` reflects previous tick's `known_input.jump`, so tick 0 has `last_jumping=false`
+        // and ticks 1..6 have `last_jumping=true` (`up += 0.5`).
         send_full_input(&mut h, true, false, false, false, true, false, false);
-        for _ in 0..6 {
+        for tick in 0..6_usize {
             reset_timer(&mut h);
             let pitch = -30.0_f32;
             let (_, fx_r) = send_player_rot(&mut h, 0.0, pitch, false);
             all_fx.extend(fx_r);
             let x_rot = pitch * 2.0_f32;
             let fwd = f64::from((x_rot * (std::f32::consts::PI / 180.0)).cos());
-            let up = f64::from(-(x_rot * (std::f32::consts::PI / 180.0)).sin()) + 0.5_f64;
-            let len = (fwd * fwd + up * up).sqrt();
-            let nfwd = if len > 1.0 { fwd / len } else { fwd };
-            let nup = if len > 1.0 { up / len } else { up };
+            let mut up = f64::from(-(x_rot * (std::f32::consts::PI / 180.0)).sin());
+            if tick >= 1 {
+                up += 0.5_f64;
+            }
+            let raw_fwd = fwd * input_mult;
+            let raw_up = up * input_mult;
+            let len = (raw_fwd * raw_fwd + raw_up * raw_up).sqrt();
+            let nfwd = if len > 1.0 { raw_fwd / len } else { raw_fwd };
+            let nup = if len > 1.0 { raw_up / len } else { raw_up };
             vy += nup * eff_speed;
             vz += nfwd * eff_speed;
             gx += vx;
@@ -4733,7 +4743,8 @@ fn m48_partial_collision_sneak_descend() {
         ("oak_slab", bottom_slab, 64.5),
         ("red_bed", Block::RED_BED.default_state.id, 64.5625),
         ("white_carpet", Block::WHITE_CARPET.default_state.id, 64.0625),
-        ("snow_4", snow_4, 64.5),
+        // Vanilla Snow(layers=4) collision height is `(layers - 1) * 2/16 = 0.375` (top layer is soft!).
+        ("snow_4", snow_4, 64.375),
         ("soul_sand", Block::SOUL_SAND.default_state.id, 64.875),
         ("hanging_scaffolding", hanging_scaff, 64.125),
     ];
@@ -4892,6 +4903,17 @@ fn m49_lava_movement_depth_1_to_3() {
                         &enc(&hurt_vel, V2641),
                     );
                     h.ack_all_pings();
+                    let q = grimac_core::checks::velocity::round_trip_lp_vector(Vec3d::new(0.0, vy, vz));
+                    vy = q.y;
+                    vz = q.z;
+                }
+
+                // Vanilla `LivingEntity.aiStep` zeroes tiny velocity components (`< 0.003`) BEFORE fluid inputs!
+                if vy.abs() < 0.003 {
+                    vy = 0.0;
+                }
+                if vz.abs() < 0.003 {
+                    vz = 0.0;
                 }
 
                 // Vanilla lava physics:
@@ -5012,26 +5034,19 @@ fn m50_pointed_dripstone_land_jump_and_exit() {
     send_block_update(&mut h, 8, 64, 8, outcome.primary_state);
     h.ack_all_pings();
 
-    // Read exact offset collision box center for (8, 64, 8)
-    let mut boxes = Vec::new();
-    let _ = grimac_core::collisions::Collisions::get_collision_boxes_versioned(
-        &h.rt.players[&h.uuid].world,
-        grimac_core::math::Aabb::new(8.0, 64.0, 8.0, 9.0, 65.0, 9.0),
-        8.5,
-        65.0,
-        8.5,
-        false,
-        false,
-        0.0,
-        false,
-        V2641,
-        false,
-        &mut boxes,
-    );
-    assert!(!boxes.is_empty(), "Pointed dripstone must have non-empty collision box");
-    let top_y = boxes.iter().map(|b| b.max_y).fold(64.0_f64, f64::max);
-    let cx = (boxes[0].min_x + boxes[0].max_x) * 0.5;
-    let cz = (boxes[0].min_z + boxes[0].max_z) * 0.5;
+    // Read exact offset collision box directly for the pointed dripstone at (8, 64, 8)
+    let drip_pos = BlockPos::new(8, 64, 8);
+    let drip_boxes: Vec<grimac_core::math::Aabb> = outcome
+        .primary_state
+        .to_state()
+        .get_block_collision_shapes_at(&drip_pos)
+        .map(|s| grimac_core::math::Aabb::from_pumpkin(s).offset(8.0, 64.0, 8.0))
+        .collect();
+    assert!(!drip_boxes.is_empty(), "Pointed dripstone must have non-empty collision box");
+    let top_y = drip_boxes.iter().map(|b| b.max_y).fold(64.0_f64, f64::max);
+    let cx = f64::midpoint(drip_boxes[0].min_x, drip_boxes[0].max_x);
+    let cz = f64::midpoint(drip_boxes[0].min_z, drip_boxes[0].max_z);
+    let drip_max_z = drip_boxes[0].max_z;
 
     let tp = CPlayerPosition::new(
         VarInt(140),
@@ -5067,7 +5082,7 @@ fn m50_pointed_dripstone_land_jump_and_exit() {
             vz += f64::from(0.02_f32) * f64::from(0.98_f32);
         }
         let next_y = y + vy;
-        let (ny, grounded) = if next_y <= 64.0 && z > boxes[0].max_z + 0.3 {
+        let (ny, grounded) = if next_y <= 64.0 && z > drip_max_z + 0.3 {
             vy = 0.0;
             (64.0, true)
         } else {
@@ -5079,7 +5094,7 @@ fn m50_pointed_dripstone_land_jump_and_exit() {
         let (_, fx) = h.send_pos_ground(cx, y, z, grounded);
         all_fx.extend(fx);
         let _ = h.send_tick_end();
-        vz *= if grounded {
+        vz *= if tick == 0 || grounded {
             f64::from(0.6_f32) * f64::from(0.91_f32)
         } else {
             f64::from(0.91_f32)
@@ -5270,13 +5285,13 @@ fn m52_falling_block_on_soul_sand() {
         // Walk 2 ticks BEFORE PONG returns (testing ping-before-schedule on BLOCK_UPDATE!)
         for _ in 0..2 {
             reset_timer(&mut h);
-            // Soul sand speed factor = 0.4 (`BlockProperties::block_speed_factor`)
+            // Vanilla `Entity.move`: apply input accel, move, THEN apply Soul Sand speed factor (0.4) & drag!
             vz += f64::from(0.1_f32) * f64::from(0.98_f32);
-            vz *= 0.4;
             z += vz;
             let (_, fx) = h.send_pos_ground(8.5, 63.875, z, true);
             all_fx.extend(fx);
             let _ = h.send_tick_end();
+            vz *= 0.4;
             vz *= soul_drag;
         }
         h.ack_all_pings();
@@ -5286,11 +5301,11 @@ fn m52_falling_block_on_soul_sand() {
         h.ack_all_pings();
         reset_timer(&mut h);
         vz += f64::from(0.1_f32) * f64::from(0.98_f32);
-        vz *= 0.4;
         z += vz;
         let (_, fx) = h.send_pos_ground(8.5, 63.875, z, true);
         all_fx.extend(fx);
         let _ = h.send_tick_end();
+        vz *= 0.4;
         vz *= soul_drag;
     }
 
@@ -5355,11 +5370,11 @@ fn m53_flowing_water_walk_upstream() {
             gp.setback.post_teleport_grace_ticks = 0;
         }
 
-        // Walk UPSTREAM (-Z) against +Z water current for 14 ticks (including jumping/wading)!
+        // Walk UPSTREAM (-Z) against +Z water current for 18 ticks!
         h.send_input(true, false, false);
         let mut z = 11.5_f64;
         let mut vz = 0.0_f64;
-        for _ in 0..14 {
+        for _ in 0..18 {
             reset_timer(&mut h);
             // Vanilla fluid push (+Z flow * 0.014) computed over player's AABB `[z-0.3, z+0.3]`
             let z0 = grimac_core::math::GrimMath::floor(z - 0.3 + 0.001);
