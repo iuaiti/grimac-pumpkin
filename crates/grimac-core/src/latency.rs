@@ -40,14 +40,28 @@ pub enum LatencyTask {
     LoadChunk(crate::world::ChunkColumn),
     MultiBlockUpdate(Vec<(i32, i32, i32, u16)>),
     SpawnEntity(crate::outbound::DecodedSpawnEntity),
-    MoveEntityDelta(crate::outbound::DecodedEntityMove),
+    MoveEntityDelta {
+        mv: crate::outbound::DecodedEntityMove,
+        confirm_tx: i32,
+    },
     RotateEntity {
         entity_id: i32,
         yaw: f32,
         pitch: f32,
     },
-    TeleportEntity(crate::outbound::DecodedEntityTeleport),
-    SyncEntityPos(crate::outbound::DecodedEntityPosSync),
+    TeleportEntity {
+        tp: crate::outbound::DecodedEntityTeleport,
+        confirm_tx: i32,
+    },
+    SyncEntityPos {
+        sync: crate::outbound::DecodedEntityPosSync,
+        confirm_tx: i32,
+    },
+    UpdateEntityMetadata {
+        entity_id: i32,
+        health: Option<f32>,
+        slime_size: Option<i32>,
+    },
     RemoveEntities(Vec<i32>),
     SetPassengers {
         vehicle_id: i32,

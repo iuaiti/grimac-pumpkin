@@ -113,7 +113,7 @@ pub struct DecodedInitBorder {
     pub speed_ticks: i64,
 }
 
-/// Subset of `SET_ENTITY_DATA` fields needed by GrimAC prediction.
+/// Subset of `SET_ENTITY_DATA` fields needed by GrimAC prediction & combat hitboxes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MetadataPatch {
     pub is_gliding: Option<bool>,
@@ -124,6 +124,7 @@ pub struct MetadataPatch {
     pub is_riptide: Option<bool>,
     pub active_use: Option<(bool, bool)>,
     pub health: Option<f32>,
+    pub slime_size: Option<i32>,
 }
 
 impl MetadataPatch {
@@ -137,6 +138,7 @@ impl MetadataPatch {
             || self.is_riptide.is_some()
             || self.active_use.is_some()
             || self.health.is_some()
+            || self.slime_size.is_some()
     }
 }
 
@@ -167,7 +169,7 @@ pub fn classify_entity_type(type_id: i32) -> (EntityKind, f32, f32) {
         "fishing_bobber" => EntityKind::FishingBobber,
         "ender_dragon" => EntityKind::EnderDragon,
         "firework_rocket" => EntityKind::FireworkRocket,
-        "slime" | "magma_cube" => EntityKind::SlimeLike,
+        "slime" | "magma_cube" | "sulfur_cube" => EntityKind::SlimeLike,
         "item" | "experience_orb" | "area_effect_cloud" | "marker" | "text_display"
         | "item_display" | "block_display" | "falling_block" | "tnt" | "lightning_bolt" => {
             EntityKind::UnHittable
@@ -965,6 +967,12 @@ pub fn decode_entity_metadata_flags_versioned(
     let entity_id = buf.get_var_int().ok()?.0;
     let mut patch = MetadataPatch::default();
     let has_legacy_compound_16 = wire_version <= JavaMinecraftVersion::V_1_21_7;
+    // Slime/MagmaCube `ID_SIZE` metadata index shifted from 16 (<= 26.1) to 18 (26.2+).
+    let slime_size_index: u8 = if wire_version >= JavaMinecraftVersion::V_26_2 {
+        18
+    } else {
+        16
+    };
 
     while !buf.is_empty() {
         let index = buf.get_u8().ok()?;
@@ -1002,6 +1010,8 @@ pub fn decode_entity_metadata_flags_versioned(
                 let val = buf.get_var_int().ok()?.0;
                 if index == 7 {
                     patch.frozen_ticks = Some(val);
+                } else if index == slime_size_index {
+                    patch.slime_size = Some(val);
                 }
             }
             t if t == MetaDataType::LONG.id => {

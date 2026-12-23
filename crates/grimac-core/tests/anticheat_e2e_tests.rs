@@ -2453,3 +2453,681 @@ fn legit_realtime_run_and_stand_still_timer_stability() {
         h.rt.datastore.recent_logs(1, 20).0
     );
 }
+
+/// Find the client-version entity type ID that maps to `host_entity_type_id` via `o2n` hops.
+fn client_entity_type_id(wire_ver: JavaMinecraftVersion, host_entity_type_id: i32) -> i32 {
+    if wire_ver >= JavaMinecraftVersion::V_26_4 {
+        return host_entity_type_id;
+    }
+    for raw in 0..256 {
+        if remap_entity_type_to_host(wire_ver, raw) == host_entity_type_id {
+            return raw;
+        }
+    }
+    host_entity_type_id
+}
+
+/// Encode a version-accurate `ADD_ENTITY` packet for `wire_ver` (`1.21.4`..=`26.4.1`).
+fn encode_add_entity_versioned(
+    entity_id: i32,
+    host_type_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    wire_ver: JavaMinecraftVersion,
+) -> Vec<u8> {
+    let type_id = client_entity_type_id(wire_ver, host_type_id);
+    let mut buf = Vec::new();
+    assert!(buf.write_var_int(&VarInt(entity_id)).is_ok());
+    assert!(buf.write_uuid(&Uuid::from_u128(entity_id as u128)).is_ok());
+    assert!(buf.write_var_int(&VarInt(type_id)).is_ok());
+    assert!(buf.write_f64_be(x).is_ok());
+    assert!(buf.write_f64_be(y).is_ok());
+    assert!(buf.write_f64_be(z).is_ok());
+    if wire_ver >= JavaMinecraftVersion::V_1_21_9 {
+        assert!(buf.write_u8(0).is_ok()); // LpVector3d zero
+        assert!(buf.write_u8(0).is_ok()); // pitch
+        assert!(buf.write_u8(0).is_ok()); // yaw
+        assert!(buf.write_u8(0).is_ok()); // head_yaw
+        assert!(buf.write_var_int(&VarInt(0)).is_ok()); // data
+    } else {
+        assert!(buf.write_u8(0).is_ok()); // pitch
+        assert!(buf.write_u8(0).is_ok()); // yaw
+        assert!(buf.write_u8(0).is_ok()); // head_yaw
+        assert!(buf.write_var_int(&VarInt(0)).is_ok()); // data
+        assert!(buf.write_i16_be(0).is_ok()); // vx
+        assert!(buf.write_i16_be(0).is_ok()); // vy
+        assert!(buf.write_i16_be(0).is_ok()); // vz
+    }
+    buf
+}
+
+/// Encode a version-accurate `MOVE_ENTITY_POS` packet for `wire_ver` (`1.21.4`..=`26.4.1`).
+fn encode_move_entity_pos_versioned(
+    entity_id: i32,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    on_ground: bool,
+    wire_ver: JavaMinecraftVersion,
+) -> Vec<u8> {
+    let qx = (dx * 4096.0).round() as i16;
+    let qy = (dy * 4096.0).round() as i16;
+    let qz = (dz * 4096.0).round() as i16;
+    let mut buf = Vec::new();
+    assert!(buf.write_var_int(&VarInt(entity_id)).is_ok());
+    if wire_ver >= JavaMinecraftVersion::V_26_3 {
+        // props: on_ground bit (1) | (steps=0 << 1) -> direct linear delta
+        assert!(buf.write_var_int(&VarInt(i32::from(on_ground))).is_ok());
+        assert!(buf.write_i16_be(qx).is_ok());
+        assert!(buf.write_i16_be(qy).is_ok());
+        assert!(buf.write_i16_be(qz).is_ok());
+    } else {
+        assert!(buf.write_i16_be(qx).is_ok());
+        assert!(buf.write_i16_be(qy).is_ok());
+        assert!(buf.write_i16_be(qz).is_ok());
+        assert!(buf.write_bool(on_ground).is_ok());
+    }
+    buf
+}
+
+/// Encode `SET_ENTITY_DATA` with `health` (index 9, FLOAT) and/or Slime `size` (index 18 on 26.2+, 16 on <=26.1, INT).
+fn encode_mob_metadata_versioned(
+    entity_id: i32,
+    health: Option<f32>,
+    slime_size: Option<i32>,
+    wire_ver: JavaMinecraftVersion,
+) -> Vec<u8> {
+    use pumpkin_data::meta_data_type::MetaDataType;
+    let mut buf = Vec::new();
+    assert!(buf.write_var_int(&VarInt(entity_id)).is_ok());
+    if let Some(hp) = health {
+        assert!(buf.write_u8(9).is_ok());
+        assert!(buf.write_var_int(&VarInt(MetaDataType::FLOAT.id)).is_ok());
+        assert!(buf.write_f32_be(hp).is_ok());
+    }
+    if let Some(sz) = slime_size {
+        let size_idx = if wire_ver >= JavaMinecraftVersion::V_26_2 { 18 } else { 16 };
+        assert!(buf.write_u8(size_idx).is_ok());
+        assert!(buf.write_var_int(&VarInt(MetaDataType::INT.id)).is_ok());
+        assert!(buf.write_var_int(&VarInt(sz)).is_ok());
+    }
+    assert!(buf.write_u8(0xFF).is_ok());
+    buf
+}
+
+/// Send a version-accurate attack (`SAttack` on 26.1+, `SInteract(1)` on <=1.21.11) + mainhand `SWING`/`PUNCH`.
+fn send_attack_and_swing(h: &mut SessionHarness, target_id: i32) -> (bool, Vec<SideEffect>) {
+    let in_ver = h.inbound_wire_version();
+    let (c1, mut fx) = if in_ver >= JavaMinecraftVersion::V_26_1 {
+        let atk = SAttack {
+            entity_id: VarInt(target_id),
+        };
+        h.send_inbound_raw(serverbound::play::ATTACK.0, &enc(&atk, in_ver))
+    } else {
+        let atk = SInteract {
+            entity_id: VarInt(target_id),
+            r#type: VarInt(1),
+            target_position: None,
+            hand: None,
+            sneaking: false,
+        };
+        h.send_inbound_raw(serverbound::play::INTERACT.0, &enc(&atk, in_ver))
+    };
+    let swing = SSwingArm { hand: VarInt(0) };
+    let (c2, fx2) = h.send_inbound_raw(serverbound::play::SWING.0, &enc(&swing, in_ver));
+    fx.extend(fx2);
+    (c1 || c2, fx)
+}
+
+// ============================================================================
+// TEST 15: LEGIT Jump-Crit & Sprint-Jump Attacking Mobs (Zombie, Knocked-Back
+//          Moving Mob at High Ping, Large Slime size=4, Dying Mob health=0,
+//          and Stationary/Apex Hit + Standalone CLIENT_TICK_END) = 0 false flags!
+// ============================================================================
+#[test]
+fn legit_jump_attack_mobs_zero_false_flags() {
+    for (ver, order) in [
+        (V2641, ViaOrder::Native),
+        (V12111, ViaOrder::GrimBeforeVia),
+        (V12111, ViaOrder::ViaBeforeGrim),
+        (V1214, ViaOrder::GrimBeforeVia),
+    ] {
+        let mut h = SessionHarness::new(
+            &format!("legit_jump_atk_{ver:?}_{order:?}"),
+            "JumpCritBot",
+            ver,
+            order,
+            true,
+            None,
+            |_| {},
+        );
+        let out_ver = h.outbound_wire_version();
+        let in_ver = h.inbound_wire_version();
+        for cz in 1..=2 {
+            let chunk = encode_flat_chunk_packet(0, cz, None, out_ver);
+            h.send_outbound(clientbound::play::LEVEL_CHUNK_WITH_LIGHT.0, &chunk);
+        }
+        h.ack_all_pings();
+
+        let x = 8.5_f64;
+        let mut y = 64.0_f64;
+        let mut z = 8.5_f64;
+        let mut vz = 0.0_f64;
+        let ground_fric = 0.6_f32 as f64 * 0.91_f32 as f64;
+        let air_fric = 0.91_f32 as f64;
+        let mut all_fx = Vec::new();
+
+        // --- Scenario A: Legit forward jump-crit on a Zombie (NOT sprinting, NO client slow!) ---
+        let zombie_id = 301;
+        let zombie_z = 11.4_f64;
+        h.send_outbound(
+            clientbound::play::ADD_ENTITY.0,
+            &encode_add_entity_versioned(
+                zombie_id,
+                i32::from(EntityType::ZOMBIE.id),
+                8.5,
+                64.0,
+                zombie_z,
+                out_ver,
+            ),
+        );
+        h.ack_all_pings();
+
+        // Walk forward 2 ticks on ground
+        h.send_input(true, false, false);
+        for _ in 0..2 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            vz += 0.1_f64 * (0.98_f32 as f64);
+            z += vz;
+            let (_, fx) = h.send_pos_ground(x, y, z, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= ground_fric;
+        }
+
+        // Jump up and hit the Zombie while falling (classic Minecraft jump-crit!)
+        h.send_input(true, true, false);
+        let mut vy = 0.42_f32 as f64;
+        let mut did_crit = false;
+        for tick in 0..14 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            if tick == 0 {
+                vz += 0.1_f64 * (0.98_f32 as f64);
+            } else {
+                vz += (0.02_f32 as f64) * (0.98_f32 as f64);
+            }
+            let prev_y = y;
+            let prev_z = z;
+            z += vz;
+            let next_y = y + vy;
+            let landed = next_y <= 64.0;
+            y = if landed { 64.0 } else { next_y };
+
+            // Tick 6: player is falling (vy < 0) and ~1.6 blocks from Zombie -> jump-crit hit!
+            let pitch = if tick == 6 && !did_crit {
+                did_crit = true;
+                let eye_y = prev_y + (1.62_f32 as f64);
+                let aim_pitch = (eye_y - 65.1).atan2(zombie_z - prev_z).to_degrees() as f32;
+                let (c, fx_atk) = send_attack_and_swing(&mut h, zombie_id);
+                assert!(!c, "Legit jump-crit attack must not be cancelled on {ver:?} ({order:?})");
+                all_fx.extend(fx_atk);
+                aim_pitch
+            } else {
+                5.0 + (tick as f32) * 0.5
+            };
+
+            let (_, fx) = h.send_pos_rot(x, y, z, 0.0, pitch, landed);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+
+            if tick == 0 {
+                h.send_input(true, false, false);
+                vz *= ground_fric;
+            } else {
+                vz *= air_fric;
+            }
+            if landed {
+                break;
+            }
+            vy = (vy - 0.08_f64) * (0.98_f32 as f64);
+            if vy.abs() < 0.003 {
+                vy = 0.0;
+            }
+        }
+        assert!(did_crit);
+        // Stop cleanly
+        h.send_input(false, false, false);
+        while vz.abs() >= 0.003 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            z += vz;
+            let (_, fx) = h.send_pos_ground(x, y, z, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= ground_fric;
+        }
+        vz = 0.0;
+
+        // --- Scenario B: Sprint-jump hit on Zombie + delayed-RTT sideways knockback ---
+        let zombie2_id = 304;
+        let zombie2_z = z + 2.4;
+        h.send_outbound(
+            clientbound::play::ADD_ENTITY.0,
+            &encode_add_entity_versioned(
+                zombie2_id,
+                i32::from(EntityType::ZOMBIE.id),
+                x,
+                64.0,
+                zombie2_z,
+                out_ver,
+            ),
+        );
+        h.ack_all_pings();
+
+        // Sprint-jump toward Zombie 304
+        h.set_sprinting(true);
+        h.send_input(true, true, true);
+        let mut vy2 = 0.42_f32 as f64;
+        vz = (0.2_f32 as f64) + (0.13_f32 as f64) * (0.98_f32 as f64);
+        let mut knocked_back = false;
+        let mut hit_delayed_old_pos = false;
+        for tick in 0..14 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            if tick > 0 {
+                vz += (0.025_999_999_f32 as f64) * (0.98_f32 as f64);
+            }
+            let prev_y = y;
+            let prev_z = z;
+            z += vz;
+            let next_y = y + vy2;
+            let landed = next_y <= 64.0;
+            y = if landed { 64.0 } else { next_y };
+
+            let mut pitch = 10.0 + (tick as f32) * 0.5;
+            if tick == 1 && !knocked_back {
+                knocked_back = true;
+                // Sprint-hit Zombie in mid-air (vanilla client does NOT slow down on living mobs!)
+                let eye_y = prev_y + (1.62_f32 as f64);
+                pitch = (eye_y - 65.0).atan2(zombie2_z - prev_z).to_degrees() as f32;
+                let (c, fx_atk) = send_attack_and_swing(&mut h, zombie2_id);
+                assert!(!c, "Legit sprint-jump hit on Zombie must not be cancelled");
+                all_fx.extend(fx_atk);
+                // Server knocks Zombie sideways by dx = +1.2 (disjoint X box!) WITHOUT client ACKing ping yet!
+                h.send_outbound(
+                    clientbound::play::MOVE_ENTITY_POS.0,
+                    &encode_move_entity_pos_versioned(zombie2_id, 1.2, 0.0, 0.0, true, out_ver),
+                );
+                assert!(
+                    !h.pending_pings.is_empty(),
+                    "MOVE_ENTITY_POS must emit a post-move confirmation ping when caught up"
+                );
+            } else if tick == 5 && !hit_delayed_old_pos {
+                hit_delayed_old_pos = true;
+                // 4 ticks later (200ms RTT, ping STILL un-ACKed!), client still sees Zombie at old X=8.5
+                // and attacks straight ahead (yaw=0 -> ray at X=8.5, completely outside new X=[9.4..10.0])!
+                let eye_y = prev_y + (1.62_f32 as f64);
+                pitch = (eye_y - 65.0).atan2((zombie2_z - prev_z).max(0.5)).to_degrees() as f32;
+                let (c, fx_atk) = send_attack_and_swing(&mut h, zombie2_id);
+                assert!(!c, "Delayed-RTT hit at pre-knockback mob pos must not be cancelled");
+                all_fx.extend(fx_atk);
+            }
+
+            let (_, fx) = h.send_pos_rot(x, y, z, 0.0, pitch, landed);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+
+            if tick == 0 {
+                h.send_input(true, false, true);
+                vz *= ground_fric;
+            } else {
+                vz *= air_fric;
+            }
+            if landed {
+                break;
+            }
+            vy2 = (vy2 - 0.08_f64) * (0.98_f32 as f64);
+            if vy2.abs() < 0.003 {
+                vy2 = 0.0;
+            }
+        }
+        assert!(knocked_back && hit_delayed_old_pos);
+        h.ack_all_pings();
+        h.set_sprinting(false);
+        h.send_input(false, false, false);
+        while vz.abs() >= 0.003 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            z += vz;
+            let (_, fx) = h.send_pos_ground(x, y, z, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= ground_fric;
+        }
+        vz = 0.0;
+
+        // --- Scenario C: Large Slime (size = 4, hitbox 2.08 x 2.08) hit on outer edge ---
+        let slime_id = 302;
+        let slime_z = z + 2.2;
+        h.send_outbound(
+            clientbound::play::ADD_ENTITY.0,
+            &encode_add_entity_versioned(
+                slime_id,
+                i32::from(EntityType::SLIME.id),
+                x + 0.9, // center at +0.9X -> default size=1 box [x+0.64..x+1.16] misses ray at X=x!
+                64.0,
+                slime_z,
+                out_ver,
+            ),
+        );
+        h.send_outbound(
+            clientbound::play::SET_ENTITY_DATA.0,
+            &encode_mob_metadata_versioned(slime_id, None, Some(4), out_ver),
+        );
+        h.ack_all_pings();
+        // Verify size=4 scaled hitbox encompasses X=x (width=2.08 => [x-0.14..x+1.94])
+        {
+            let gp = h.rt.players.get(&h.uuid);
+            let slime = gp.and_then(|p| p.entities.entity_map.get(&slime_id));
+            assert!(
+                slime.is_some_and(|e| e.size == 4 && e.possible_collision_boxes().min_x < x),
+                "Slime size=4 metadata must scale hitbox on {ver:?} ({order:?})"
+            );
+        }
+        // Jump straight up and hit the edge of the large Slime at yaw=0
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.checks.timer.reset_for_teleport();
+        }
+        h.send_input(false, true, false);
+        let (c_slime, fx_slime_atk) = send_attack_and_swing(&mut h, slime_id);
+        assert!(!c_slime, "Large Slime edge hit must not be cancelled");
+        all_fx.extend(fx_slime_atk);
+        let mut vy3 = 0.42_f32 as f64;
+        for tick in 0..14 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            let next_y = y + vy3;
+            let landed = next_y <= 64.0;
+            y = if landed { 64.0 } else { next_y };
+            let (_, fx) = h.send_pos_rot(x, y, z, 0.0, 20.0 + (tick as f32) * 0.3, landed);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            if tick == 0 {
+                h.send_input(false, false, false);
+            }
+            if landed {
+                break;
+            }
+            vy3 = (vy3 - 0.08_f64) * (0.98_f32 as f64);
+            if vy3.abs() < 0.003 {
+                vy3 = 0.0;
+            }
+        }
+
+        // --- Scenario D: Dying Zombie (SET_ENTITY_DATA health=0.0) never flags Hitboxes/Reach ---
+        h.send_outbound(
+            clientbound::play::SET_ENTITY_DATA.0,
+            &encode_mob_metadata_versioned(zombie_id, Some(0.0), None, out_ver),
+        );
+        h.ack_all_pings();
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.checks.timer.reset_for_teleport();
+        }
+        let (_, fx_dead) = send_attack_and_swing(&mut h, zombie_id);
+        all_fx.extend(fx_dead);
+        let rot_away = SPlayerRotation {
+            yaw: 180.0,
+            pitch: 0.0,
+            ground: true,
+            horizontal_collision: false,
+        };
+        let (_, fx_rot1) =
+            h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&rot_away, in_ver));
+        all_fx.extend(fx_rot1);
+        let _ = h.send_tick_end();
+
+        // --- Scenario E: Stationary/apex attack drained on standalone CLIENT_TICK_END before turning away ---
+        let zombie3_id = 303;
+        h.send_outbound(
+            clientbound::play::ADD_ENTITY.0,
+            &encode_add_entity_versioned(
+                zombie3_id,
+                i32::from(EntityType::ZOMBIE.id),
+                x,
+                64.0,
+                z + 1.8,
+                out_ver,
+            ),
+        );
+        h.ack_all_pings();
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.checks.timer.reset_for_teleport();
+        }
+        // Face Zombie 303 directly
+        let rot_face = SPlayerRotation {
+            yaw: 0.0,
+            pitch: 15.0,
+            ground: true,
+            horizontal_collision: false,
+        };
+        let (_, fx_rot2) =
+            h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&rot_face, in_ver));
+        all_fx.extend(fx_rot2);
+        let _ = h.send_tick_end();
+        // Attack + SWING + standalone CLIENT_TICK_END (NO MOVE_PLAYER_* on this tick!)
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.checks.timer.reset_for_teleport();
+        }
+        let (c_apex, fx_apex) = send_attack_and_swing(&mut h, zombie3_id);
+        assert!(!c_apex);
+        all_fx.extend(fx_apex);
+        let (_, fx_te) = h.send_tick_end();
+        all_fx.extend(fx_te);
+        // Next tick: turn 180 degrees away -> must NOT flag Hitboxes because attack was already checked!
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.checks.timer.reset_for_teleport();
+        }
+        let rot_back = SPlayerRotation {
+            yaw: 175.0,
+            pitch: -5.0,
+            ground: true,
+            horizontal_collision: false,
+        };
+        let (_, fx_rot3) =
+            h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&rot_back, in_ver));
+        all_fx.extend(fx_rot3);
+        let _ = h.send_tick_end();
+
+        assert_eq!(
+            h.rt.datastore.total_count(),
+            0,
+            "Legit jump-crit/sprint-jump/slime/dying/standalone-tick mob combat must have 0 flags on {ver:?} ({order:?}), logs={:?}, fx={all_fx:?}",
+            h.rt.datastore.recent_logs(1, 20).0
+        );
+        assert!(
+            !all_fx.iter().any(|e| matches!(
+                e,
+                SideEffect::BroadcastAlert { .. }
+                    | SideEffect::WarnPlayer { .. }
+                    | SideEffect::Kick { .. }
+                    | SideEffect::Ban { .. }
+                    | SideEffect::SendRawPacket { packet_id: 74, .. }
+            )),
+            "Legit jump-attack mob combat must never alert, setback, or punish on {ver:?} ({order:?}): {all_fx:?}"
+        );
+    }
+}
+
+// ============================================================================
+// TEST 16: CHEAT Jump-Reach (6.0 blocks mid-air) & PvP KeepSprint (sprint-hit
+//          Player with full cooldown without slowing 0.6x) MUST STILL FLAG!
+// ============================================================================
+#[test]
+fn cheat_jump_reach_and_keepsprint_still_flagged() {
+    // Part 1: Jumping 6.0-block Reach on a Zombie must still flag Reach
+    {
+        let mut h = SessionHarness::new(
+            "cheat_jump_reach",
+            "JumpReachHacker",
+            V2641,
+            ViaOrder::Native,
+            true,
+            None,
+            |_| {},
+        );
+        h.send_outbound(
+            clientbound::play::ADD_ENTITY.0,
+            &encode_add_entity_versioned(
+                400,
+                i32::from(EntityType::ZOMBIE.id),
+                8.5,
+                64.0,
+                14.5, // 6.0 blocks ahead
+                V2641,
+            ),
+        );
+        h.ack_all_pings();
+
+        let mut saw_reach = false;
+        let mut y = 64.0_f64;
+        let mut vy = 0.42_f32 as f64;
+        h.send_input(false, true, false);
+        for tick in 0..4 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            y += vy;
+            let (cancelled, fx1) = send_attack_and_swing(&mut h, 400);
+            let (_, fx2) = h.send_pos_rot(8.5, y, 8.5, 0.0, 5.0 + (tick as f32), false);
+            let _ = h.send_tick_end();
+            if cancelled
+                || fx1
+                    .iter()
+                    .chain(&fx2)
+                    .any(|e| matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Reach")))
+            {
+                saw_reach = true;
+            }
+            if tick == 0 {
+                h.send_input(false, false, false);
+            }
+            vy = (vy - 0.08_f64) * (0.98_f32 as f64);
+        }
+        assert!(
+            saw_reach,
+            "Mid-air 6.0-block Reach cheat must STILL be detected"
+        );
+    }
+
+    // Part 2: PvP KeepSprint cheat (sprint-hit a remote Player with full cooldown
+    // without applying 0.6x attack slowdown) must STILL trigger Simulation alert!
+    {
+        let mut h = SessionHarness::new(
+            "cheat_pvp_keepsprint",
+            "KeepSprintHacker",
+            V2641,
+            ViaOrder::Native,
+            true,
+            None,
+            |_| {},
+        );
+        let c01 = encode_flat_chunk_packet(0, 1, None, V2641);
+        h.send_outbound(clientbound::play::LEVEL_CHUNK_WITH_LIGHT.0, &c01);
+        h.send_outbound(
+            clientbound::play::ADD_ENTITY.0,
+            &encode_add_entity_versioned(
+                401,
+                i32::from(EntityType::PLAYER.id),
+                8.5,
+                64.0,
+                11.8,
+                V2641,
+            ),
+        );
+        h.ack_all_pings();
+
+        let x = 8.5_f64;
+        let y = 64.0_f64;
+        let mut z = 8.5_f64;
+        let mut vz = 0.0_f64;
+        let ground_fric = 0.6_f32 as f64 * 0.91_f32 as f64;
+        h.set_sprinting(true);
+        h.send_input(true, false, true);
+
+        // Build full sprint speed over 6 ticks (ensuring attack_cooldown_ticks >= 6 -> progress = 1.0 > 0.9)
+        for _ in 0..6 {
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            vz += (0.13_f32 as f64) * (0.98_f32 as f64);
+            z += vz;
+            let _ = h.send_pos_ground(x, y, z, true);
+            let _ = h.send_tick_end();
+            vz *= ground_fric;
+        }
+
+        // Perform 2 KeepSprint hits (6 ticks apart so attack cooldown refills > 0.9 each time),
+        // moving remote Player 401 ahead between hits and refusing to apply 0.6x attack slow!
+        let mut fx_all = Vec::new();
+        for hit_round in 0..2 {
+            if hit_round > 0 {
+                // Move target Player 401 forward so it stays ~2.0 blocks ahead without colliding
+                h.send_outbound(
+                    clientbound::play::MOVE_ENTITY_POS.0,
+                    &encode_move_entity_pos_versioned(401, 0.0, 0.0, 2.0, true, V2641),
+                );
+                h.ack_all_pings();
+                for _ in 0..6 {
+                    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                        gp.checks.timer.reset_for_teleport();
+                    }
+                    vz += (0.13_f32 as f64) * (0.98_f32 as f64);
+                    z += vz;
+                    let _ = h.send_pos_ground(x, y, z, true);
+                    let _ = h.send_tick_end();
+                    vz *= ground_fric;
+                }
+            }
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.checks.timer.reset_for_teleport();
+            }
+            let _ = send_attack_and_swing(&mut h, 401);
+            vz += (0.13_f32 as f64) * (0.98_f32 as f64); // KeepSprint: skips `vz *= 0.6`!
+            z += vz;
+            let (_, fx) = h.send_pos_rot(x, y, z, 0.0, 2.0 + (hit_round as f32), true);
+            fx_all.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= ground_fric;
+        }
+
+        let sim_vl = h
+            .rt
+            .players
+            .get(&h.uuid)
+            .map_or(0.0, |p| p.checks.prediction.simulation.violations);
+        let saw_sim = sim_vl > 0.0
+            && (fx_all.iter().any(|e| {
+                matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Simulation"))
+            }) || h
+                .rt
+                .datastore
+                .recent_logs(1, 10)
+                .0
+                .iter()
+                .any(|r| r.check == "Simulation"));
+        assert!(
+            saw_sim,
+            "PvP KeepSprint cheat (sprint-hitting Player without 0.6x slowdown) must STILL flag Simulation (sim_vl={sim_vl}); fx={fx_all:?}, logs={:?}",
+            h.rt.datastore.recent_logs(1, 10).0
+        );
+    }
+}

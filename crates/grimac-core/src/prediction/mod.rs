@@ -1352,6 +1352,7 @@ impl MovementCheckRunner {
         update: &mut PositionUpdate,
         disable_grim: bool,
         is_spectator: bool,
+        last_tx_received: i32,
         likely_kb: Option<&crate::data::VelocityData>,
         first_bread_kb: Option<&crate::data::VelocityData>,
         likely_exp: Option<&crate::data::VelocityData>,
@@ -1451,7 +1452,7 @@ impl MovementCheckRunner {
         ps.uncertainty.push_piston(px, py, pz);
         ps.uncertainty.slime_piston_bounces = bounces;
         let reliable = ps.is_ticking_reliably_for(3, true, in_vehicle);
-        entities.tick_interpolations(reliable);
+        entities.tick_interpolations(reliable, last_tx_received);
 
         // 5. Vehicle switch / dummy transition
         if vehicle_data.was_vehicle_switch || vehicle_data.last_dummy {

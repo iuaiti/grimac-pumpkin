@@ -231,6 +231,7 @@ pub struct SteppedInterpolation {
     pub target: Vec3d,
     pub prev_target: Vec3d,
     pub steps_remaining: i32,
+    pub pending_confirm_tx: i32,
     pub update_interval: i32,
     pub interpolation_ticks: i32,
     pub snap_distance_sq: f64,
@@ -251,6 +252,7 @@ impl SteppedInterpolation {
             target: pos,
             prev_target: pos,
             steps_remaining: 0,
+            pending_confirm_tx: i32::MIN,
             update_interval,
             interpolation_ticks,
             snap_distance_sq: Self::SNAP_DISTANCE_SQUARED,
@@ -262,6 +264,17 @@ impl SteppedInterpolation {
     }
 
     pub fn begin(&mut self, new_target: Vec3d, yaw: Option<f32>, pitch: Option<f32>, steps: i32) {
+        self.begin_with_confirm(new_target, yaw, pitch, steps, i32::MIN);
+    }
+
+    pub fn begin_with_confirm(
+        &mut self,
+        new_target: Vec3d,
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+        steps: i32,
+        confirm_tx: i32,
+    ) {
         if new_target.distance_sq(self.target) > self.snap_distance_sq {
             self.current = Aabb::new(
                 new_target.x,
@@ -274,11 +287,13 @@ impl SteppedInterpolation {
             self.prev_target = new_target;
             self.target = new_target;
             self.steps_remaining = 0;
+            self.pending_confirm_tx = i32::MIN;
         } else {
             self.prev_target = self.current.center();
             self.target = new_target;
             self.steps_remaining = steps.max(1);
-            // Expand bounding box to cover possible interpolation envelope.
+            // Expand bounding box to cover possible interpolation envelope across both
+            // old (pre-move) and new (post-move) client views until `confirm_tx` is ACKed.
             let target_box = Aabb::new(
                 new_target.x,
                 new_target.y,
@@ -288,6 +303,7 @@ impl SteppedInterpolation {
                 new_target.z,
             );
             self.current = self.current.encompass(target_box);
+            self.pending_confirm_tx = self.pending_confirm_tx.max(confirm_tx);
         }
         if let Some(y) = yaw {
             self.target_yaw = y;
@@ -298,7 +314,25 @@ impl SteppedInterpolation {
         }
     }
 
-    pub fn tick(&mut self, reliable: bool) {
+    pub fn tick(&mut self, reliable: bool, last_tx_received: i32) {
+        if last_tx_received < self.pending_confirm_tx {
+            // Client has not yet confirmed the post-move transaction; keep encompassing
+            // both the pre-move and post-move positions without burning interpolation steps.
+            let target_box = Aabb::new(
+                self.target.x,
+                self.target.y,
+                self.target.z,
+                self.target.x,
+                self.target.y,
+                self.target.z,
+            );
+            self.current = self.current.encompass(target_box);
+            if self.yaw_steps > 0 {
+                self.yaw += (self.target_yaw - self.yaw) / (self.yaw_steps as f32);
+                self.yaw_steps -= 1;
+            }
+            return;
+        }
         if self.steps_remaining > 0 {
             let t = 1.0 / f64::from(self.steps_remaining);
             let center = self.current.center();
@@ -341,6 +375,7 @@ impl SteppedInterpolation {
         self.target = box_.center();
         self.prev_target = self.target;
         self.steps_remaining = 0;
+        self.pending_confirm_tx = i32::MIN;
     }
 }
 
@@ -459,7 +494,12 @@ impl PacketEntity {
 
     #[must_use]
     pub fn possible_collision_boxes(&self) -> Aabb {
-        let scale = self.attributes.scale.get() as f32;
+        let size_mult = if self.kind == EntityKind::SlimeLike {
+            self.size.max(1) as f32
+        } else {
+            1.0_f32
+        };
+        let scale = (self.attributes.scale.get() as f32) * size_mult;
         let hw = (self.width * scale) as f64 / 2.0;
         let h = (self.height * scale) as f64;
         let loc = self.interpolation.current;
@@ -798,10 +838,10 @@ impl CompensatedEntities {
         }
     }
 
-    pub fn tick_interpolations(&mut self, reliable: bool) {
+    pub fn tick_interpolations(&mut self, reliable: bool, last_tx_received: i32) {
         self.entities_removed_this_tick.clear();
         for e in self.entity_map.values_mut() {
-            e.interpolation.tick(reliable);
+            e.interpolation.tick(reliable, last_tx_received);
         }
     }
 

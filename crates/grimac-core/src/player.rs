@@ -158,6 +158,9 @@ pub struct GrimPlayer {
     pub via_order: crate::protocol_compat::ViaOrder,
     pub pending_via_teleport_id: Option<i32>,
     pub outbound_packets_seen: u64,
+    /// Minimum tracked client ticks since the last swing, attack, or hotbar slot change
+    /// (`AttackCooldownHandler.minTicksSinceLastSwing`), used for attack-slow prediction.
+    pub attack_cooldown_ticks: i32,
     /// Deferred setback requested by `run_prediction` (`Some(force_resync)`), executed AFTER
     /// `flush_flags` so the newly sent setback teleport never causes `flush_flags` to drop the
     /// very flag that triggered it!
@@ -220,6 +223,7 @@ impl GrimPlayer {
             via_order: crate::protocol_compat::ViaOrder::Native,
             pending_via_teleport_id: None,
             outbound_packets_seen: 0,
+            attack_cooldown_ticks: 100,
             pending_sim_setback: None,
             flag_tracker: RollingVlTracker::default(),
             tx: TransactionTracker::new(),
@@ -249,6 +253,21 @@ impl GrimPlayer {
         self.experimental_checks = cfg.experimental_checks;
         self.spam_threshold = cfg.packet_spam_threshold;
         self.max_transaction_time_secs = cfg.max_transaction_time;
+    }
+
+    /// Vanilla `Player#getAttackStrengthScale(partial_tick)` computed from the tracked
+    /// minimum tick count since the last swing, attack, or hotbar slot change.
+    #[must_use]
+    pub fn attack_cooldown_min_progress(&self, partial_tick: f32) -> f32 {
+        let attack_speed = self.entities.self_entity.attributes.attack_speed.get();
+        if attack_speed <= 0.0 {
+            return 1.0;
+        }
+        let period = (1.0_f64 / attack_speed * 20.0_f64) as f32;
+        if period <= 0.0 {
+            return 1.0;
+        }
+        ((self.attack_cooldown_ticks as f32 + partial_tick) / period).clamp(0.0, 1.0)
     }
 
     /// Detect real network freeze bursts (`>= lag_spike_gap_ms` with NEITHER movement NOR
@@ -417,7 +436,7 @@ impl GrimPlayer {
                     }
                 }
             }
-            LatencyTask::MoveEntityDelta(mv) => {
+            LatencyTask::MoveEntityDelta { mv, confirm_tx } => {
                 if let Some(tracker) = self.entities.server_positions.get_mut(&mv.entity_id) {
                     tracker.pos = tracker.pos.add_xyz(mv.dx, mv.dy, mv.dz);
                     if let Some(y) = mv.yaw {
@@ -429,7 +448,8 @@ impl GrimPlayer {
                     let new_pos = tracker.pos;
                     if let Some(ent) = self.entities.entity_map.get_mut(&mv.entity_id) {
                         let steps = ent.interpolation.interpolation_ticks.max(mv.steps.max(1));
-                        ent.interpolation.begin(new_pos, mv.yaw, mv.pitch, steps);
+                        ent.interpolation
+                            .begin_with_confirm(new_pos, mv.yaw, mv.pitch, steps, confirm_tx);
                     }
                 }
             }
@@ -448,7 +468,7 @@ impl GrimPlayer {
                     ent.interpolation.yaw_steps = ent.interpolation.interpolation_ticks.max(1);
                 }
             }
-            LatencyTask::TeleportEntity(tp) => {
+            LatencyTask::TeleportEntity { tp, confirm_tx } => {
                 let resolved = if let Some(tracker) = self.entities.server_positions.get_mut(&tp.entity_id) {
                     let next = Vec3d::new(
                         if tp.flags.has(RelativeFlags::X) {
@@ -485,7 +505,13 @@ impl GrimPlayer {
                 if let Some((pos, yaw, pitch)) = resolved {
                     if let Some(ent) = self.entities.entity_map.get_mut(&tp.entity_id) {
                         let steps = ent.interpolation.interpolation_ticks.max(1);
-                        ent.interpolation.begin(pos, Some(yaw), Some(pitch), steps);
+                        ent.interpolation.begin_with_confirm(
+                            pos,
+                            Some(yaw),
+                            Some(pitch),
+                            steps,
+                            confirm_tx,
+                        );
                     }
                     if self.entities.self_entity.riding == Some(tp.entity_id) {
                         self.vehicle_data
@@ -494,7 +520,7 @@ impl GrimPlayer {
                     }
                 }
             }
-            LatencyTask::SyncEntityPos(sync) => {
+            LatencyTask::SyncEntityPos { sync, confirm_tx } => {
                 if let Some(tracker) = self.entities.server_positions.get_mut(&sync.entity_id) {
                     tracker.pos = sync.pos;
                     tracker.yaw = sync.yaw;
@@ -505,13 +531,34 @@ impl GrimPlayer {
                         .interpolation
                         .interpolation_ticks
                         .max(sync.path_steps.max(1));
-                    ent.interpolation
-                        .begin(sync.pos, Some(sync.yaw), Some(sync.pitch), steps);
+                    ent.interpolation.begin_with_confirm(
+                        sync.pos,
+                        Some(sync.yaw),
+                        Some(sync.pitch),
+                        steps,
+                        confirm_tx,
+                    );
                 }
                 if self.entities.self_entity.riding == Some(sync.entity_id) {
                     self.vehicle_data
                         .vehicle_teleports
                         .push_back((self.tx.last_sent_id(), sync.pos));
+                }
+            }
+            LatencyTask::UpdateEntityMetadata {
+                entity_id,
+                health,
+                slime_size,
+            } => {
+                if let Some(ent) = self.entities.entity_map.get_mut(&entity_id) {
+                    if let Some(hp) = health {
+                        ent.is_dead = hp <= 0.0;
+                    }
+                    if let Some(sz) = slime_size
+                        && ent.kind == crate::entities::EntityKind::SlimeLike
+                    {
+                        ent.size = sz.clamp(1, 127);
+                    }
                 }
             }
             LatencyTask::RemoveEntities(ids) => {

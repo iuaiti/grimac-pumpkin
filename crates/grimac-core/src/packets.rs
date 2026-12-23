@@ -536,9 +536,16 @@ pub fn handle_inbound_for_version(
             let standalone_tick_end = !gp.packet_state.did_send_movement_before_tick_end;
             if standalone_tick_end {
                 gp.tick_grace_windows();
+                gp.attack_cooldown_ticks = gp.attack_cooldown_ticks.saturating_add(1);
+                run_tick_reach(gp);
+                gp.entities.tick_interpolations(false, gp.tx.last_received_id());
                 gp.packet_state.did_last_last_movement_include_position =
                     gp.packet_state.did_last_movement_include_position;
                 gp.packet_state.did_last_movement_include_position = false;
+                gp.checks.elytra.on_tick_reset(gp.camera.is_self());
+                gp.checks.multiactions.on_tick_reset();
+                gp.checks.scaffolding.on_tick_reset();
+                gp.checks.combat.on_tick_reset();
                 gp.checks.badpackets.on_tick_reset(gp.camera.is_self());
                 gp.physics.uncertainty.last_point_three.reset();
                 if gp.physics.is_sprinting != gp.physics.last_sprinting {
@@ -756,6 +763,7 @@ pub fn handle_inbound_for_version(
         }
         id if id == serverbound::play::SWING.0 => {
             if let Ok(pkt) = SSwingArm::read(&mut slice, &read_ver) {
+                gp.attack_cooldown_ticks = 0;
                 gp.checks.packetorder.on_swing(pkt.hand.0 == 0);
                 gp.checks.breaking.on_animation();
                 cancel |= gp.checks.multiactions.on_swing(&gp.packet_state, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
@@ -767,6 +775,9 @@ pub fn handle_inbound_for_version(
                 cancel |= gp.checks.badpackets.on_held_slot(slot, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                 gp.checks.packetorder.on_slot_change(&mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
                 if (0..=8).contains(&slot) {
+                    if slot != gp.packet_state.last_slot_selected {
+                        gp.attack_cooldown_ticks = 0;
+                    }
                     gp.packet_state.last_slot_selected = slot;
                     gp.inventory.start_of_tick_stack = gp.inventory.held_item().clone();
                     gp.inventory.selected_slot = slot as usize;
@@ -1090,10 +1101,59 @@ fn handle_attack(
         blocked,
         high_ping_margin,
     );
-    if !*cancel {
-        gp.physics.min_attack_slow += 1;
-        gp.physics.max_attack_slow += 1;
+    if !*cancel
+        && gp.entities.self_entity.attributes.attack_damage.get() > 0.0
+        && let Some((is_living, kind, can_hit)) = gp
+            .entities
+            .entity_map
+            .get(&entity_id)
+            .map(|e| (e.is_living, e.kind, e.can_hit()))
+    {
+        // Mirror `PacketPlayerAttack.java`:
+        // - Non-sprinting hits (including vanilla jump-crits) NEVER slow the client.
+        // - On `Player` and hittable non-living entities (boats/minecarts/end crystals),
+        //   force `min_attack_slow = 1` when `last_sprinting && cooldown > 0.9`
+        //   (catching KeepSprint cheats), or allow optional `max_attack_slow` otherwise.
+        // - On ordinary living mobs (`Zombie`, `Cow`, `Slime`, etc.), vanilla `LivingEntity#hurtClient`
+        //   returns `false` on the client so it does not force slowdown; allow optional
+        //   `max_attack_slow` only while `last_sprinting` so neither unslowed nor slowed clients flag.
+        let should_force_slow_target =
+            (!is_living && can_hit) || kind == crate::entities::EntityKind::Player;
+        if gp.physics.last_sprinting {
+            if should_force_slow_target {
+                let sufficient_cooldown = gp.attack_cooldown_min_progress(0.5_f32) > 0.9_f32;
+                if sufficient_cooldown {
+                    gp.physics.min_attack_slow = 1;
+                    gp.physics.max_attack_slow = 1;
+                } else if gp.physics.max_attack_slow == 0
+                    || gp.entities.self_entity.attributes.attack_speed.get() >= 16.0
+                {
+                    gp.physics.max_attack_slow += 1;
+                }
+            } else if can_hit {
+                gp.physics.max_attack_slow = gp.physics.max_attack_slow.max(1);
+            }
+        }
     }
+    if gp.gamemode != GameMode::Spectator {
+        gp.attack_cooldown_ticks = 0;
+    }
+}
+
+fn run_tick_reach(gp: &mut GrimPlayer) {
+    let eyes = gp.physics.eye_heights(&gp.entities);
+    gp.checks.combat.tick_reach(
+        gp.physics.yaw,
+        gp.physics.pitch,
+        gp.physics.last_yaw,
+        gp.physics.last_pitch,
+        &eyes,
+        &gp.entities,
+        &gp.physics.trig,
+        &mut gp.pending_flags,
+        gp.disable_grim,
+        gp.experimental_checks,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1109,6 +1169,9 @@ fn run_flying(
     accept: Option<crate::data::TeleportAcceptData>,
 ) {
     let has_pos = new_pos.is_some();
+    if !is_teleport {
+        gp.attack_cooldown_ticks = gp.attack_cooldown_ticks.saturating_add(1);
+    }
     gp.physics.server_opened_inventory_this_tick = false;
     gp.checks.badpackets.on_flying(has_pos, is_teleport, gp.entities.self_entity.riding.is_some(), &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
     gp.checks.packetorder.on_tick_packet(true, false, is_teleport, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
@@ -1171,19 +1234,8 @@ fn run_flying(
     }
 
     gp.checks.badpackets.on_tick_check_j(gp.physics.yaw, gp.physics.pitch, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
+    run_tick_reach(gp);
     let eyes = gp.physics.eye_heights(&gp.entities);
-    gp.checks.combat.tick_reach(
-        gp.physics.yaw,
-        gp.physics.pitch,
-        gp.physics.last_yaw,
-        gp.physics.last_pitch,
-        &eyes,
-        &gp.entities,
-        &gp.physics.trig,
-        &mut gp.pending_flags,
-        gp.disable_grim,
-        gp.experimental_checks,
-    );
 
     if let Some(pos) = new_pos {
         let clamped = pos.clamp_world();
@@ -1389,6 +1441,7 @@ fn run_prediction(
         pu,
         gp.disable_grim,
         is_spec,
+        gp.tx.last_received_id(),
         likely_kb.as_ref(),
         first_kb.as_ref(),
         likely_exp.as_ref(),
@@ -1609,6 +1662,13 @@ pub fn handle_outbound_for_version(
             out.push((ping_id, ping_payload));
         }
     };
+    let push_entity_move_ping = |gp: &GrimPlayer, out: &mut Vec<(i32, Vec<u8>)>| {
+        if client_supports_ping && gp.tx.last_sent_id() == gp.tx.last_received_id() {
+            push_critical_ping(gp, out);
+        } else {
+            push_coalesced_ping(gp, out);
+        }
+    };
     let mut payload = raw_payload;
 
     match pid {
@@ -1812,14 +1872,18 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::MOVE_ENTITY_POS.0 => {
             if let Some(mv) = crate::outbound::decode_entity_pos_delta_versioned(&mut payload, false, wire_ver) {
-                let tx = gp.tx.last_sent_id();
-                gp.schedule_or_apply(tx, LatencyTask::MoveEntityDelta(mv));
+                let apply_tx = gp.tx.last_sent_id();
+                push_entity_move_ping(gp, &mut extra_packets);
+                let confirm_tx = if client_supports_ping { apply_tx + 1 } else { apply_tx };
+                gp.schedule_or_apply(apply_tx, LatencyTask::MoveEntityDelta { mv, confirm_tx });
             }
         }
         id if id == clientbound::play::MOVE_ENTITY_POS_ROT.0 => {
             if let Some(mv) = crate::outbound::decode_entity_pos_delta_versioned(&mut payload, true, wire_ver) {
-                let tx = gp.tx.last_sent_id();
-                gp.schedule_or_apply(tx, LatencyTask::MoveEntityDelta(mv));
+                let apply_tx = gp.tx.last_sent_id();
+                push_entity_move_ping(gp, &mut extra_packets);
+                let confirm_tx = if client_supports_ping { apply_tx + 1 } else { apply_tx };
+                gp.schedule_or_apply(apply_tx, LatencyTask::MoveEntityDelta { mv, confirm_tx });
             }
         }
         id if id == clientbound::play::MOVE_ENTITY_ROT.0 => {
@@ -1839,14 +1903,18 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::TELEPORT_ENTITY.0 => {
             if let Some(tp) = crate::outbound::decode_teleport_entity(&mut payload) {
-                let tx = gp.tx.last_sent_id();
-                gp.schedule_or_apply(tx, LatencyTask::TeleportEntity(tp));
+                let apply_tx = gp.tx.last_sent_id();
+                push_entity_move_ping(gp, &mut extra_packets);
+                let confirm_tx = if client_supports_ping { apply_tx + 1 } else { apply_tx };
+                gp.schedule_or_apply(apply_tx, LatencyTask::TeleportEntity { tp, confirm_tx });
             }
         }
         id if id == clientbound::play::ENTITY_POSITION_SYNC.0 => {
             if let Some(sync) = crate::outbound::decode_entity_position_sync_versioned(&mut payload, wire_ver) {
-                let tx = gp.tx.last_sent_id();
-                gp.schedule_or_apply(tx, LatencyTask::SyncEntityPos(sync));
+                let apply_tx = gp.tx.last_sent_id();
+                push_entity_move_ping(gp, &mut extra_packets);
+                let confirm_tx = if client_supports_ping { apply_tx + 1 } else { apply_tx };
+                gp.schedule_or_apply(apply_tx, LatencyTask::SyncEntityPos { sync, confirm_tx });
             }
         }
         id if id == clientbound::play::REMOVE_ENTITIES.0 => {
@@ -1942,28 +2010,39 @@ pub fn handle_outbound_for_version(
         id if id == clientbound::play::SET_ENTITY_DATA.0 => {
             if let Some((entity_id, patch)) =
                 crate::outbound::decode_entity_metadata_flags_versioned(&mut payload, wire_ver)
-                && entity_id == gp.entity_id
                 && patch.has_any()
             {
-                push_critical_ping(gp, &mut extra_packets);
-                let tx = gp.tx.last_sent_id();
-                gp.schedule_or_apply(
-                    tx,
-                    LatencyTask::SetMetadataFlags {
-                        is_gliding: patch.is_gliding,
-                        is_swimming: patch.is_swimming,
-                        is_sprinting: patch.is_sprinting,
-                        has_gravity: patch.has_gravity,
-                        frozen_ticks: patch.frozen_ticks,
-                        is_riptide: patch.is_riptide,
-                        active_use: patch.active_use,
-                        marked_tx: tx,
-                    },
-                );
-                if let Some(hp) = patch.health {
+                if entity_id == gp.entity_id {
+                    push_critical_ping(gp, &mut extra_packets);
+                    let tx = gp.tx.last_sent_id();
                     gp.schedule_or_apply(
-                        if hp <= 0.0 { tx } else { tx + 1 },
-                        LatencyTask::SetDead(hp <= 0.0),
+                        tx,
+                        LatencyTask::SetMetadataFlags {
+                            is_gliding: patch.is_gliding,
+                            is_swimming: patch.is_swimming,
+                            is_sprinting: patch.is_sprinting,
+                            has_gravity: patch.has_gravity,
+                            frozen_ticks: patch.frozen_ticks,
+                            is_riptide: patch.is_riptide,
+                            active_use: patch.active_use,
+                            marked_tx: tx,
+                        },
+                    );
+                    if let Some(hp) = patch.health {
+                        gp.schedule_or_apply(
+                            if hp <= 0.0 { tx } else { tx + 1 },
+                            LatencyTask::SetDead(hp <= 0.0),
+                        );
+                    }
+                } else if patch.health.is_some() || patch.slime_size.is_some() {
+                    let tx = gp.tx.last_sent_id();
+                    gp.schedule_or_apply(
+                        tx,
+                        LatencyTask::UpdateEntityMetadata {
+                            entity_id,
+                            health: patch.health,
+                            slime_size: patch.slime_size,
+                        },
                     );
                 }
             }

@@ -346,12 +346,18 @@ impl CombatChecks {
         exp_enabled: bool,
     ) {
         let queue: Vec<(i32, InteractionData)> = self.attack_queue.drain().collect();
-        let look_dirs = [(yaw, pitch), (last_yaw, pitch), (last_yaw, last_pitch)];
+        let look_dirs = [
+            (yaw, pitch),
+            (last_yaw, pitch),
+            (yaw, last_pitch),
+            (last_yaw, last_pitch),
+        ];
         for (eid, data) in queue {
             let Some(ent) = entities.entity_map.get(&eid) else {
                 continue;
             };
-            if matches!(ent.kind, EntityKind::Boat | EntityKind::Shulker)
+            if ent.is_dead
+                || matches!(ent.kind, EntityKind::Boat | EntityKind::Shulker)
                 || (!ent.is_living && ent.kind != EntityKind::EndCrystal)
             {
                 continue;
@@ -390,6 +396,8 @@ impl CombatChecks {
                 let _ = self.reach.flag(flags, format!("{min_dist:.5} blocks, type={:?}", ent.kind), disable_grim, exp_enabled, false, true);
             } else {
                 self.cancel_buffer = (self.cancel_buffer - 0.25).max(0.0);
+                self.reach.reward();
+                self.hitboxes.reward();
             }
         }
     }
