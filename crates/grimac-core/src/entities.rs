@@ -436,6 +436,11 @@ impl PacketEntity {
                 | EntityKind::FireworkRocket
                 | EntityKind::UnHittable
         );
+        let mut attributes = EntityAttributes::default();
+        if kind == EntityKind::HappyGhast {
+            attributes.flying_speed = ValuedAttribute::ranged(0.05, 0.0, 1024.0);
+            attributes.movement_speed = ValuedAttribute::ranged(0.05, 0.0, 1024.0);
+        }
         Self {
             entity_id,
             uuid,
@@ -451,7 +456,7 @@ impl PacketEntity {
             size: 1,
             riding: None,
             passengers: Vec::new(),
-            attributes: EntityAttributes::default(),
+            attributes,
             potions: FxHashMap::default(),
             interpolation: SteppedInterpolation::new(pos, interval, interp_ticks),
             op_level: 0,
@@ -492,23 +497,41 @@ impl PacketEntity {
         self.interpolation.current
     }
 
+    /// Effective entity scale clamped per entity type (`PacketEntityHappyGhast.clampScale`).
     #[must_use]
-    pub fn possible_collision_boxes(&self) -> Aabb {
+    pub fn effective_scale(&self) -> f32 {
+        let raw = self.attributes.scale.get();
+        let clamped = if self.kind == EntityKind::HappyGhast {
+            raw.min(1.0)
+        } else {
+            raw
+        };
+        clamped as f32
+    }
+
+    /// Scaled `(width, height)` for bounding-box calculations (`BoundingBoxSize`).
+    #[must_use]
+    pub fn scaled_dimensions(&self) -> (f32, f32) {
         let size_mult = if self.kind == EntityKind::SlimeLike {
             self.size.max(1) as f32
         } else {
             1.0_f32
         };
-        let scale = (self.attributes.scale.get() as f32) * size_mult;
-        let hw = (self.width * scale) as f64 / 2.0;
-        let h = (self.height * scale) as f64;
+        let scale = self.effective_scale() * size_mult;
+        (self.width * scale, self.height * scale)
+    }
+
+    #[must_use]
+    pub fn possible_collision_boxes(&self) -> Aabb {
+        let (w, h) = self.scaled_dimensions();
+        let hw = f64::from(w) / 2.0;
         let loc = self.interpolation.current;
         Aabb::new(
             loc.min_x - hw,
             loc.min_y,
             loc.min_z - hw,
             loc.max_x + hw,
-            loc.max_y + h,
+            loc.max_y + f64::from(h),
             loc.max_z + hw,
         )
     }

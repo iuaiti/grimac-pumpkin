@@ -1,14 +1,17 @@
 //! Complete 73-variant `BlockPlaceResult` table ported from
 //! `ac.grim.grimac.utils.blockplace.BlockPlaceResult`, backed by `pumpkin_data`.
 
-use pumpkin_data::block_properties::{Axis, BedPart, Facing, Half, SlabType};
+use pumpkin_data::block_properties::{
+    Axis, BedPart, Facing, Half, SlabType, SpeleothemThickness, VerticalDirection,
+};
 use pumpkin_data::fluid::Fluid;
 use pumpkin_data::item::Item;
 use pumpkin_data::{Block, BlockDirection, BlockStateId, Property, PropertyKey};
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::version::JavaMinecraftVersion;
 
 use crate::data::BlockPlaceContext;
-use crate::math::Vec3d;
+use crate::math::{Aabb, Vec3d};
 use crate::world::CompensatedWorld;
 
 /// All 73 placement rules matching GrimAC `BlockPlaceResult`.
@@ -260,15 +263,73 @@ fn is_water(world: &CompensatedWorld, x: i32, y: i32, z: i32) -> bool {
     Fluid::of_block_state(id).id == Fluid::WATER.id
 }
 
-fn is_full_face(world: &CompensatedWorld, x: i32, y: i32, z: i32, face: BlockDirection) -> bool {
-    world.get_block_state(x, y, z).is_side_solid(face)
+fn is_full_face(
+    world: &CompensatedWorld,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: BlockDirection,
+    client_version: JavaMinecraftVersion,
+) -> bool {
+    let sid = world.get_block_state_id(x, y, z);
+    let block = sid.to_block();
+    let name = block.name;
+    if name.ends_with("_leaves") {
+        return false;
+    }
+    if name == "snow" {
+        return face == BlockDirection::Down
+            || matches!(block.get_property(sid, PropertyKey::Layers), Some(Property::Layers(8)));
+    }
+    if name == "composter" {
+        return face != BlockDirection::Up;
+    }
+    if name == "soul_sand" {
+        return true;
+    }
+    if name == "honey_block" && client_version >= JavaMinecraftVersion::V_26_4 {
+        return true;
+    }
+    sid.to_state().is_side_solid(face)
 }
 
 fn is_center_face(world: &CompensatedWorld, x: i32, y: i32, z: i32, face: BlockDirection) -> bool {
     world.get_block_state(x, y, z).is_center_solid(face)
 }
 
-/// Predict and optionally apply a block placement against `CompensatedWorld`.
+fn dripstone_seen_as(name: &'static str, client_version: JavaMinecraftVersion) -> &'static str {
+    if name == "icicle" && client_version < JavaMinecraftVersion::V_26_4 {
+        "pointed_dripstone"
+    } else {
+        name
+    }
+}
+
+fn dripstone_is_same_type(
+    a: &'static str,
+    b: &'static str,
+    client_version: JavaMinecraftVersion,
+) -> bool {
+    if client_version < JavaMinecraftVersion::V_26_2 {
+        return true;
+    }
+    dripstone_seen_as(a, client_version) == dripstone_seen_as(b, client_version)
+}
+
+fn dripstone_has_dir(sid: BlockStateId, dir: VerticalDirection) -> bool {
+    let b = sid.to_block();
+    b.get_property(sid, PropertyKey::Thickness).is_some()
+        && b.get_property(sid, PropertyKey::VerticalDirection) == Some(Property::VerticalDirection(dir))
+}
+
+fn to_vertical_dir(dir: BlockDirection) -> VerticalDirection {
+    match dir {
+        BlockDirection::Up => VerticalDirection::Up,
+        _ => VerticalDirection::Down,
+    }
+}
+
+/// Predict a block placement against `CompensatedWorld` (defaults to `pitch = 0.0` and `26.4.1`).
 #[must_use]
 pub fn predict_placement(
     world: &CompensatedWorld,
@@ -276,6 +337,28 @@ pub fn predict_placement(
     yaw: f32,
     is_sneaking: bool,
     can_use_gm_blocks: bool,
+) -> Option<PlacementOutcome> {
+    predict_placement_versioned(
+        world,
+        ctx,
+        yaw,
+        0.0,
+        is_sneaking,
+        can_use_gm_blocks,
+        JavaMinecraftVersion::V_26_4_1,
+    )
+}
+
+/// Version- and pitch-aware `BlockPlaceResult` predictor matching GrimAC Java.
+#[must_use]
+pub fn predict_placement_versioned(
+    world: &CompensatedWorld,
+    ctx: &BlockPlaceContext,
+    yaw: f32,
+    pitch: f32,
+    is_sneaking: bool,
+    can_use_gm_blocks: bool,
+    client_version: JavaMinecraftVersion,
 ) -> Option<PlacementOutcome> {
     let item = Item::from_id(ctx.item_id)?;
     let rule = BlockPlaceRule::classify_item(item.registry_key);
@@ -359,7 +442,7 @@ pub fn predict_placement(
                 return None;
             }
             if !matches!(below_name, "honey_block" | "soul_sand")
-                && !is_full_face(world, tx, ty - 1, tz, BlockDirection::Up)
+                && !is_full_face(world, tx, ty - 1, tz, BlockDirection::Up, client_version)
             {
                 return None;
             }
@@ -481,7 +564,7 @@ pub fn predict_placement(
             }
         }
         BlockPlaceRule::Door => {
-            if !is_full_face(world, tx, ty - 1, tz, BlockDirection::Up) || !above_st.replaceable() {
+            if !is_full_face(world, tx, ty - 1, tz, BlockDirection::Up, client_version) || !above_st.replaceable() {
                 return None;
             }
             if let Some(next) = block.with_property(
@@ -530,7 +613,7 @@ pub fn predict_placement(
                 }
                 target = found?;
             }
-            let sturdy_below = is_full_face(world, target.0.x, target.0.y - 1, target.0.z, BlockDirection::Up);
+            let sturdy_below = is_full_face(world, target.0.x, target.0.y - 1, target.0.z, BlockDirection::Up, client_version);
             let below_sid = world.get_block_state_id(target.0.x, target.0.y - 1, target.0.z);
             let scaff_below = below_sid.to_block().name == "scaffolding";
             let mut dist = if sturdy_below {
@@ -636,15 +719,101 @@ pub fn predict_placement(
             }
         }
         BlockPlaceRule::HangingRoot | BlockPlaceRule::SporeBlossom => {
-            if !is_full_face(world, tx, ty + 1, tz, BlockDirection::Down) {
+            if !is_full_face(world, tx, ty + 1, tz, BlockDirection::Down, client_version) {
                 return None;
             }
         }
         BlockPlaceRule::PressurePlate | BlockPlaceRule::Diode | BlockPlaceRule::Rail => {
             if !is_center_face(world, tx, ty - 1, tz, BlockDirection::Up)
-                && !is_full_face(world, tx, ty - 1, tz, BlockDirection::Up)
+                && !is_full_face(world, tx, ty - 1, tz, BlockDirection::Up, client_version)
             {
                 return None;
+            }
+        }
+        BlockPlaceRule::PointedDripstone => {
+            // Verbatim `BlockPlaceResult.POINTED_DRIPSTONE` + `Dripstone.java`:
+            let nearest_vert = if pitch < 0.0_f32 {
+                BlockDirection::Up
+            } else {
+                BlockDirection::Down
+            };
+            let mut primary_dir = nearest_vert.opposite();
+            let check_support = |dir: BlockDirection| -> bool {
+                let sup_dir = dir.opposite();
+                let sup_off = sup_dir.to_offset();
+                let sx = tx + sup_off.x;
+                let sy = ty + sup_off.y;
+                let sz = tz + sup_off.z;
+                let sup_sid = world.get_block_state_id(sx, sy, sz);
+                let same_type = dripstone_is_same_type(block.name, sup_sid.to_block().name, client_version)
+                    && dripstone_has_dir(sup_sid, to_vertical_dir(dir));
+                is_full_face(world, sx, sy, sz, dir, client_version) || same_type
+            };
+            let mut valid = check_support(primary_dir);
+            if !valid {
+                primary_dir = primary_dir.opposite();
+                valid = check_support(primary_dir);
+            }
+            if !valid {
+                return None;
+            }
+            let vdir = to_vertical_dir(primary_dir);
+            let opp_vdir = match vdir {
+                VerticalDirection::Up => VerticalDirection::Down,
+                VerticalDirection::Down => VerticalDirection::Up,
+            };
+            if let Some(next) = block.with_property(state_id, Property::VerticalDirection(vdir)) {
+                state_id = next;
+            }
+            let tip_dy = if vdir == VerticalDirection::Up { 1 } else { -1 };
+            let tip_sid = world.get_block_state_id(tx, ty + tip_dy, tz);
+            let thickness = if dripstone_has_dir(tip_sid, opp_vdir)
+                && dripstone_is_same_type(block.name, tip_sid.to_block().name, client_version)
+            {
+                let tip_is_merge = matches!(
+                    tip_sid.to_block().get_property(tip_sid, PropertyKey::Thickness),
+                    Some(Property::Thickness(SpeleothemThickness::TipMerge))
+                );
+                if is_sneaking && !tip_is_merge {
+                    SpeleothemThickness::Tip
+                } else {
+                    SpeleothemThickness::TipMerge
+                }
+            } else if !dripstone_has_dir(tip_sid, vdir) {
+                SpeleothemThickness::Tip
+            } else {
+                let tip_thick = tip_sid.to_block().get_property(tip_sid, PropertyKey::Thickness);
+                if !matches!(
+                    tip_thick,
+                    Some(Property::Thickness(
+                        SpeleothemThickness::Tip | SpeleothemThickness::TipMerge
+                    ))
+                ) {
+                    let opp_sid = world.get_block_state_id(tx, ty - tip_dy, tz);
+                    if !dripstone_has_dir(opp_sid, vdir) {
+                        SpeleothemThickness::Base
+                    } else {
+                        SpeleothemThickness::Middle
+                    }
+                } else {
+                    SpeleothemThickness::Frustum
+                }
+            };
+            if let Some(next) = block.with_property(state_id, Property::Thickness(thickness)) {
+                state_id = next;
+            }
+            let sup_sid = world.get_block_state_id(tx, ty - tip_dy, tz);
+            if let Some(next) = block.with_property(
+                state_id,
+                Property::Attached(sup_sid.to_block().id != block.id),
+            ) {
+                state_id = next;
+            }
+            if let Some(next) = block.with_property(
+                state_id,
+                Property::Waterlogged(is_water(world, tx, ty, tz)),
+            ) {
+                state_id = next;
             }
         }
         BlockPlaceRule::ConcretePowder => {
@@ -663,7 +832,7 @@ pub fn predict_placement(
         }
         BlockPlaceRule::Ladder | BlockPlaceRule::ShelfMushroom | BlockPlaceRule::Bell
         | BlockPlaceRule::Candle | BlockPlaceRule::SeaPickle | BlockPlaceRule::Cocoa
-        | BlockPlaceRule::Lantern | BlockPlaceRule::PointedDripstone | BlockPlaceRule::ChorusFlower
+        | BlockPlaceRule::Lantern | BlockPlaceRule::ChorusFlower
         | BlockPlaceRule::ChorusPlant | BlockPlaceRule::DeadBush | BlockPlaceRule::TorchOrHead
         | BlockPlaceRule::BigDripleaf | BlockPlaceRule::SmallDripleaf | BlockPlaceRule::Fire
         | BlockPlaceRule::TripwireHook | BlockPlaceRule::CaveVine | BlockPlaceRule::WeepingVine
@@ -688,7 +857,64 @@ pub fn apply_predicted_placement(
     can_use_gm_blocks: bool,
     player_pos: Vec3d,
 ) -> Option<PlacementOutcome> {
-    let outcome = predict_placement(world, ctx, yaw, is_sneaking, can_use_gm_blocks)?;
+    apply_predicted_placement_checked(
+        world,
+        ctx,
+        yaw,
+        0.0,
+        is_sneaking,
+        can_use_gm_blocks,
+        player_pos,
+        None,
+        JavaMinecraftVersion::V_26_4_1,
+    )
+}
+
+/// Entity-collision-checked placement predictor matching vanilla `BlockItem.canPlace`:
+/// rejects predicting solid blocks whose collision shapes intersect the player's own bounding box
+/// (e.g. clicking Soul Sand while standing at `y = 63.875` with Sand/Gravel/Concrete Powder).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_predicted_placement_checked(
+    world: &mut CompensatedWorld,
+    ctx: &BlockPlaceContext,
+    yaw: f32,
+    pitch: f32,
+    is_sneaking: bool,
+    can_use_gm_blocks: bool,
+    player_pos: Vec3d,
+    player_bb: Option<Aabb>,
+    client_version: JavaMinecraftVersion,
+) -> Option<PlacementOutcome> {
+    let outcome = predict_placement_versioned(
+        world,
+        ctx,
+        yaw,
+        pitch,
+        is_sneaking,
+        can_use_gm_blocks,
+        client_version,
+    )?;
+    if let Some(pbb) = player_bb {
+        let shrunk = pbb.expand_uniform(-1.0E-7);
+        let intersects_at = |pos: BlockPos, sid: BlockStateId| -> bool {
+            let st = sid.to_state();
+            if st.is_air() || st.is_liquid() {
+                return false;
+            }
+            st.get_block_collision_shapes_at(&pos).any(|s| {
+                Aabb::from_pumpkin(s)
+                    .offset(f64::from(pos.0.x), f64::from(pos.0.y), f64::from(pos.0.z))
+                    .is_intersected(shrunk)
+            })
+        };
+        if intersects_at(outcome.primary_pos, outcome.primary_state)
+            || outcome
+                .secondary
+                .is_some_and(|(sec_pos, sec_state)| intersects_at(sec_pos, sec_state))
+        {
+            return None;
+        }
+    }
     world.start_predicting();
     let _ = world.update_block(
         outcome.primary_pos.0.x,

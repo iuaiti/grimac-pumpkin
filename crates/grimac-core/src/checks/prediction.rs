@@ -344,7 +344,7 @@ impl PredictionChecks {
         global_no_modify: bool,
     ) -> Option<bool> {
         let mut rewrite_ground = None;
-        if on_ground_claimed && !has_pos_changed && !inside_unloaded && !block_offsets {
+        if on_ground_claimed && !has_pos_changed && !in_vehicle && !inside_unloaded && !block_offsets {
             let scale = entities.self_entity.attributes.scale.get() as f32;
             let feet_bb = Aabb::from_pos_size(ps.x, ps.y, ps.z, 0.6 * scale, 0.001)
                 .expand_uniform(ps.movement_threshold());

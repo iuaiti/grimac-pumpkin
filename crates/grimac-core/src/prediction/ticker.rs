@@ -112,6 +112,7 @@ impl MovementTicker {
         };
         let kind = riding.kind;
         if kind == EntityKind::Boat {
+            Self::boat_init_status(ps, world, vehicle_data);
             let (before, stepped) = PredictionEngine::guess_best_movement(
                 EngineKind::Boat,
                 0.1_f32,
@@ -134,8 +135,13 @@ impl MovementTicker {
                 on_exp_analysis,
                 on_noslow_analysis,
             );
-            Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
+            Self::move_entity(ps, world, entities, vehicle_data, inv, before, ps.predicted_velocity.vector, stepped);
+            ps.last_was_climbing = 0.0;
+            ps.can_swim_hop = false;
+            // Verbatim `PredictionEngineBoat.java:229-230`: boats apply block effects twice!
             Self::apply_end_of_tick_blocks(ps, world, entities);
+            Self::apply_end_of_tick_blocks(ps, world, entities);
+            ps.uncertainty.zero_axis_uncertainties();
             return;
         }
 
@@ -187,24 +193,39 @@ impl MovementTicker {
                 Vec3d::new(0.0, 0.0, 1.0)
             }
             EntityKind::HappyGhast => {
+                // Verbatim `MovementTickerHappyGhast.java:18-45`:
+                // use `ps.trig`, ADD `+0.5` for `last_jumping` AFTER pitch calc, and normalize via `DoubleInput`!
                 ps.speed = riding.attributes.flying_speed.get() * 5.0 / 3.0;
+                let sideways = vehicle_data.vehicle_horizontal;
                 let mut fwd = 0.0_f32;
-                let mut up = if ps.last_jumping { 0.5_f32 } else { 0.0_f32 };
+                let mut up = 0.0_f32;
                 if vehicle_data.vehicle_forward != 0.0 {
                     let xr = GrimMath::radians(ps.pitch * 2.0);
-                    fwd = xr.cos();
-                    up = -xr.sin();
+                    let mut calc_fwd = ps.trig.cos(xr);
+                    let mut calc_up = -ps.trig.sin(xr);
                     if vehicle_data.vehicle_forward < 0.0 {
-                        fwd *= -0.5;
-                        up *= -0.5;
+                        calc_fwd *= -0.5;
+                        calc_up *= -0.5;
                     }
+                    up = calc_up;
+                    fwd = calc_fwd;
                 }
-                let mult = 3.9 * riding.attributes.flying_speed.get();
-                Vec3d::new(
-                    f64::from(vehicle_data.vehicle_horizontal) * mult,
+                if ps.last_jumping {
+                    up += 0.5_f32;
+                }
+                let mult = f64::from(3.9_f32) * riding.attributes.flying_speed.get();
+                let raw = Vec3d::new(
+                    f64::from(sideways) * mult,
                     f64::from(up) * mult,
                     f64::from(fwd) * mult,
-                )
+                );
+                let len_sq = raw.length_sq();
+                if len_sq > 1.0 {
+                    let len = len_sq.sqrt();
+                    Vec3d::new(raw.x / len, raw.y / len, raw.z / len)
+                } else {
+                    raw
+                }
             }
             EntityKind::Nautilus => {
                 ps.speed = (if ps.was_touching_water { 0.0325 } else { 0.02 })
@@ -268,11 +289,143 @@ impl MovementTicker {
         ps.uncertainty.zero_axis_uncertainties();
     }
 
+    /// Verbatim `PredictionEngineBoat` constructor (`PredictionEngineBoat.java:27-145`):
+    /// updates `old_status`, `status`, `water_level`, `land_friction`, and `boat_underwater`.
+    fn boat_init_status(
+        ps: &mut PhysicsState,
+        world: &CompensatedWorld,
+        vd: &mut VehicleData,
+    ) {
+        use crate::data::BoatEntityStatus;
+        if ps.uncertainty.colliding_entities.len() >= 3 {
+            ps.uncertainty.colliding_entities.pop_front();
+        }
+        ps.uncertainty.colliding_entities.push_back(0);
+        vd.mid_tick_y = 0.0;
+        vd.old_status = vd.status;
+
+        let bb = ps.bounding_box;
+        // 1. isUnderwater
+        let max_box_y = bb.max_y + 0.001;
+        let min_x = GrimMath::floor(bb.min_x);
+        let max_x = GrimMath::ceil(bb.max_x);
+        let min_y = GrimMath::floor(bb.max_y);
+        let max_y = GrimMath::ceil(max_box_y);
+        let min_z = GrimMath::floor(bb.min_z);
+        let max_z = GrimMath::ceil(bb.max_z);
+        let mut underwater = false;
+        let mut under_flowing = false;
+        'uw: for x in min_x..max_x {
+            for y in min_y..max_y {
+                for z in min_z..max_z {
+                    let lvl = f64::from(world.get_water_fluid_level_at(x, y, z));
+                    if max_box_y < f64::from(y) + lvl {
+                        if !world.is_water_source_block(x, y, z) {
+                            under_flowing = true;
+                            break 'uw;
+                        }
+                        underwater = true;
+                    }
+                }
+            }
+        }
+        if under_flowing {
+            vd.water_level = bb.max_y;
+            vd.boat_underwater = true;
+            vd.status = BoatEntityStatus::UnderFlowingWater;
+            return;
+        }
+        if underwater {
+            vd.water_level = bb.max_y;
+            vd.boat_underwater = true;
+            vd.status = BoatEntityStatus::UnderWater;
+            return;
+        }
+        vd.boat_underwater = false;
+
+        // 2. checkInWater
+        let w_min_y = GrimMath::floor(bb.min_y);
+        let w_max_y = GrimMath::ceil(bb.min_y + 0.001);
+        let mut in_water = false;
+        vd.water_level = f64::NEG_INFINITY;
+        for x in min_x..max_x {
+            for y in w_min_y..w_max_y {
+                for z in min_z..max_z {
+                    let lvl = world.get_water_fluid_level_at(x, y, z);
+                    if lvl > 0.0_f32 {
+                        let top = f64::from(y as f32 + lvl);
+                        vd.water_level = vd.water_level.max(top);
+                        if bb.min_y < top {
+                            in_water = true;
+                        }
+                    }
+                }
+            }
+        }
+        if in_water {
+            vd.status = BoatEntityStatus::InWater;
+            return;
+        }
+
+        // 3. getGroundFriction
+        let probe = Aabb::new(bb.min_x, bb.min_y - 0.001, bb.min_z, bb.max_x, bb.min_y, bb.max_z);
+        let gx0 = GrimMath::floor(probe.min_x) - 1;
+        let gx1 = GrimMath::ceil(probe.max_x) + 1;
+        let gy0 = GrimMath::floor(probe.min_y) - 1;
+        let gy1 = GrimMath::ceil(probe.max_y) + 1;
+        let gz0 = GrimMath::floor(probe.min_z) - 1;
+        let gz1 = GrimMath::ceil(probe.max_z) + 1;
+        let mut friction_sum = 0.0_f32;
+        let mut block_count = 0_i32;
+        for x in gx0..gx1 {
+            for z in gz0..gz1 {
+                let edge_xz = usize::from(x == gx0 || x == gx1 - 1)
+                    + usize::from(z == gz0 || z == gz1 - 1);
+                if edge_xz == 2 {
+                    continue;
+                }
+                for y in gy0..gy1 {
+                    if edge_xz == 1 && (y == gy0 || y == gy1 - 1) {
+                        continue;
+                    }
+                    let st = world.get_block_state(x, y, z);
+                    if st.is_air() {
+                        continue;
+                    }
+                    let blk = st.id.to_block();
+                    if blk.name == "lily_pad" {
+                        continue;
+                    }
+                    let pos = pumpkin_util::math::position::BlockPos::new(x, y, z);
+                    let hits = st.get_block_collision_shapes_at(&pos).any(|s| {
+                        Aabb::from_pumpkin(s)
+                            .offset(f64::from(x), f64::from(y), f64::from(z))
+                            .is_intersected(probe)
+                    });
+                    if hits {
+                        friction_sum += BlockProperties::material_friction(blk);
+                        block_count += 1;
+                    }
+                }
+            }
+        }
+        if block_count > 0 {
+            let f = friction_sum / (block_count as f32);
+            if f > 0.0_f32 {
+                vd.land_friction = f;
+                vd.status = BoatEntityStatus::OnLand;
+                return;
+            }
+        }
+        vd.status = BoatEntityStatus::InAir;
+    }
+
     fn handle_entity_collisions(ps: &mut PhysicsState, entities: &CompensatedEntities) {
         let mut riptide_count = 0_i32;
         let mut push_count = 0_i32;
-        let bb = Aabb::from_pos_size(ps.last_x, ps.last_y, ps.last_z, 0.6, 1.8)
-            .encompass(Aabb::from_pos_size(ps.x, ps.y, ps.z, 0.6, 1.8).expand_uniform(ps.movement_threshold()))
+        let (w, h) = ps.entity_dimensions(entities);
+        let bb = Aabb::from_pos_size(ps.last_x, ps.last_y, ps.last_z, w, h)
+            .encompass(Aabb::from_pos_size(ps.x, ps.y, ps.z, w, h).expand_uniform(ps.movement_threshold()))
             .expand_uniform(0.2);
         for e in entities.entity_map.values() {
             if e.possible_collision_boxes().is_collided(bb) {
@@ -361,15 +514,17 @@ impl MovementTicker {
                 swim_friction = 0.96_f32;
             }
             ps.friction = swim_friction;
+            let is_happy_ghast = matches!(vehicle, Some((EntityKind::HappyGhast, _)));
             let engine = match vehicle {
                 Some((EntityKind::HappyGhast, inp)) => EngineKind::HappyGhast { input: inp, drag: 0.8 },
                 Some((EntityKind::Nautilus, inp)) => EngineKind::NautilusWater { input: inp, drag: 0.9 },
                 Some((_, inp)) => EngineKind::RideableWater { input: inp, swim_friction },
                 None => EngineKind::Water { swim_friction },
             };
+            let eff_speed = if is_happy_ghast { ps.speed as f32 } else { swim_speed };
             let (before, stepped) = PredictionEngine::guess_best_movement(
                 engine,
-                swim_speed,
+                eff_speed,
                 ps,
                 world,
                 entities,
@@ -389,17 +544,21 @@ impl MovementTicker {
                 on_exp_analysis,
                 on_noslow_analysis,
             );
-            Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
+            Self::move_entity(ps, world, entities, vehicle_data, inv, before, ps.predicted_velocity.vector, stepped);
             ps.last_was_climbing = 0.0;
             ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities, inv);
-            ps.client_velocity = ps.client_velocity.mul_components(
-                f64::from(swim_friction),
-                0.8_f32 as f64,
-                f64::from(swim_friction),
-            );
-            ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
+            if is_happy_ghast {
+                ps.client_velocity *= f64::from(0.8_f32);
+            } else {
+                ps.client_velocity = ps.client_velocity.mul_components(
+                    f64::from(swim_friction),
+                    0.8_f32 as f64,
+                    f64::from(swim_friction),
+                );
+                ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
+            }
             ps.is_climbing = Collisions::on_climbable_versioned(world, ps.x, ps.y, ps.z, ps.is_gliding, ps.client_version);
-            if ps.is_climbing || ps.point_three.is_near_climbable {
+            if !is_happy_ghast && (ps.is_climbing || ps.point_three.is_near_climbable) {
                 ps.last_was_climbing = fluid_falling_adjusted_movement(
                     g,
                     is_falling,
@@ -414,14 +573,16 @@ impl MovementTicker {
         else if ps.was_touching_lava && !ps.is_flying && !(lava_level > 0.0 && can_stand_lava) {
             ps.can_float_while_ridden = false;
             ps.friction = 0.5_f32;
+            let is_happy_ghast = matches!(vehicle, Some((EntityKind::HappyGhast, _)));
             let engine = match vehicle {
                 Some((EntityKind::HappyGhast, inp)) => EngineKind::HappyGhast { input: inp, drag: 0.5 },
                 Some((_, inp)) => EngineKind::RideableLava { input: inp },
                 None => EngineKind::Lava,
             };
+            let eff_speed = if is_happy_ghast { ps.speed as f32 } else { 0.02_f32 };
             let (before, stepped) = PredictionEngine::guess_best_movement(
                 engine,
-                0.02_f32,
+                eff_speed,
                 ps,
                 world,
                 entities,
@@ -441,17 +602,21 @@ impl MovementTicker {
                 on_exp_analysis,
                 on_noslow_analysis,
             );
-            Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
+            Self::move_entity(ps, world, entities, vehicle_data, inv, before, ps.predicted_velocity.vector, stepped);
             ps.last_was_climbing = 0.0;
             ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities, inv);
-            if ps.fluid_height_lava <= 0.4 {
-                ps.client_velocity = ps.client_velocity.mul_components(0.5, 0.800_000_011_920_929, 0.5);
-                ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
-            } else {
+            if is_happy_ghast {
                 ps.client_velocity *= 0.5;
-            }
-            if ps.has_gravity {
-                ps.client_velocity.y += -g / 4.0;
+            } else {
+                if ps.fluid_height_lava <= 0.4 {
+                    ps.client_velocity = ps.client_velocity.mul_components(0.5, 0.800_000_011_920_929, 0.5);
+                    ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
+                } else {
+                    ps.client_velocity *= 0.5;
+                }
+                if ps.has_gravity {
+                    ps.client_velocity.y += -g / 4.0;
+                }
             }
         }
         // Branch C: Elytra gliding
@@ -477,7 +642,7 @@ impl MovementTicker {
                     likely_kb, first_bread_kb, likely_exp, first_bread_exp, kb_offset_to_flag, exp_offset_to_flag, disallow_stepping,
                     on_kb_analysis, on_exp_analysis, on_noslow_analysis,
                 );
-                Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
+                Self::move_entity(ps, world, entities, vehicle_data, inv, before, ps.predicted_velocity.vector, stepped);
                 ps.last_was_climbing = 0.0;
                 ps.is_gliding = false;
                 ps.point_three.is_gliding = true;
@@ -502,7 +667,7 @@ impl MovementTicker {
                     likely_kb, first_bread_kb, likely_exp, first_bread_exp, kb_offset_to_flag, exp_offset_to_flag, disallow_stepping,
                     on_kb_analysis, on_exp_analysis, on_noslow_analysis,
                 );
-                Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
+                Self::move_entity(ps, world, entities, vehicle_data, inv, before, ps.predicted_velocity.vector, stepped);
                 ps.last_was_climbing = 0.0;
                 ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities, inv);
             }
@@ -523,7 +688,12 @@ impl MovementTicker {
             } else {
                 air_drag
             };
-            let speed = BlockProperties::friction_influenced_speed(bf, ps.speed, ps.last_on_ground, in_vehicle, ps.is_flying, ps.fly_speed, ps.is_sprinting, friction_mod);
+            let is_happy_ghast = matches!(vehicle, Some((EntityKind::HappyGhast, _)));
+            let speed = if is_happy_ghast {
+                ps.speed as f32
+            } else {
+                BlockProperties::friction_influenced_speed(bf, ps.speed, ps.last_on_ground, in_vehicle, ps.is_flying, ps.fly_speed, ps.is_sprinting, friction_mod)
+            };
             let engine = match vehicle {
                 Some((EntityKind::HappyGhast, inp)) => EngineKind::HappyGhast { input: inp, drag: 0.91 },
                 Some((_, inp)) => EngineKind::RideableNormal { input: inp },
@@ -534,40 +704,47 @@ impl MovementTicker {
                 likely_kb, first_bread_kb, likely_exp, first_bread_exp, kb_offset_to_flag, exp_offset_to_flag, disallow_stepping,
                 on_kb_analysis, on_exp_analysis, on_noslow_analysis,
             );
-            Self::move_entity(ps, world, entities, inv, before, ps.predicted_velocity.vector, stepped);
+            Self::move_entity(ps, world, entities, vehicle_data, inv, before, ps.predicted_velocity.vector, stepped);
 
             ps.last_was_climbing = 0.0;
             ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities, inv);
-            let walking_on_powder_snow = !in_vehicle
-                && world
-                    .get_block(
-                        GrimMath::floor(ps.x),
-                        GrimMath::floor(ps.y),
-                        GrimMath::floor(ps.z),
-                    )
-                    .name
-                    == "powder_snow"
-                && inv.boots().item_id == pumpkin_data::item::Item::LEATHER_BOOTS.id;
-            ps.is_climbing = Collisions::on_climbable_versioned(world, ps.x, ps.y, ps.z, ps.is_gliding, ps.client_version);
-            let pre_end_y = ps.client_velocity.y;
-            if ps.point_three.is_near_climbable || ps.is_climbing || walking_on_powder_snow {
-                let mut lv = ps.client_velocity.with_y(0.2);
-                PredictionEngine::static_normal_end_of_tick(ps, &mut lv, pre_end_y, base_g, has_levitation, has_slow_falling, air_drag_mod);
-                ps.last_was_climbing = lv.y;
+            if is_happy_ghast {
+                // Verbatim `PredictionEngineHappyGhast.endOfTick`: uniform `0.91F` drag, NO gravity!
+                ps.client_velocity *= f64::from(0.91_f32);
+            } else {
+                let walking_on_powder_snow = !in_vehicle
+                    && world
+                        .get_block(
+                            GrimMath::floor(ps.x),
+                            GrimMath::floor(ps.y),
+                            GrimMath::floor(ps.z),
+                        )
+                        .name
+                        == "powder_snow"
+                    && inv.boots().item_id == pumpkin_data::item::Item::LEATHER_BOOTS.id;
+                ps.is_climbing = Collisions::on_climbable_versioned(world, ps.x, ps.y, ps.z, ps.is_gliding, ps.client_version);
+                let pre_end_y = ps.client_velocity.y;
+                if ps.point_three.is_near_climbable || ps.is_climbing || walking_on_powder_snow {
+                    let mut lv = ps.client_velocity.with_y(0.2);
+                    PredictionEngine::static_normal_end_of_tick(ps, &mut lv, pre_end_y, base_g, has_levitation, has_slow_falling, air_drag_mod);
+                    ps.last_was_climbing = lv.y;
+                }
+                let mut next_vel = ps.client_velocity;
+                PredictionEngine::static_normal_end_of_tick(ps, &mut next_vel, pre_end_y, base_g, has_levitation, has_slow_falling, air_drag_mod);
+                ps.client_velocity = next_vel;
             }
-            let mut next_vel = ps.client_velocity;
-            PredictionEngine::static_normal_end_of_tick(ps, &mut next_vel, pre_end_y, base_g, has_levitation, has_slow_falling, air_drag_mod);
-            ps.client_velocity = next_vel;
         }
 
         // Post-travel block effects (1.21.2+ / 26.4.1)
         Self::apply_end_of_tick_blocks(ps, world, entities);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn move_entity(
         ps: &mut PhysicsState,
         world: &CompensatedWorld,
         entities: &CompensatedEntities,
+        vehicle_data: &mut VehicleData,
         inv: &CompensatedInventory,
         input_vel: Vec3d,
         mut collide: Vec3d,
@@ -602,12 +779,28 @@ impl MovementTicker {
             ps.on_ground = calc_ground;
         }
 
-        let scale = entities.self_entity.attributes.scale.get() as f32;
-        ps.bounding_box = Aabb::from_pos_size(ps.x, ps.y, ps.z, ps.pose.width() * scale, ps.pose.height() * scale);
+        // Verbatim `MovementTicker.java:199`: use vehicle dimensions when mounted (`GetBoundingBox`).
+        ps.bounding_box = ps.collision_box_for_player(entities, ps.x, ps.y, ps.z);
+        // Verbatim `MovementTicker.java:203-214`: mid-move fluid interaction for `1.21.5..=26.3`.
+        let is_boat_or_ghast = entities
+            .riding_entity()
+            .is_some_and(|r| matches!(r.kind, EntityKind::Boat | EntityKind::HappyGhast));
+        if ps.client_version >= JavaMinecraftVersion::V_1_21_5
+            && ps.client_version < JavaMinecraftVersion::V_26_4
+            && !ps.was_touching_water
+            && !is_boat_or_ghast
+        {
+            if ps.client_version <= JavaMinecraftVersion::V_1_21_11 {
+                super::PlayerBaseTick::update_water_only_mid_move(ps, world, entities);
+            } else {
+                super::PlayerBaseTick::update_fluid_interaction(ps, world, entities);
+            }
+        }
         if ps.on_ground {
             ps.fall_distance = 0.0;
         } else if collide.y < 0.0 {
             ps.fall_distance -= collide.y;
+            vehicle_data.last_yd = collide.y;
         }
 
         let ctrl = entities.entity_in_control();
@@ -767,12 +960,12 @@ impl MovementTicker {
         let is_boat = entities.riding_entity().is_some_and(|r| r.kind == EntityKind::Boat);
         let is_living = entities.riding_entity().is_none_or(|r| r.is_living);
         let has_weaving = entities.self_entity.has_potion(effect_ids::WEAVING);
-        let scale = entities.self_entity.attributes.scale.get() as f32;
+        let (eff_w, eff_h) = ps.entity_dimensions(entities);
         Collisions::apply_block_effects_v1_21_10_ex(
             world,
             &ps.final_movements_this_tick,
-            ps.pose.width() * scale,
-            ps.pose.height() * scale,
+            eff_w,
+            eff_h,
             is_living,
             has_weaving,
             is_boat,

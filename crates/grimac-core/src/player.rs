@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use pumpkin_data::BlockStateId;
 use pumpkin_data::meta_data_type::MetaDataType;
-use pumpkin_protocol::java::client::play::{CPlayPing, CPlayerPosition, CSetEntityMetadata};
+use pumpkin_protocol::java::client::play::{
+    CMoveVehicle, CPlayPing, CPlayerPosition, CSetEntityMetadata,
+};
 use pumpkin_protocol::{ClientPacket, PositionFlag, VarInt};
 use pumpkin_util::GameMode;
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -28,7 +30,7 @@ use crate::entities::{
 };
 use crate::flag_config::FlagConfig;
 use crate::latency::{LatencyQueue, LatencyTask, PingChannel, TransactionTracker, now_millis, now_nanos};
-use crate::math::{Aabb, Vec3d};
+use crate::math::Vec3d;
 use crate::prediction::PhysicsState;
 use crate::punishment::{AlertManager, PunishmentManager};
 use crate::setback::{SetbackAction, SetbackTeleportUtil};
@@ -418,16 +420,41 @@ impl GrimPlayer {
         match task {
             LatencyTask::WorldBlock { x, y, z, state_id } => {
                 let bsid = BlockStateId::new_or_air(state_id);
-                let _ = self.world.update_block(
+                if let Some((old_id, new_id)) = self.world.update_block(
                     x,
                     y,
                     z,
                     bsid,
                     Vec3d::new(self.physics.x, self.physics.y, self.physics.z),
-                );
-                let mut pt3 = self.physics.point_three.clone();
-                pt3.handle_change_block(x, y, z, bsid, &self.physics, &self.world, &self.inventory, &self.entities);
-                self.physics.point_three = pt3;
+                ) {
+                    // Verbatim `CompensatedWorld.java:377-387`: check BOTH old & new states
+                    // against `PointThreeEstimator.handleChangeBlock`!
+                    let mut pt3 = self.physics.point_three.clone();
+                    let a = pt3.handle_change_block(
+                        x,
+                        y,
+                        z,
+                        old_id,
+                        &self.physics,
+                        &self.world,
+                        &self.inventory,
+                        &self.entities,
+                    );
+                    let b = pt3.handle_change_block(
+                        x,
+                        y,
+                        z,
+                        new_id,
+                        &self.physics,
+                        &self.world,
+                        &self.inventory,
+                        &self.entities,
+                    );
+                    self.physics.point_three = pt3;
+                    if a || b {
+                        self.physics.uncertainty.last_point_three.reset();
+                    }
+                }
             }
             LatencyTask::UnloadChunk { cx, cz } => {
                 self.world.remove_chunk(cx, cz);
@@ -438,12 +465,36 @@ impl GrimPlayer {
             LatencyTask::MultiBlockUpdate(updates) => {
                 let ppos = Vec3d::new(self.physics.x, self.physics.y, self.physics.z);
                 let mut pt3 = self.physics.point_three.clone();
+                let mut hit_pt3 = false;
                 for (x, y, z, state_id) in updates {
                     let bsid = BlockStateId::new_or_air(state_id);
-                    let _ = self.world.update_block(x, y, z, bsid, ppos);
-                    pt3.handle_change_block(x, y, z, bsid, &self.physics, &self.world, &self.inventory, &self.entities);
+                    if let Some((old_id, new_id)) = self.world.update_block(x, y, z, bsid, ppos) {
+                        hit_pt3 |= pt3.handle_change_block(
+                            x,
+                            y,
+                            z,
+                            old_id,
+                            &self.physics,
+                            &self.world,
+                            &self.inventory,
+                            &self.entities,
+                        );
+                        hit_pt3 |= pt3.handle_change_block(
+                            x,
+                            y,
+                            z,
+                            new_id,
+                            &self.physics,
+                            &self.world,
+                            &self.inventory,
+                            &self.entities,
+                        );
+                    }
                 }
                 self.physics.point_three = pt3;
+                if hit_pt3 {
+                    self.physics.uncertainty.last_point_three.reset();
+                }
             }
             LatencyTask::SpawnEntity(s) => {
                 if s.entity_id != self.entity_id {
@@ -651,6 +702,10 @@ impl GrimPlayer {
                 vehicle_id,
                 passengers,
             } => {
+                // Verbatim `PacketEntityReplication.java:500`: ignore SET_PASSENGERS for unknown vehicles.
+                if !self.entities.entity_map.contains_key(&vehicle_id) {
+                    return;
+                }
                 let prev_passengers = self
                     .entities
                     .entity_map
@@ -923,13 +978,11 @@ impl GrimPlayer {
                         self.physics.x = snap_pos.x;
                         self.physics.y = snap_pos.y;
                         self.physics.z = snap_pos.z;
-                        let scale = self.entities.self_entity.attributes.scale.get() as f32;
-                        self.physics.bounding_box = Aabb::from_pos_size(
+                        self.physics.bounding_box = self.physics.collision_box_for_player(
+                            &self.entities,
                             snap_pos.x,
                             snap_pos.y,
                             snap_pos.z,
-                            self.physics.pose.width() * scale,
-                            self.physics.pose.height() * scale,
                         );
                         self.checks.prediction.phase_old_bb = self.physics.bounding_box;
                         break;
@@ -1246,6 +1299,7 @@ impl GrimPlayer {
     ) {
         let in_vehicle = self.entities.self_entity.riding.is_some();
         let wearing_boots = self.physics.wearing_leather_boots(&self.inventory, in_vehicle);
+        let (eff_w, eff_h) = self.physics.entity_dimensions(&self.entities);
         let action = self.setback.build_setback(
             &self.world,
             simulate_next_tick,
@@ -1255,8 +1309,8 @@ impl GrimPlayer {
             in_vehicle,
             wearing_boots,
             self.client_version,
-            self.physics.pose.width(),
-            self.physics.pose.height(),
+            eff_w,
+            eff_h,
             self.physics.gravity,
             self.disable_grim,
             self.no_setback_perm,
@@ -1287,8 +1341,28 @@ impl GrimPlayer {
                 teleport_id,
                 flags,
                 velocity,
-                ..
+                eject_vehicle,
             } => {
+                if eject_vehicle {
+                    // Vehicle setback uses `CMoveVehicle` (`SetbackTeleportUtil.java`), never foot `CPlayerPosition`.
+                    let pkt = CMoveVehicle::new(pos.x, pos.y, pos.z, self.physics.yaw, self.physics.pitch);
+                    let mut payload = Vec::with_capacity(32);
+                    if pkt
+                        .write_packet_data(&mut payload, &self.client_version)
+                        .is_ok()
+                    {
+                        effects.push(SideEffect::SendRawPacket {
+                            uuid: self.uuid,
+                            packet_id: pumpkin_data::packet::clientbound::play::MOVE_VEHICLE.0,
+                            payload,
+                        });
+                    }
+                    self.vehicle_data
+                        .vehicle_teleports
+                        .push_back((self.tx.last_sent_id(), pos));
+                    self.send_transaction(effects);
+                    return;
+                }
                 let mut pflags = Vec::new();
                 if flags.has(RelativeFlags::X) {
                     pflags.push(PositionFlag::X);
@@ -1316,7 +1390,7 @@ impl GrimPlayer {
                 );
                 let mut payload = Vec::with_capacity(64);
                 if pkt
-                    .write_packet_data(&mut payload, &JavaMinecraftVersion::V_26_4_1)
+                    .write_packet_data(&mut payload, &self.client_version)
                     .is_ok()
                 {
                     effects.push(SideEffect::SendRawPacket {
@@ -1401,13 +1475,16 @@ impl GrimPlayer {
         }
         if !cancel {
             let can_gm = is_creative && self.entities.self_entity.op_level >= 2;
-            let _ = crate::block_place::apply_predicted_placement(
+            let _ = crate::block_place::apply_predicted_placement_checked(
                 &mut self.world,
                 &c,
                 self.physics.yaw,
+                self.physics.pitch,
                 self.physics.is_sneaking,
                 can_gm,
                 Vec3d::new(self.physics.x, self.physics.y, self.physics.z),
+                Some(self.physics.bounding_box),
+                self.client_version,
             );
         }
         cancel

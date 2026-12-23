@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use pumpkin_data::block_properties::{DoubleBlockHalf, Facing};
+use pumpkin_data::block_properties::{DoorHinge, DoubleBlockHalf, Facing};
 use pumpkin_data::block_state::BlockState;
 use pumpkin_data::fluid::Fluid;
 use pumpkin_data::{Block, BlockDirection, BlockId, BlockStateId, Property, PropertyKey};
@@ -521,6 +521,28 @@ impl CompensatedWorld {
         self.pending_predictions.insert(sequence_id, (group_id, blocks));
     }
 
+    /// Returns `true` when any client block prediction is still awaiting `BLOCK_CHANGED_ACK`.
+    #[must_use]
+    pub fn has_pending_predictions(&self) -> bool {
+        !self.pending_predictions.is_empty() || !self.original_server_blocks.is_empty()
+    }
+
+    /// If `(x, y, z)` currently holds a client-predicted `AIR` block from an unacknowledged break
+    /// whose real server block in `original_server_blocks` is non-air (e.g. spawn protection rejected
+    /// the break with `BLOCK_UPDATE` before `BLOCK_CHANGED_ACK`'s ping returned), return the real
+    /// server block state so `AirLiquidBreak` does not false-flag while real air breaks still flag.
+    #[must_use]
+    pub fn resolve_predicted_air_to_server_block(&self, x: i32, y: i32, z: i32) -> Option<BlockStateId> {
+        if !self.get_block_state_id(x, y, z).to_state().is_air() {
+            return None;
+        }
+        let pred = self.original_server_blocks.get(&GrimMath::as_long(x, y, z))?;
+        if pred.original_state.to_state().is_air() {
+            return None;
+        }
+        Some(pred.original_state)
+    }
+
     /// Returns reverted positions so caller can snap player back if stuck inside reverted block.
     pub fn confirm_prediction(&mut self, ack_sequence: i32) -> Vec<(BlockPos, BlockStateId, Vec3d)> {
         let keys: Vec<i32> = self
@@ -724,6 +746,56 @@ impl CompensatedWorld {
         if name.ends_with("_trapdoor") {
             return matches!(block.get_property(sid, PropertyKey::Open), Some(Property::Open(true)))
                 && block.get_property(sid, PropertyKey::Facing) == Some(Property::Facing(opp_facing));
+        }
+        if name.ends_with("_door") {
+            let facing = match block.get_property(sid, PropertyKey::Facing) {
+                Some(Property::Facing(f)) => f,
+                _ => Facing::East,
+            };
+            let is_closed = !matches!(block.get_property(sid, PropertyKey::Open), Some(Property::Open(true)));
+            let is_right = matches!(
+                block.get_property(sid, PropertyKey::Hinge),
+                Some(Property::Hinge(DoorHinge::Right))
+            );
+            let door_dir = match facing {
+                Facing::South => {
+                    if is_closed {
+                        BlockDirection::South
+                    } else if is_right {
+                        BlockDirection::East
+                    } else {
+                        BlockDirection::West
+                    }
+                }
+                Facing::West => {
+                    if is_closed {
+                        BlockDirection::West
+                    } else if is_right {
+                        BlockDirection::South
+                    } else {
+                        BlockDirection::North
+                    }
+                }
+                Facing::North => {
+                    if is_closed {
+                        BlockDirection::North
+                    } else if is_right {
+                        BlockDirection::West
+                    } else {
+                        BlockDirection::East
+                    }
+                }
+                _ => {
+                    if is_closed {
+                        BlockDirection::East
+                    } else if is_right {
+                        BlockDirection::North
+                    } else {
+                        BlockDirection::South
+                    }
+                }
+            };
+            return door_dir.opposite() == dir;
         }
         if name.ends_with("_stairs") {
             return sid.to_state().is_side_solid(dir.opposite());

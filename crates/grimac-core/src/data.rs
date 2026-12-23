@@ -233,11 +233,12 @@ impl Pose {
 /// `BoatEntityStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BoatEntityStatus {
+    #[default]
+    Unknown,
     InWater,
     UnderWater,
     UnderFlowingWater,
     OnLand,
-    #[default]
     InAir,
 }
 

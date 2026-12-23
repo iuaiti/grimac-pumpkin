@@ -562,6 +562,28 @@ impl Collisions {
                         y += 1;
                         continue;
                     }
+                    if block.name == "icicle" && client_version < JavaMinecraftVersion::V_26_4 {
+                        // GrimAC `CollisionData.java:991-993`: pre-26.4 clients receive `icicle` as
+                        // `pointed_dripstone` with its `±0.125` XZ coordinate offset.
+                        let offset = Block::POINTED_DRIPSTONE.shape_offset_delta(&pos);
+                        for shape in st.get_block_collision_shapes() {
+                            let shifted = shape.shift(offset);
+                            let b = Aabb::from_pumpkin(shifted).offset(
+                                f64::from(x),
+                                f64::from(y),
+                                f64::from(z),
+                            );
+                            if only_check_collide {
+                                if b.is_collided(wanted) {
+                                    return true;
+                                }
+                            } else {
+                                out.push(b);
+                            }
+                        }
+                        y += 1;
+                        continue;
+                    }
                     if block.name == "straw_bed" && client_version < JavaMinecraftVersion::V_26_3 {
                         // ViaBackwards maps `straw_bed` to a standard bed (`0..9/16`) on `< 26.3`.
                         let b = Aabb::new(
@@ -1184,6 +1206,7 @@ impl Collisions {
         y: f64,
         z: f64,
         threshold: f64,
+        is_sneaking: bool,
         wearing_leather_boots: bool,
         client_version: JavaMinecraftVersion,
     ) -> bool {
@@ -1206,7 +1229,7 @@ impl Collisions {
                 0.0,
                 false,
                 false,
-                false,
+                is_sneaking,
                 wearing_leather_boots,
                 0.0,
                 false,
@@ -1237,6 +1260,7 @@ impl Collisions {
             z,
             threshold,
             false,
+            false,
             JavaMinecraftVersion::V_26_4_1,
         )
     }
@@ -1250,6 +1274,7 @@ impl Collisions {
         last_on_ground: bool,
         fall_distance: f64,
         max_up_step: f32,
+        is_sneaking: bool,
         wearing_leather_boots: bool,
         client_version: JavaMinecraftVersion,
     ) -> bool {
@@ -1265,6 +1290,7 @@ impl Collisions {
                 0.0,
                 0.0,
                 step - fall_distance,
+                is_sneaking,
                 wearing_leather_boots,
                 client_version,
             )
@@ -1287,6 +1313,7 @@ impl Collisions {
             fall_distance,
             max_up_step,
             false,
+            false,
             JavaMinecraftVersion::V_26_4_1,
         )
     }
@@ -1300,6 +1327,7 @@ impl Collisions {
         dx: f64,
         dz: f64,
         height: f64,
+        is_sneaking: bool,
         wearing_leather_boots: bool,
         client_version: JavaMinecraftVersion,
     ) -> bool {
@@ -1322,7 +1350,7 @@ impl Collisions {
             last_pos.x,
             last_pos.y,
             last_pos.z,
-            false,
+            is_sneaking,
             wearing_leather_boots,
             0.0,
             false,
@@ -1347,6 +1375,7 @@ impl Collisions {
             dz,
             height,
             false,
+            false,
             JavaMinecraftVersion::V_26_4_1,
         )
     }
@@ -1363,6 +1392,7 @@ impl Collisions {
         max_up_step: f32,
         last_on_ground: bool,
         fall_distance: f64,
+        is_sneaking: bool,
         wearing_leather_boots: bool,
         client_version: JavaMinecraftVersion,
     ) -> (f64, f64) {
@@ -1373,6 +1403,7 @@ impl Collisions {
             last_on_ground,
             fall_distance,
             max_up_step,
+            is_sneaking,
             wearing_leather_boots,
             client_version,
         ) {
@@ -1398,6 +1429,7 @@ impl Collisions {
                 dx,
                 0.0,
                 step,
+                is_sneaking,
                 wearing_leather_boots,
                 client_version,
             )
@@ -1412,6 +1444,7 @@ impl Collisions {
                 0.0,
                 dz,
                 step,
+                is_sneaking,
                 wearing_leather_boots,
                 client_version,
             )
@@ -1427,6 +1460,7 @@ impl Collisions {
                 dx,
                 dz,
                 step,
+                is_sneaking,
                 wearing_leather_boots,
                 client_version,
             )
@@ -1458,6 +1492,7 @@ impl Collisions {
             max_up_step,
             last_on_ground,
             fall_distance,
+            false,
             false,
             JavaMinecraftVersion::V_26_4_1,
         )

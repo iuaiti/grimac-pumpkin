@@ -3,6 +3,7 @@
 
 use pumpkin_data::packet::{clientbound, serverbound};
 use pumpkin_data::BlockDirection;
+use pumpkin_protocol::java::client::play::CEntityVelocity;
 use pumpkin_protocol::java::server::play::{
     SAttack, SBundleItemSelected, SChatCommand, SChatCommandSigned, SChatMessage, SClientCommand,
     SClientInformationPlay, SCloseContainer, SCommandSuggestion, SConfirmTeleport, SCustomPayload,
@@ -12,7 +13,7 @@ use pumpkin_protocol::java::server::play::{
     SUseItem, SUseItemOn,
 };
 use pumpkin_protocol::ser::NetworkReadExt;
-use pumpkin_protocol::{PositionFlag, ServerPacket};
+use pumpkin_protocol::{ClientPacket, PositionFlag, ServerPacket, VarInt};
 use pumpkin_util::GameMode;
 use pumpkin_util::version::JavaMinecraftVersion;
 
@@ -142,6 +143,7 @@ pub const fn is_watched_outbound_packet(packet_id: i32) -> bool {
     packet_id == clientbound::play::PING.0
         || packet_id == clientbound::play::KEEP_ALIVE.0
         || packet_id == clientbound::play::PLAYER_POSITION.0
+        || packet_id == clientbound::play::MOVE_VEHICLE.0
         || packet_id == clientbound::play::SET_ENTITY_MOTION.0
         || packet_id == clientbound::play::BLOCK_UPDATE.0
         || packet_id == clientbound::play::BLOCK_EVENT.0
@@ -517,6 +519,9 @@ pub fn handle_inbound_for_version(
                     if tsb { gp.execute_setback(false, false, base_cd, effects); }
                     if !cancel {
                         run_flying(gp, effects, cfg, flag_cfg, None, Some((pkt.yaw, pkt.pitch)), pkt.ground, false, None);
+                        if gp.entities.self_entity.riding.is_some() {
+                            tick_player_world_in_vehicle(gp);
+                        }
                     }
                 }
                 gp.tick_grace_windows();
@@ -631,8 +636,11 @@ pub fn handle_inbound_for_version(
                         gp.physics.z = to.z;
                         gp.physics.yaw = vu.yaw;
                         gp.physics.pitch = vu.pitch;
-                        let mut pu = PositionUpdate { from, to, on_ground: false, setback: None, teleport_data: None, is_teleport: vu.is_teleport };
+                        let mut pu = PositionUpdate { from, to, on_ground: vu.on_ground, setback: None, teleport_data: None, is_teleport: vu.is_teleport };
                         run_prediction(gp, effects, cfg, flag_cfg, &mut pu);
+                        gp.packet_state.received_steer_vehicle = false;
+                        gp.packet_state.did_send_movement_before_tick_end = true;
+                        gp.checks.vehicle.last_tick_vehicle_id = gp.entities.self_entity.riding;
                     }
                 }
                 gp.tick_grace_windows();
@@ -642,23 +650,73 @@ pub fn handle_inbound_for_version(
             if let Ok(pkt) = SPlayerInput::read(&mut slice, &read_ver) {
                 gp.checks.badpackets.on_player_input(&mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
                 let ki = KnownInput::from_bits(pkt.input);
+                let raw_fwd = f32::from(ki.forward) - f32::from(ki.backward);
+                let raw_side = f32::from(ki.left) - f32::from(ki.right);
+                // Verbatim `PacketPlayerSteer.java:74-81`:
+                // 1.21.5+ normalizes `(forward, sideways)` and applies `modifyInputSpeedForSquareMovement`;
+                // 1.21.6+ drives `is_sneaking` from `PLAYER_INPUT.shift` (1.21.4/1.21.5 use `PLAYER_COMMAND`).
+                let (fwd, side) = if gp.client_version >= JavaMinecraftVersion::V_1_21_5 {
+                    let len_sq = raw_fwd * raw_fwd + raw_side * raw_side;
+                    if len_sq == 0.0_f32 {
+                        (0.0_f32, 0.0_f32)
+                    } else {
+                        let inv = if len_sq < 1.0E-4_f32 { 0.0_f32 } else { 1.0_f32 / len_sq.sqrt() };
+                        let mut x = raw_fwd * inv * 0.98_f32;
+                        let mut y = raw_side * inv * 0.98_f32;
+                        if gp.packet_state.is_slowed_by_using_item()
+                            && gp.entities.self_entity.riding.is_none()
+                        {
+                            x *= 0.2_f32;
+                            y *= 0.2_f32;
+                        }
+                        if gp.physics.is_slow_movement {
+                            x *= gp.physics.sneaking_speed_multiplier;
+                            y *= gp.physics.sneaking_speed_multiplier;
+                        }
+                        let mlen = (x * x + y * y).sqrt();
+                        if mlen <= 0.0_f32 {
+                            (x, y)
+                        } else {
+                            let ux = x / mlen;
+                            let uy = y / mlen;
+                            let ax = ux.abs();
+                            let ay = uy.abs();
+                            let add = if ay > ax { ax / ay } else { ay / ax };
+                            let dist = (1.0_f32 + add * add).sqrt();
+                            let m = (mlen * dist).min(1.0_f32);
+                            (ux * m, uy * m)
+                        }
+                    }
+                } else {
+                    (raw_fwd * 0.98_f32, raw_side * 0.98_f32)
+                };
+                gp.vehicle_data.next_vehicle_forward = fwd;
+                gp.vehicle_data.next_vehicle_horizontal = side;
+                if gp.client_version >= JavaMinecraftVersion::V_1_21_6 {
+                    gp.physics.is_sneaking = ki.shift;
+                }
                 gp.packet_state.known_input = ki;
                 if ki.jump {
                     gp.packet_state.had_jump_input = true;
                 }
-                gp.physics.is_sneaking = ki.shift;
-                let fwd = (f32::from(ki.forward) - f32::from(ki.backward)) * 0.98_f32;
-                let side = (f32::from(ki.left) - f32::from(ki.right)) * 0.98_f32;
-                gp.vehicle_data.next_vehicle_forward = fwd;
-                gp.vehicle_data.next_vehicle_horizontal = side;
                 gp.checks.elytra.on_update_input(ki.jump, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm);
             }
         }
         id if id == serverbound::play::PLAYER_COMMAND.0 => {
             if let Ok(pkt) = SPlayerCommand::read(&mut slice, &read_ver) {
                 let action_name = match pkt.action {
-                    pumpkin_protocol::java::server::play::Action::StartSneaking => "start_sneaking",
-                    pumpkin_protocol::java::server::play::Action::StopSneaking => "stop_sneaking",
+                    pumpkin_protocol::java::server::play::Action::StartSneaking => {
+                        if gp.client_version < JavaMinecraftVersion::V_1_21_6 {
+                            gp.physics.is_sneaking = true;
+                        }
+                        "start_sneaking"
+                    }
+                    pumpkin_protocol::java::server::play::Action::StopSneaking => {
+                        if gp.client_version < JavaMinecraftVersion::V_1_21_6 {
+                            gp.physics.is_sneaking = false;
+                        }
+                        "stop_sneaking"
+                    }
                     pumpkin_protocol::java::server::play::Action::LeaveBed => "leave_bed",
                     pumpkin_protocol::java::server::play::Action::StartSprinting => {
                         gp.physics.is_sprinting = true;
@@ -827,13 +885,18 @@ pub fn handle_inbound_for_version(
                     if action != DiggingAction::CancelledDigging {
                         cancel |= gp.checks.badpackets.check_sequence(seq, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                     }
+                    let raw_state_id = gp.world.get_block_state_id(pkt.position.0.x, pkt.position.0.y, pkt.position.0.z);
+                    let state_id = gp
+                        .world
+                        .resolve_predicted_air_to_server_block(pkt.position.0.x, pkt.position.0.y, pkt.position.0.z)
+                        .unwrap_or(raw_state_id);
                     let mut ctx = BlockBreakContext {
                         position: pkt.position,
                         face_id: pkt.face,
                         face: BlockDirection::from_index(pkt.face),
                         action,
                         sequence: seq,
-                        state_id: gp.world.get_block_state_id(pkt.position.0.x, pkt.position.0.y, pkt.position.0.z),
+                        state_id,
                         cancelled: cancel,
                         mining_start_damage: None,
                     };
@@ -1347,6 +1410,14 @@ fn run_flying(
         };
         if gp.entities.self_entity.riding.is_none() {
             run_prediction(gp, effects, cfg, flag_cfg, &mut pu);
+        } else if is_teleport {
+            gp.physics.bounding_box = gp.physics.collision_box_for_player(
+                &gp.entities,
+                gp.physics.x,
+                gp.physics.y,
+                gp.physics.z,
+            );
+            gp.checks.prediction.phase_old_bb = gp.physics.bounding_box;
         }
     } else {
         // Verbatim `CheckManagerListener.java:805-855`:
@@ -1363,6 +1434,7 @@ fn run_flying(
                 gp.physics.y,
                 gp.physics.z,
                 gp.physics.movement_threshold(),
+                gp.physics.is_sneaking,
                 wearing_boots,
                 gp.client_version,
             );
@@ -1476,13 +1548,11 @@ fn run_prediction(
         gp.physics.client_velocity = Vec3d::new(dx, dy, dz);
         gp.physics.last_on_ground = pu.on_ground;
         gp.physics.on_ground = pu.on_ground;
-        let scale = gp.entities.self_entity.attributes.scale.get() as f32;
-        gp.physics.bounding_box = crate::math::Aabb::from_pos_size(
+        gp.physics.bounding_box = gp.physics.collision_box_for_player(
+            &gp.entities,
             gp.physics.x,
             gp.physics.y,
             gp.physics.z,
-            gp.physics.pose.width() * scale,
-            gp.physics.pose.height() * scale,
         );
         gp.checks.prediction.phase_old_bb = gp.physics.bounding_box;
         gp.setback.on_prediction_complete(
@@ -1683,6 +1753,60 @@ fn run_prediction(
     }
 }
 
+/// Verbatim `PacketPlayerSteer.tickPlayerWorld` for non-controlling passengers & minecarts.
+fn tick_player_world_in_vehicle(gp: &mut GrimPlayer) {
+    if gp.packet_state.received_steer_vehicle
+        && let Some(vid) = gp.entities.self_entity.riding
+    {
+        let client_controlled = gp.entities.entity_map.get(&vid).is_some_and(|r| {
+            let is_ctrl_kind = matches!(
+                r.kind,
+                crate::entities::EntityKind::Boat
+                    | crate::entities::EntityKind::HappyGhast
+                    | crate::entities::EntityKind::Horse
+                    | crate::entities::EntityKind::Camel
+                    | crate::entities::EntityKind::Nautilus
+            );
+            is_ctrl_kind && r.passengers.first().copied() == Some(gp.entity_id)
+        });
+        if client_controlled {
+            return;
+        }
+        gp.world.tick_piston_area();
+        gp.entities.tick_interpolations(false, gp.tx.last_received_id());
+        gp.entities.tick_dashables();
+        gp.vehicle_data.last_dummy = true;
+
+        gp.checks.velocity.pop_pending_for_movement(vid, gp.tx.last_received_id());
+        if let Some(ref fb) = gp.checks.velocity.first_bread_kb {
+            gp.physics.client_velocity = fb.vector;
+        }
+        if let Some(ref kb) = gp.checks.velocity.likely_kb {
+            gp.physics.client_velocity = kb.vector;
+        }
+        gp.checks.velocity.kb_exempt = true;
+        gp.checks.velocity.exp_exempt = true;
+
+        gp.physics.last_x = gp.physics.x;
+        gp.physics.last_y = gp.physics.y;
+        gp.physics.last_z = gp.physics.z;
+        if let Some(r) = gp.entities.entity_map.get(&vid) {
+            let vpos = r.possible_collision_boxes();
+            gp.physics.x = (vpos.min_x + vpos.max_x) * 0.5;
+            gp.physics.y = (vpos.min_y + vpos.max_y) * 0.5;
+            gp.physics.z = (vpos.min_z + vpos.max_z) * 0.5;
+        }
+        if gp.physics.is_sprinting != gp.physics.last_sprinting {
+            gp.entities.has_sprinting_attribute_enabled = gp.physics.is_sprinting;
+        }
+        gp.physics.last_sprinting = gp.physics.is_sprinting;
+        if gp.client_version >= JavaMinecraftVersion::V_1_21_5 {
+            gp.entities.has_sprinting_attribute_enabled = false;
+        }
+    }
+    gp.packet_state.received_steer_vehicle = true;
+}
+
 /// Handle outbound Java play packet purely in memory, returning extra packets to inject right after.
 /// Coalesces non-critical ping injections and tags extra-packet pings to eliminate wire spam & ordering races.
 pub fn handle_outbound(
@@ -1839,6 +1963,21 @@ pub fn handle_outbound_for_version(
                 push_critical_ping(gp, &mut extra_packets);
             }
         }
+        id if id == clientbound::play::MOVE_VEHICLE.0 => {
+            if let (Ok(x), Ok(y), Ok(z), Ok(_yaw), Ok(_pitch)) = (
+                payload.get_f64_be(),
+                payload.get_f64_be(),
+                payload.get_f64_be(),
+                payload.get_f32_be(),
+                payload.get_f32_be(),
+            ) {
+                push_critical_ping(gp, &mut extra_packets);
+                let tx_id = gp.tx.last_sent_id();
+                gp.vehicle_data
+                    .vehicle_teleports
+                    .push_back((tx_id, Vec3d::new(x, y, z)));
+            }
+        }
         id if id == clientbound::play::SET_ENTITY_MOTION.0 => {
             if let Some((ent_id, vel)) =
                 crate::outbound::decode_set_entity_motion_versioned(&mut payload, wire_ver)
@@ -1859,6 +1998,9 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::BLOCK_UPDATE.0 => {
             if let (Ok(pos), Ok(state_var)) = (payload.get_block_pos(&wire_ver), payload.get_var_int()) {
+                // Send/coalesce ping BEFORE reading `tx` so server block changes (e.g. falling
+                // sand/gravel on Soul Sand or spawn protection rejects) never apply 1 RTT early!
+                push_entity_move_ping(gp, &mut extra_packets);
                 let tx = gp.tx.last_sent_id();
                 let state_id = crate::protocol_compat::remap_block_state_to_host(
                     wire_ver,
@@ -1873,14 +2015,13 @@ pub fn handle_outbound_for_version(
                         state_id,
                     },
                 );
-                push_coalesced_ping(gp, &mut extra_packets);
             }
         }
         id if id == clientbound::play::BLOCK_EVENT.0 => {
             if let Some(ev) = crate::outbound::decode_block_event_versioned(&mut payload, wire_ver) {
+                push_entity_move_ping(gp, &mut extra_packets);
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::BlockEvent { ev, tx_sent: tx });
-                push_coalesced_ping(gp, &mut extra_packets);
             }
         }
         id if id == clientbound::play::FORGET_LEVEL_CHUNK.0 => {
@@ -1966,7 +2107,11 @@ pub fn handle_outbound_for_version(
             }
         }
         id if id == clientbound::play::BLOCK_CHANGED_ACK.0 => {
-            if let Ok(seq) = payload.get_var_int() {
+            if gp.world.has_pending_predictions()
+                && let Ok(seq) = payload.get_var_int()
+            {
+                // Verbatim `CompensatedWorld.handlePredictionConfirmation`: ping BEFORE scheduling!
+                push_critical_ping(gp, &mut extra_packets);
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::ConfirmPrediction(seq.0));
             }
@@ -1985,9 +2130,9 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::SECTION_BLOCKS_UPDATE.0 => {
             if let Some(updates) = crate::outbound::decode_section_blocks_update_versioned(&mut payload, wire_ver) {
+                push_entity_move_ping(gp, &mut extra_packets);
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::MultiBlockUpdate(updates));
-                push_coalesced_ping(gp, &mut extra_packets);
             }
         }
         id if id == clientbound::play::ADD_ENTITY.0 => {
@@ -2061,6 +2206,40 @@ pub fn handle_outbound_for_version(
             if let Some((vehicle_id, passengers)) =
                 crate::outbound::decode_set_passengers(&mut payload)
             {
+                // Verbatim `PacketEntityReplication.handleMountVehicle` + `GrimPlayer.handleMountVehicle`:
+                let was_in_vehicle = gp.entities.server_player_vehicle == Some(vehicle_id);
+                let in_this_vehicle = passengers.contains(&gp.entity_id);
+                if in_this_vehicle && !was_in_vehicle {
+                    gp.entities.server_player_vehicle = Some(vehicle_id);
+                    let should_zero_vel = gp.entities.entity_map.get(&vehicle_id).is_some_and(|v| {
+                        matches!(
+                            v.kind,
+                            crate::entities::EntityKind::Boat
+                                | crate::entities::EntityKind::Horse
+                                | crate::entities::EntityKind::Pig
+                                | crate::entities::EntityKind::Strider
+                                | crate::entities::EntityKind::Camel
+                                | crate::entities::EntityKind::HappyGhast
+                                | crate::entities::EntityKind::Nautilus
+                        )
+                    });
+                    if should_zero_vel {
+                        let pkt = CEntityVelocity::new(
+                            VarInt(vehicle_id),
+                            pumpkin_util::math::vector3::Vector3::new(0.0, 0.0, 0.0),
+                        );
+                        let mut vel_buf = Vec::with_capacity(12);
+                        if pkt.write_packet_data(&mut vel_buf, &client_version).is_ok() {
+                            extra_packets.push((clientbound::play::SET_ENTITY_MOTION.0, vel_buf));
+                        }
+                    }
+                } else if !in_this_vehicle && was_in_vehicle {
+                    gp.entities.server_player_vehicle = None;
+                }
+                if was_in_vehicle || in_this_vehicle {
+                    // Ping BEFORE reading `tx` so mount/dismount never applies before the client receives it!
+                    push_critical_ping(gp, &mut extra_packets);
+                }
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(
                     tx,
@@ -2069,7 +2248,6 @@ pub fn handle_outbound_for_version(
                         passengers,
                     },
                 );
-                push_critical_ping(gp, &mut extra_packets);
             }
         }
         id if id == clientbound::play::UPDATE_ATTRIBUTES.0 => {

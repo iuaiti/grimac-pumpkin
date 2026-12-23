@@ -351,6 +351,16 @@ impl PredictionEngine {
             }
         }
 
+        // Non-effective AI for vehicles on `<= 1.21.4` (`PredictionEngine.java:398`)
+        if entities.self_entity.riding.is_some()
+            && ps.client_version <= JavaMinecraftVersion::V_1_21_4
+            && !matches!(kind, EngineKind::Boat)
+        {
+            for v in &mut velocities {
+                v.vector *= 0.98;
+            }
+        }
+
         // Apply movement threshold:
         // - `1.21.5+`: combined XZ norm^2 < 9e-6 (`!in_vehicle`)
         // - `<= 1.21.4` or `in_vehicle`: independent `abs(x) < 0.003` and `abs(z) < 0.003`
@@ -433,7 +443,8 @@ impl PredictionEngine {
         let could_jump = packet_state.known_input.jump
             || packet_state.had_jump_input
             || (ps.last_on_ground && !ps.on_ground && ps.actual_movement.y > 0.05);
-        if !could_jump && !matches!(kind, EngineKind::Boat) {
+        // Verbatim `PredictionEngineLava.java:14`: lava NEVER gates `+0.04f` on `known_input.jump`!
+        if !could_jump && !matches!(kind, EngineKind::Boat | EngineKind::Lava) {
             return;
         }
         match kind {
@@ -469,7 +480,10 @@ impl PredictionEngine {
             }
             EngineKind::Water { .. } | EngineKind::Lava => {
                 let is_water = matches!(kind, EngineKind::Water { .. });
-                let fluid_h = if is_water {
+                // Verbatim `GrimPlayer.getFluidJumpHeight` (`>= 26.4` uses max of all fluids).
+                let fluid_h = if ps.client_version >= JavaMinecraftVersion::V_26_4 {
+                    ps.fluid_height_water.max(ps.fluid_height_lava)
+                } else if is_water {
                     ps.fluid_height_water
                 } else {
                     ps.fluid_height_lava
@@ -585,45 +599,86 @@ impl PredictionEngine {
         *velocities = next;
     }
 
+    fn get_water_level_above(ps: &PhysicsState, world: &CompensatedWorld, vd: &VehicleData) -> f32 {
+        let bb = ps.bounding_box;
+        let min_x = GrimMath::floor(bb.min_x);
+        let max_x = GrimMath::ceil(bb.max_x);
+        let min_y = GrimMath::floor(bb.max_y);
+        let max_y = GrimMath::ceil(bb.max_y - vd.last_yd);
+        let min_z = GrimMath::floor(bb.min_z);
+        let max_z = GrimMath::ceil(bb.max_z);
+
+        'outer: for y in min_y..max_y {
+            let mut max_lvl = 0.0_f32;
+            for x in min_x..max_x {
+                for z in min_z..max_z {
+                    let lvl = world.get_water_fluid_level_at(x, y, z);
+                    max_lvl = max_lvl.max(lvl);
+                    if max_lvl >= 1.0_f32 {
+                        continue 'outer;
+                    }
+                }
+            }
+            if max_lvl < 1.0_f32 {
+                return y as f32 + max_lvl;
+            }
+        }
+        (max_y + 1) as f32
+    }
+
     fn float_boat(
         ps: &mut PhysicsState,
-        _world: &CompensatedWorld,
-        _entities: &CompensatedEntities,
+        world: &CompensatedWorld,
+        entities: &CompensatedEntities,
         vd: &mut VehicleData,
         velocities: &mut [VectorData],
     ) {
         use crate::data::BoatEntityStatus;
-        let d1 = if ps.has_gravity { -(0.04_f32 as f64) } else { 0.0 };
-        let mut d2 = 0.0_f64;
-        let inv_friction: f32;
-        match vd.status {
-            BoatEntityStatus::InWater => {
-                d2 = (vd.water_level - ps.last_y) / 0.5625;
-                inv_friction = 0.9;
+        let base_d1 = if ps.has_gravity { -(0.04_f32 as f64) } else { 0.0 };
+        let snap_from_air = vd.old_status == BoatEntityStatus::InAir
+            && vd.status != BoatEntityStatus::InAir
+            && vd.status != BoatEntityStatus::OnLand
+            && vd.status != BoatEntityStatus::Unknown;
+        if snap_from_air {
+            vd.water_level = ps.last_y + ps.bounding_box.max_y - ps.bounding_box.min_y;
+            let above = f64::from(Self::get_water_level_above(ps, world, vd));
+            ps.last_y = above - f64::from(0.5625_f32) + 0.101;
+            ps.bounding_box = ps.collision_box_for_player(entities, ps.last_x, ps.last_y, ps.last_z);
+            ps.actual_movement = Vec3d::new(ps.x - ps.last_x, ps.y - ps.last_y, ps.z - ps.last_z);
+            for v in velocities {
+                v.vector.y = 0.0;
             }
-            BoatEntityStatus::UnderFlowingWater => {
-                inv_friction = 0.9;
-            }
-            BoatEntityStatus::UnderWater => {
-                d2 = 0.01_f32 as f64;
-                inv_friction = 0.45;
-            }
-            BoatEntityStatus::InAir => {
-                inv_friction = 0.9;
-            }
-            BoatEntityStatus::OnLand => {
-                inv_friction = vd.land_friction;
-                vd.land_friction /= 2.0;
-            }
+            vd.last_yd = 0.0;
+            vd.status = BoatEntityStatus::InWater;
+            return;
+        }
+        let bb_h = (ps.bounding_box.max_y - ps.bounding_box.min_y).max(0.5625);
+        let land_fric_snap = vd.land_friction;
+        if vd.status == BoatEntityStatus::OnLand {
+            vd.land_friction /= 2.0;
         }
         for v in velocities {
-            v.vector.x *= f64::from(inv_friction);
-            v.vector.z *= f64::from(inv_friction);
-            v.vector.y += if vd.status == BoatEntityStatus::UnderFlowingWater {
-                -7.0E-4
-            } else {
-                d1
+            let mut d1 = base_d1;
+            let mut d2 = 0.0_f64;
+            let inv_friction: f32 = match vd.status {
+                BoatEntityStatus::InWater => {
+                    d2 = (vd.water_level - ps.last_y) / bb_h;
+                    0.9
+                }
+                BoatEntityStatus::UnderFlowingWater => {
+                    d1 = -7.0E-4;
+                    0.9
+                }
+                BoatEntityStatus::UnderWater => {
+                    d2 = 0.01_f32 as f64;
+                    0.45
+                }
+                BoatEntityStatus::InAir | BoatEntityStatus::Unknown => 0.9,
+                BoatEntityStatus::OnLand => land_fric_snap,
             };
+            v.vector.x *= f64::from(inv_friction);
+            v.vector.y += d1;
+            v.vector.z *= f64::from(inv_friction);
             if d2 > 0.0 {
                 v.vector.y = (v.vector.y + d2 * 0.061_538_460_162_969_73) * 0.75;
             }
@@ -1170,11 +1225,37 @@ impl PredictionEngine {
                 false,
                 ps.client_version,
             );
-        if ps.uncertainty.last_vehicle_switch.has_occurred_since(1)
-            || ps.uncertainty.last_hard_colliding_lerping_entity.has_occurred_since(2)
+        if ps.uncertainty.last_vehicle_switch.has_occurred_since(0)
+            || ps.uncertainty.last_hard_colliding_lerping_entity.has_occurred_since(3)
             || ceiling_003
         {
             box_ = box_.expand_to_absolute_coordinates(0.0, 0.0, 0.0);
+        }
+
+        // Handle missing a tick with friction in vehicles (`PredictionEngine.java:727-745`)
+        if ps.uncertainty.last_vehicle_switch.has_occurred_since(1) {
+            let air_mod = entities.entity_in_control().attributes.air_drag_modifier.get() as f32;
+            let air_drag = f64::from(BlockProperties::modified_air_drag(0.91_f32, air_mod));
+            let true_friction = if ps.was_touching_lava {
+                0.5_f64
+            } else if ps.was_touching_water {
+                0.96_f64
+            } else if ps.last_on_ground {
+                f64::from(ps.friction)
+            } else {
+                air_drag
+            };
+            let max_y = box_.max_y.max(box_.max_y + (box_.max_y - ps.gravity) * air_drag);
+            let min_y = box_.min_y.min(box_.min_y + (box_.min_y - ps.gravity) * air_drag);
+            let min_x = box_.min_x.min(box_.min_x - ps.speed * true_friction);
+            let min_z = box_.min_z.min(box_.min_z - ps.speed * true_friction);
+            let max_x = box_.max_x.max(box_.max_x + ps.speed * true_friction);
+            let max_z = box_.max_z.max(box_.max_z + ps.speed * true_friction);
+            box_ = Aabb::new(min_x, min_y, min_z, max_x, max_y, max_z).expand(0.05, 0.0, 0.05);
+        }
+
+        if ps.uncertainty.last_vehicle_switch.has_occurred_since(10) {
+            box_ = box_.expand_uniform(0.001);
         }
 
         if px != 0.0 {
@@ -1234,6 +1315,9 @@ impl PredictionEngine {
                 .cmp(&score(b))
                 .then_with(|| a.vector.distance_sq(actual).total_cmp(&b.vector.distance_sq(actual)))
         });
+
+        // Verbatim `PredictionEngine.java:86`: record candidate velocities for `SneakingEstimator`.
+        ps.sneaking_estimator.store_possible_velocities(candidates);
 
         let orig_bb = ps.bounding_box;
         let pt3_bb = Aabb::from_pos_size(ps.last_x, ps.last_y, ps.last_z, 0.6, 0.6);

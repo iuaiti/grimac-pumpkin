@@ -4283,3 +4283,1104 @@ fn parity_7_powder_snow_walk_climb_and_exit_with_leather_boots() {
     assert!(y >= 67.0, "Player must have climbed out the top of powder snow column (y={y:.3})");
     assert_no_false_flags(&h, &all_fx, "parity_7_powder_snow_climb_and_exit");
 }
+
+// ============================================================================
+// M46–M53 REGRESSION HELPERS & E2E TESTS
+// ============================================================================
+
+fn encode_set_passengers_buf(vehicle_id: i32, passengers: &[i32]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    assert!(buf.write_var_int(&VarInt(vehicle_id)).is_ok());
+    assert!(buf.write_var_int(&VarInt(passengers.len() as i32)).is_ok());
+    for &p in passengers {
+        assert!(buf.write_var_int(&VarInt(p)).is_ok());
+    }
+    buf
+}
+
+fn send_full_input(
+    h: &mut SessionHarness,
+    forward: bool,
+    backward: bool,
+    left: bool,
+    right: bool,
+    jump: bool,
+    shift: bool,
+    sprint: bool,
+) {
+    let ver = h.inbound_wire_version();
+    let mut bits = 0_u8;
+    if forward {
+        bits |= 1 << 0;
+    }
+    if backward {
+        bits |= 1 << 1;
+    }
+    if left {
+        bits |= 1 << 2;
+    }
+    if right {
+        bits |= 1 << 3;
+    }
+    if jump {
+        bits |= 1 << 4;
+    }
+    if shift {
+        bits |= 1 << 5;
+    }
+    if sprint {
+        bits |= 1 << 6;
+    }
+    let pkt = SPlayerInput { input: bits as i8 };
+    let _ = h.send_inbound_raw(serverbound::play::PLAYER_INPUT.0, &enc(&pkt, ver));
+}
+
+fn send_vehicle_move(
+    h: &mut SessionHarness,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) -> (bool, Vec<SideEffect>) {
+    let ver = h.inbound_wire_version();
+    let pkt = pumpkin_protocol::java::server::play::SMoveVehicle {
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+        on_ground,
+    };
+    h.send_inbound_raw(serverbound::play::MOVE_VEHICLE.0, &enc(&pkt, ver))
+}
+
+fn send_paddle_boat(h: &mut SessionHarness, left: bool, right: bool) -> (bool, Vec<SideEffect>) {
+    let ver = h.inbound_wire_version();
+    let pkt = pumpkin_protocol::java::server::play::SPaddleBoat {
+        left_paddle: left,
+        right_paddle: right,
+    };
+    h.send_inbound_raw(serverbound::play::PADDLE_BOAT.0, &enc(&pkt, ver))
+}
+
+fn send_player_rot(
+    h: &mut SessionHarness,
+    yaw: f32,
+    pitch: f32,
+    ground: bool,
+) -> (bool, Vec<SideEffect>) {
+    let ver = h.inbound_wire_version();
+    let pkt = SPlayerRotation { yaw, pitch, ground };
+    h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&pkt, ver))
+}
+
+// ============================================================================
+// M46: Boat Mount, Float, Row, Land & Dismount — ZERO Kicks, Setbacks, or Flags
+// ============================================================================
+#[test]
+fn m46_boat_mount_and_row_no_kick_or_flag() {
+    for (ver, order) in [
+        (V2641, ViaOrder::Native),
+        (V12111, ViaOrder::GrimBeforeVia),
+    ] {
+        let mut h = SessionHarness::new(
+            &format!("m46_boat_{ver:?}"),
+            "BoatRower",
+            ver,
+            order,
+            true,
+            None,
+            |_| {},
+        );
+
+        // Build a water channel at y = 63 (stone floor at y = 62) from z = 6..=15
+        for x in 6..=11 {
+            for z in 6..=15 {
+                send_block_update(&mut h, x, 62, z, Block::STONE.default_state.id);
+                send_block_update(&mut h, x, 63, z, Block::WATER.default_state.id);
+            }
+        }
+        h.ack_all_pings();
+
+        // Spawn OAK_BOAT (entity 300) floating at (8.5, 63.6, 8.5)
+        let boat_spawn = CSpawnEntity::new(
+            VarInt(300),
+            Uuid::from_u128(300),
+            VarInt(i32::from(EntityType::OAK_BOAT.id)),
+            Vector3::new(8.5, 63.6, 8.5),
+            0.0,
+            0.0,
+            0.0,
+            VarInt(0),
+            Vector3::new(0.0, 0.0, 0.0),
+        );
+        h.send_outbound(clientbound::play::ADD_ENTITY.0, &enc(&boat_spawn, V2641));
+        h.ack_all_pings();
+
+        // Exact PumpkinMC `add_passenger` wire sequence:
+        // 1) CPlayerPosition(seat)  2) CSetPassengers(300, [100])
+        let tp_seat = CPlayerPosition::new(
+            VarInt(101),
+            Vector3::new(8.5, 63.225, 8.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            vec![pumpkin_protocol::PositionFlag::YRot, pumpkin_protocol::PositionFlag::XRot],
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_seat, V2641));
+
+        let pass_buf = encode_set_passengers_buf(300, &[100]);
+        let extras = handle_outbound_for_version(
+            &mut h.rt,
+            h.uuid,
+            clientbound::play::SET_PASSENGERS.0,
+            &pass_buf,
+            ver,
+            true,
+        );
+        let mut saw_zero_vel = false;
+        let mut saw_ping = false;
+        for (pid, pbytes) in extras {
+            if pid == clientbound::play::SET_ENTITY_MOTION.0 {
+                saw_zero_vel = true;
+            }
+            if pid == clientbound::play::PING.0 && pbytes.len() == 4 {
+                saw_ping = true;
+                h.pending_pings.push(i32::from_be_bytes([
+                    pbytes[0], pbytes[1], pbytes[2], pbytes[3],
+                ]));
+            }
+        }
+        assert!(saw_zero_vel, "SET_PASSENGERS mount must emit zero-velocity CEntityVelocity on {ver:?}");
+        assert!(saw_ping, "SET_PASSENGERS mount must emit sync PING before scheduling on {ver:?}");
+        // Must NOT mount before client's PONG returns!
+        assert_eq!(
+            h.rt.players.get(&h.uuid).and_then(|gp| gp.entities.self_entity.riding),
+            None,
+            "Player must NOT mount before SET_PASSENGERS sync PONG arrives on {ver:?}"
+        );
+
+        let mut all_fx = Vec::new();
+        all_fx.extend(h.confirm_teleport(101, 8.5, 63.225, 8.5, 0.0, 0.0));
+        h.ack_all_pings();
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.setback.post_teleport_grace_ticks = 0;
+            assert_eq!(gp.entities.self_entity.riding, Some(300));
+            assert!(gp.vehicle_data.was_vehicle_switch);
+        }
+
+        // Simulate 16 ticks in boat: tick 1 floating mount + ticks 2..=16 rowing forward (+Z)
+        let water_level = f64::from(63.0_f32 + (8.0_f32 / 9.0_f32));
+        let mut bx = 8.5_f64;
+        let mut by = 63.6_f64;
+        let mut bz = 8.5_f64;
+        let mut vx = 0.0_f64;
+        let mut vy = 0.0_f64;
+        let mut vz = 0.0_f64;
+
+        for tick in 0..16_usize {
+            reset_timer(&mut h);
+            // Vanilla sends SPlayerRotation (even with ground=true on mount tick!) + SMoveVehicle + SPaddleBoat + TickEnd
+            let (_, fx_r) = send_player_rot(&mut h, 0.0, 0.0, tick == 0);
+            all_fx.extend(fx_r);
+
+            // Boat tick physics (`AbstractBoat.floatBoat` + `controlBoat`)
+            let d1 = -(0.04_f32 as f64);
+            let d2 = (water_level - by) / f64::from(0.5625_f32);
+            vx *= f64::from(0.9_f32);
+            vz *= f64::from(0.9_f32);
+            vy += d1;
+            if d2 > 0.0 {
+                vy = (vy + d2 * 0.061_538_460_162_969_73) * 0.75;
+            }
+            let rowing = tick >= 2;
+            if rowing {
+                vz += f64::from(0.04_f32);
+            }
+            bx += vx;
+            by += vy;
+            bz += vz;
+
+            let (mc, fx_m) = send_vehicle_move(&mut h, bx, by, bz, 0.0, 0.0, false);
+            assert!(!mc, "Legit boat SMoveVehicle cancelled at tick {tick} on {ver:?}");
+            all_fx.extend(fx_m);
+
+            if tick == 0 {
+                let bb = h.rt.players.get(&h.uuid).map(|gp| gp.physics.bounding_box);
+                assert!(
+                    bb.is_some_and(|b| ((b.max_x - b.min_x) - 1.375).abs() < 0.02
+                        && ((b.max_y - b.min_y) - 0.5625).abs() < 0.02),
+                    "Boat bounding box must use 1.375x0.5625 vehicle dims, got {bb:?}"
+                );
+            }
+
+            if tick == 1 {
+                send_full_input(&mut h, true, false, false, false, false, false, false);
+            }
+            let (pc, fx_p) = send_paddle_boat(&mut h, tick >= 1, tick >= 1);
+            assert!(!pc, "Legit SPaddleBoat cancelled at tick {tick} on {ver:?}");
+            all_fx.extend(fx_p);
+            let (_, fx_t) = h.send_tick_end();
+            all_fx.extend(fx_t);
+        }
+
+        // Dismount cleanly
+        send_full_input(&mut h, false, false, false, false, false, false, false);
+        let dismount_buf = encode_set_passengers_buf(300, &[]);
+        h.send_outbound(clientbound::play::SET_PASSENGERS.0, &dismount_buf);
+        let tp_out = CPlayerPosition::new(
+            VarInt(102),
+            Vector3::new(8.5, 64.0, 8.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_out, V2641));
+        h.ack_all_pings();
+        all_fx.extend(h.confirm_teleport(102, 8.5, 64.0, 8.5, 0.0, 0.0));
+
+        assert_no_false_flags(&h, &all_fx, &format!("m46_boat_mount_and_row_{ver:?}"));
+    }
+}
+
+// ============================================================================
+// M47: Happy Ghast Mount, Hover, Pitch-Controlled Flight, Diagonal & Dismount
+// ============================================================================
+#[test]
+fn m47_happy_ghast_mount_fly_and_dismount() {
+    for (ver, order) in [
+        (V2641, ViaOrder::Native),
+        (V12111, ViaOrder::GrimBeforeVia),
+    ] {
+        let mut h = SessionHarness::new(
+            &format!("m47_ghast_{ver:?}"),
+            "GhastPilot",
+            ver,
+            order,
+            true,
+            None,
+            |_| {},
+        );
+
+        let ghast_spawn = CSpawnEntity::new(
+            VarInt(301),
+            Uuid::from_u128(301),
+            VarInt(i32::from(EntityType::HAPPY_GHAST.id)),
+            Vector3::new(8.5, 72.0, 8.5),
+            0.0,
+            0.0,
+            0.0,
+            VarInt(0),
+            Vector3::new(0.0, 0.0, 0.0),
+        );
+        h.send_outbound(clientbound::play::ADD_ENTITY.0, &enc(&ghast_spawn, V2641));
+        h.ack_all_pings();
+
+        assert!(
+            h.rt.players
+                .get(&h.uuid)
+                .and_then(|gp| gp.entities.entity_map.get(&301))
+                .is_some_and(|e| e.kind == EntityKind::HappyGhast
+                    && (e.attributes.flying_speed.get() - 0.05).abs() < 1e-6
+                    && (e.scaled_dimensions().0 - 4.0).abs() < 0.05),
+            "HappyGhast must initialize with flying_speed=0.05 and 4x4 scaled dims"
+        );
+
+        let tp_mount = CPlayerPosition::new(
+            VarInt(111),
+            Vector3::new(8.5, 75.8, 8.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            vec![pumpkin_protocol::PositionFlag::YRot, pumpkin_protocol::PositionFlag::XRot],
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_mount, V2641));
+        h.send_outbound(
+            clientbound::play::SET_PASSENGERS.0,
+            &encode_set_passengers_buf(301, &[100]),
+        );
+        let mut all_fx = Vec::new();
+        all_fx.extend(h.confirm_teleport(111, 8.5, 75.8, 8.5, 0.0, 0.0));
+        h.ack_all_pings();
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.setback.post_teleport_grace_ticks = 0;
+        }
+
+        let mut gx = 8.5_f64;
+        let mut gy = 72.0_f64;
+        let mut gz = 8.5_f64;
+        let mut vx = 0.0_f64;
+        let mut vy = 0.0_f64;
+        let mut vz = 0.0_f64;
+        let drag = f64::from(0.91_f32);
+        let eff_speed = f64::from(0.05_f32);
+
+        // Phase A: Hover 4 ticks (zero gravity!)
+        for _ in 0..4 {
+            reset_timer(&mut h);
+            let (_, fx_r) = send_player_rot(&mut h, 0.0, 0.0, false);
+            all_fx.extend(fx_r);
+            let (_, fx_m) = send_vehicle_move(&mut h, gx, gy, gz, 0.0, 0.0, false);
+            all_fx.extend(fx_m);
+            let _ = h.send_tick_end();
+        }
+
+        // Queue W input (applies on next tick via `vehicle_forward = next_vehicle_forward`)
+        send_full_input(&mut h, true, false, false, false, false, false, false);
+        // One transition tick before `vehicle_forward` rotates
+        reset_timer(&mut h);
+        let (_, fx_r) = send_player_rot(&mut h, 0.0, 0.0, false);
+        all_fx.extend(fx_r);
+        let (_, fx_m) = send_vehicle_move(&mut h, gx, gy, gz, 0.0, 0.0, false);
+        all_fx.extend(fx_m);
+        let _ = h.send_tick_end();
+
+        // Phase B: Fly straight forward (yaw=0, pitch=0) for 6 ticks
+        for _ in 0..6 {
+            reset_timer(&mut h);
+            let (_, fx_r) = send_player_rot(&mut h, 0.0, 0.0, false);
+            all_fx.extend(fx_r);
+            // Input vector: forward = 1.0, up = 0.0, sideways = 0.0; yaw = 0 => +Z
+            vz += eff_speed;
+            gx += vx;
+            gy += vy;
+            gz += vz;
+            let (_, fx_m) = send_vehicle_move(&mut h, gx, gy, gz, 0.0, 0.0, false);
+            all_fx.extend(fx_m);
+            let _ = h.send_tick_end();
+            vx *= drag;
+            vy *= drag;
+            vz *= drag;
+        }
+
+        // Phase C: Ascend with pitch=-30 deg + W + Space for 6 ticks
+        send_full_input(&mut h, true, false, false, false, true, false, false);
+        for _ in 0..6 {
+            reset_timer(&mut h);
+            let pitch = -30.0_f32;
+            let (_, fx_r) = send_player_rot(&mut h, 0.0, pitch, false);
+            all_fx.extend(fx_r);
+            let x_rot = pitch * 2.0_f32;
+            let fwd = f64::from((x_rot * (std::f32::consts::PI / 180.0)).cos());
+            let up = f64::from(-(x_rot * (std::f32::consts::PI / 180.0)).sin()) + 0.5_f64;
+            let len = (fwd * fwd + up * up).sqrt();
+            let nfwd = if len > 1.0 { fwd / len } else { fwd };
+            let nup = if len > 1.0 { up / len } else { up };
+            vy += nup * eff_speed;
+            vz += nfwd * eff_speed;
+            gx += vx;
+            gy += vy;
+            gz += vz;
+            let (_, fx_m) = send_vehicle_move(&mut h, gx, gy, gz, 0.0, pitch, false);
+            all_fx.extend(fx_m);
+            let _ = h.send_tick_end();
+            vx *= drag;
+            vy *= drag;
+            vz *= drag;
+        }
+
+        // Phase D: Dismount cleanly
+        send_full_input(&mut h, false, false, false, false, false, false, false);
+        h.send_outbound(
+            clientbound::play::SET_PASSENGERS.0,
+            &encode_set_passengers_buf(301, &[]),
+        );
+        let tp_land = CPlayerPosition::new(
+            VarInt(112),
+            Vector3::new(8.5, 64.0, 8.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_land, V2641));
+        h.ack_all_pings();
+        all_fx.extend(h.confirm_teleport(112, 8.5, 64.0, 8.5, 0.0, 0.0));
+
+        assert_no_false_flags(&h, &all_fx, &format!("m47_happy_ghast_{ver:?}"));
+    }
+}
+
+// ============================================================================
+// M48: Descending / Landing onto Partial-Collision Blocks While Holding Shift
+//      (26.4.1 via PLAYER_INPUT.shift AND 1.21.4 via PLAYER_COMMAND StartSneaking)
+// ============================================================================
+#[test]
+fn m48_partial_collision_sneak_descend() {
+    let bottom_slab = Block::OAK_SLAB
+        .with_property(
+            Block::OAK_SLAB.default_state.id,
+            Property::SlabType(pumpkin_data::block_properties::SlabType::Bottom),
+        )
+        .unwrap_or(Block::OAK_SLAB.default_state.id);
+    let snow_4 = Block::SNOW
+        .with_property(Block::SNOW.default_state.id, Property::Layers(4))
+        .unwrap_or(Block::SNOW.default_state.id);
+    let hanging_scaff = Block::SCAFFOLDING
+        .with_property(Block::SCAFFOLDING.default_state.id, Property::Bottom(true))
+        .and_then(|s| Block::SCAFFOLDING.with_property(s, Property::Distance(1)))
+        .unwrap_or(Block::SCAFFOLDING.default_state.id);
+
+    let targets: [(&str, BlockStateId, f64); 6] = [
+        ("oak_slab", bottom_slab, 64.5),
+        ("red_bed", Block::RED_BED.default_state.id, 64.5625),
+        ("white_carpet", Block::WHITE_CARPET.default_state.id, 64.0625),
+        ("snow_4", snow_4, 64.5),
+        ("soul_sand", Block::SOUL_SAND.default_state.id, 64.875),
+        ("hanging_scaffolding", hanging_scaff, 64.125),
+    ];
+
+    for (ver, order) in [
+        (V2641, ViaOrder::Native),
+        (V1214, ViaOrder::GrimBeforeVia),
+    ] {
+        let mut h = SessionHarness::new(
+            &format!("m48_partial_sneak_{ver:?}"),
+            "SneakLander",
+            ver,
+            order,
+            true,
+            None,
+            |_| {},
+        );
+        let mut all_fx = Vec::new();
+        let mut tp_id = 120_i32;
+
+        // Enable sneaking using the exact protocol packet for each client version!
+        if ver >= JavaMinecraftVersion::V_1_21_6 {
+            send_full_input(&mut h, false, false, false, false, false, true, false);
+        } else {
+            let cmd = SPlayerCommand {
+                entity_id: VarInt(100),
+                action: PlayerCmdAction::StartSneaking,
+                jump_boost: VarInt(0),
+            };
+            let _ = h.send_inbound_raw(serverbound::play::PLAYER_COMMAND.0, &enc(&cmd, ver));
+        }
+        assert!(
+            h.rt.players.get(&h.uuid).is_some_and(|gp| gp.physics.is_sneaking),
+            "Sneaking must be active on {ver:?}"
+        );
+
+        for (label, sid, top_y) in targets {
+            send_block_update(&mut h, 8, 64, 8, sid);
+            h.ack_all_pings();
+
+            tp_id += 1;
+            let tp = CPlayerPosition::new(
+                VarInt(tp_id),
+                Vector3::new(8.5, 66.0, 8.5),
+                Vector3::new(0.0, 0.0, 0.0),
+                0.0,
+                0.0,
+                Vec::new(),
+            );
+            h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+            h.ack_all_pings();
+            all_fx.extend(h.confirm_teleport(tp_id, 8.5, 66.0, 8.5, 0.0, 0.0));
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.setback.post_teleport_grace_ticks = 0;
+            }
+
+            let mut y = 66.0_f64;
+            let mut vy = 0.0_f64;
+            for _ in 0..16 {
+                reset_timer(&mut h);
+                let next_y = y + vy;
+                let (ny, grounded) = if next_y <= top_y {
+                    vy = 0.0;
+                    (top_y, true)
+                } else {
+                    vy = (vy - 0.08) * f64::from(0.98_f32);
+                    (next_y, false)
+                };
+                y = ny;
+                let (_, fx) = h.send_pos_ground(8.5, y, 8.5, grounded);
+                all_fx.extend(fx);
+                let _ = h.send_tick_end();
+                if grounded {
+                    // Stay crouched on top for 3 more ticks
+                    for _ in 0..3 {
+                        reset_timer(&mut h);
+                        let (_, fx2) = h.send_pos_ground(8.5, top_y, 8.5, true);
+                        all_fx.extend(fx2);
+                        let _ = h.send_tick_end();
+                    }
+                    break;
+                }
+            }
+            assert_no_false_flags(&h, &all_fx, &format!("m48_{label}_{ver:?}"));
+        }
+    }
+}
+
+// ============================================================================
+// M49: Lava Movement at Depths 1, 2, and 3 + Pumpkin DamageType::LAVA Hurt Vel
+// ============================================================================
+#[test]
+fn m49_lava_movement_depth_1_to_3() {
+    for (ver, order) in [
+        (V2641, ViaOrder::Native),
+        (JavaMinecraftVersion::V_26_3, ViaOrder::GrimBeforeVia),
+        (V12111, ViaOrder::GrimBeforeVia),
+    ] {
+        for depth in 1..=3_i32 {
+            let mut h = SessionHarness::new(
+                &format!("m49_lava_d{depth}_{ver:?}"),
+                "LavaSwimmer",
+                ver,
+                order,
+                true,
+                None,
+                |_| {},
+            );
+
+            // Stone basin floor at y = 64 - depth, filled with LAVA from y = (65 - depth)..=64
+            let floor_y = 64 - depth;
+            for x in 6..=11 {
+                for z in 6..=15 {
+                    send_block_update(&mut h, x, floor_y, z, Block::STONE.default_state.id);
+                    for ly in (floor_y + 1)..=64 {
+                        send_block_update(&mut h, x, ly, z, Block::LAVA.default_state.id);
+                    }
+                }
+            }
+            h.ack_all_pings();
+
+            let start_y = f64::from(floor_y + 1);
+            let tp = CPlayerPosition::new(
+                VarInt(130 + depth),
+                Vector3::new(8.5, start_y, 8.5),
+                Vector3::new(0.0, 0.0, 0.0),
+                0.0,
+                0.0,
+                Vec::new(),
+            );
+            h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+            h.ack_all_pings();
+            let mut all_fx = h.confirm_teleport(130 + depth, 8.5, start_y, 8.5, 0.0, 0.0);
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.setback.post_teleport_grace_ticks = 0;
+            }
+
+            // Swim forward (+Z) and bob upward in lava for 12 ticks, including Pumpkin's
+            // DamageType::LAVA `CEntityVelocity` hurt sync packet on tick 5!
+            send_full_input(&mut h, true, false, false, false, true, false, false);
+            let mut y = start_y;
+            let mut z = 8.5_f64;
+            let mut vy = 0.0_f64;
+            let mut vz = 0.0_f64;
+            let lava_top = 64.0 + f64::from(8.0_f32 / 9.0_f32);
+
+            for tick in 0..12_usize {
+                reset_timer(&mut h);
+                if tick == 5 {
+                    let hurt_vel = pumpkin_protocol::java::client::play::CEntityVelocity::new(
+                        VarInt(100),
+                        Vector3::new(0.0, vy, vz),
+                    );
+                    h.send_outbound(
+                        clientbound::play::SET_ENTITY_MOTION.0,
+                        &enc(&hurt_vel, V2641),
+                    );
+                    h.ack_all_pings();
+                }
+
+                // Vanilla lava physics:
+                // 1) Space adds +0.04f, W adds +0.02f * 0.98f along +Z
+                let fluid_h = (lava_top - y).max(0.0);
+                if tick >= 1 {
+                    vy += f64::from(0.04_f32);
+                }
+                vz += f64::from(0.02_f32) * f64::from(0.98_f32);
+                let mut next_y = y + vy;
+                let grounded = if next_y <= start_y {
+                    next_y = start_y;
+                    true
+                } else {
+                    false
+                };
+                y = next_y;
+                z += vz;
+
+                let (_, fx) = h.send_pos_ground(8.5, y, z, grounded);
+                all_fx.extend(fx);
+                let _ = h.send_tick_end();
+
+                // End-of-tick lava drag (`fluid_height <= 0.4` vs `> 0.4`)
+                if grounded {
+                    vy = 0.0;
+                }
+                if fluid_h <= 0.4 {
+                    vz *= 0.5;
+                    vy *= 0.8;
+                    vy -= 0.02;
+                } else {
+                    vz *= 0.5;
+                    vy *= 0.5;
+                    vy -= 0.02;
+                }
+            }
+            assert_no_false_flags(&h, &all_fx, &format!("m49_lava_depth{depth}_{ver:?}"));
+        }
+    }
+}
+
+// ============================================================================
+// M50: Pointed Dripstone — Protocol Remap (NOT Icicle!), Placement & Jump-Exit
+// ============================================================================
+#[test]
+fn m50_pointed_dripstone_land_jump_and_exit() {
+    // 50A. Verify 26.3 pointed_dripstone (`33566..=33585`) maps to 26.4.1 `pointed_dripstone` (NOT `icicle`!)
+    for cid in 33566_u16..=33585_u16 {
+        let mapped = remap_block_state_to_host(JavaMinecraftVersion::V_26_3, cid);
+        assert_eq!(
+            BlockStateId::new_or_air(mapped).to_block().name,
+            "pointed_dripstone",
+            "26.3 pointed_dripstone state {cid} must map to 26.4.1 pointed_dripstone, got {}",
+            BlockStateId::new_or_air(mapped).to_block().name
+        );
+    }
+
+    // 50B. Verify `BlockPlaceRule::PointedDripstone` computes exact `VerticalDirection` & `SpeleothemThickness`
+    let mut h = SessionHarness::new(
+        "m50_dripstone",
+        "CaveJumper",
+        V2641,
+        ViaOrder::Native,
+        true,
+        None,
+        |_| {},
+    );
+    let drip_item = Item::POINTED_DRIPSTONE.id;
+    let place_ctx = grimac_core::data::BlockPlaceContext {
+        position: BlockPos::new(8, 63, 8),
+        face_id: 1,
+        face: Some(pumpkin_data::BlockDirection::Up),
+        hand: grimac_core::data::Hand::MainHand,
+        cursor: Vec3d::new(0.5, 1.0, 0.5),
+        inside_block: false,
+        sequence: 1,
+        against_state_id: Block::STONE.default_state.id,
+        item_id: drip_item,
+        is_block: true,
+        cancelled: false,
+    };
+    let placed = grimac_core::block_place::predict_placement_versioned(
+        &h.rt.players[&h.uuid].world,
+        &place_ctx,
+        0.0,
+        45.0, // looking down => nearest vertical is Down => dripstone points Up
+        false,
+        false,
+        V2641,
+    );
+    let outcome = placed.expect("Pointed dripstone placement on stone must succeed");
+    assert_eq!(outcome.primary_pos, BlockPos::new(8, 64, 8));
+    let pb = outcome.primary_state.to_block();
+    assert_eq!(pb.name, "pointed_dripstone");
+    assert_eq!(
+        pb.get_property(outcome.primary_state, pumpkin_data::PropertyKey::VerticalDirection),
+        Some(Property::VerticalDirection(
+            pumpkin_data::block_properties::VerticalDirection::Up
+        ))
+    );
+    assert_eq!(
+        pb.get_property(outcome.primary_state, pumpkin_data::PropertyKey::Thickness),
+        Some(Property::Thickness(
+            pumpkin_data::block_properties::SpeleothemThickness::Tip
+        ))
+    );
+
+    // 50C. Place upward pointed dripstone tip at (8, 64, 8), land on its offset top,
+    //      then jump UP (`vy = 0.42`) and move horizontally OFF it!
+    send_block_update(&mut h, 8, 64, 8, outcome.primary_state);
+    h.ack_all_pings();
+
+    // Read exact offset collision box center for (8, 64, 8)
+    let mut boxes = Vec::new();
+    let _ = grimac_core::collisions::Collisions::get_collision_boxes_versioned(
+        &h.rt.players[&h.uuid].world,
+        grimac_core::math::Aabb::new(8.0, 64.0, 8.0, 9.0, 65.0, 9.0),
+        8.5,
+        65.0,
+        8.5,
+        false,
+        false,
+        0.0,
+        false,
+        V2641,
+        false,
+        &mut boxes,
+    );
+    assert!(!boxes.is_empty(), "Pointed dripstone must have non-empty collision box");
+    let top_y = boxes.iter().map(|b| b.max_y).fold(64.0_f64, f64::max);
+    let cx = (boxes[0].min_x + boxes[0].max_x) * 0.5;
+    let cz = (boxes[0].min_z + boxes[0].max_z) * 0.5;
+
+    let tp = CPlayerPosition::new(
+        VarInt(140),
+        Vector3::new(cx, top_y, cz),
+        Vector3::new(0.0, 0.0, 0.0),
+        0.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+    h.ack_all_pings();
+    let mut all_fx = h.confirm_teleport(140, cx, top_y, cz, 0.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+    }
+
+    // Stand 2 ticks on tip, then jump up and move off horizontally (+Z)
+    for _ in 0..2 {
+        reset_timer(&mut h);
+        let (_, fx) = h.send_pos_ground(cx, top_y, cz, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+    }
+
+    h.send_input(true, true, false);
+    let mut y = top_y;
+    let mut z = cz;
+    let mut vy = f64::from(0.42_f32);
+    let mut vz = f64::from(0.1_f32) * f64::from(0.98_f32);
+    for tick in 0..8_usize {
+        reset_timer(&mut h);
+        if tick > 0 {
+            vz += f64::from(0.02_f32) * f64::from(0.98_f32);
+        }
+        let next_y = y + vy;
+        let (ny, grounded) = if next_y <= 64.0 && z > boxes[0].max_z + 0.3 {
+            vy = 0.0;
+            (64.0, true)
+        } else {
+            vy = (vy - 0.08) * f64::from(0.98_f32);
+            (next_y, false)
+        };
+        y = ny;
+        z += vz;
+        let (_, fx) = h.send_pos_ground(cx, y, z, grounded);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        vz *= if grounded {
+            f64::from(0.6_f32) * f64::from(0.91_f32)
+        } else {
+            f64::from(0.91_f32)
+        };
+        if tick == 0 {
+            h.send_input(true, false, false);
+        }
+    }
+    assert_no_false_flags(&h, &all_fx, "m50_pointed_dripstone_jump_and_exit");
+}
+
+// ============================================================================
+// M51: Spawn Protection — Mining Dirt Reverted by Server Must NOT Flag
+//      `AirLiquidBreak (block=air)`, While Real Air Mining STILL Flags!
+// ============================================================================
+#[test]
+fn m51_spawn_protection_mine_dirt_no_air_break() {
+    let mut h = SessionHarness::new(
+        "m51_spawn_protect",
+        "SpawnMiner",
+        V2641,
+        ViaOrder::Native,
+        true,
+        None,
+        |_| {},
+    );
+    // Place DIRT at (8, 64, 10) right in front of player at (8.5, 64.0, 8.5)
+    send_block_update(&mut h, 8, 64, 10, Block::DIRT.default_state.id);
+    h.ack_all_pings();
+
+    let mut all_fx = Vec::new();
+    // 51A. Player mines dirt (StartedDigging seq=1 -> FinishedDigging seq=2)
+    let start1 = SPlayerAction {
+        status: VarInt(0),
+        position: BlockPos::new(8, 64, 10),
+        face: 2, // North
+        sequence: VarInt(1),
+    };
+    let (c1, fx1) = h.send_inbound_raw(serverbound::play::PLAYER_ACTION.0, &enc(&start1, V2641));
+    assert!(!c1);
+    all_fx.extend(fx1);
+
+    let finish1 = SPlayerAction {
+        status: VarInt(2),
+        position: BlockPos::new(8, 64, 10),
+        face: 2,
+        sequence: VarInt(2),
+    };
+    let (c2, fx2) = h.send_inbound_raw(serverbound::play::PLAYER_ACTION.0, &enc(&finish1, V2641));
+    assert!(!c2);
+    all_fx.extend(fx2);
+
+    // Server (Spawn Protection) rejects break: sends BLOCK_UPDATE(DIRT) + BLOCK_CHANGED_ACK(seq=2)
+    send_block_update(&mut h, 8, 64, 10, Block::DIRT.default_state.id);
+    let mut ack_buf = Vec::new();
+    assert!(ack_buf.write_var_int(&VarInt(2)).is_ok());
+    h.send_outbound(clientbound::play::BLOCK_CHANGED_ACK.0, &ack_buf);
+
+    // BEFORE PONG returns (continuous hold-click race!), player immediately mines (8, 64, 10) again!
+    let start2 = SPlayerAction {
+        status: VarInt(0),
+        position: BlockPos::new(8, 64, 10),
+        face: 2,
+        sequence: VarInt(3),
+    };
+    let (c3, fx3) = h.send_inbound_raw(serverbound::play::PLAYER_ACTION.0, &enc(&start2, V2641));
+    assert!(!c3, "Legit re-dig inside spawn protection must not be cancelled");
+    all_fx.extend(fx3);
+
+    h.ack_all_pings();
+    assert_eq!(
+        h.rt.players[&h.uuid].world.get_block(8, 64, 10).name,
+        "dirt",
+        "After BLOCK_CHANGED_ACK PONG, dirt must be restored in CompensatedWorld"
+    );
+    assert_no_false_flags(&h, &all_fx, "m51_spawn_protection_legit_dirt");
+
+    // 51B. Real cheat verification: mining actual AIR at (8, 65, 10) MUST still flag AirLiquidBreak!
+    let air_dig = SPlayerAction {
+        status: VarInt(0),
+        position: BlockPos::new(8, 65, 10),
+        face: 2,
+        sequence: VarInt(4),
+    };
+    let (air_cancel, air_fx) =
+        h.send_inbound_raw(serverbound::play::PLAYER_ACTION.0, &enc(&air_dig, V2641));
+    let logs = h.rt.datastore.recent_logs(1, 20).0;
+    let flagged_air = air_cancel
+        || air_fx.iter().any(|e| {
+            matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("AirLiquidBreak"))
+        })
+        || logs.iter().any(|l| l.check_name == "AirLiquidBreak");
+    assert!(
+        flagged_air,
+        "Real air mining must STILL trigger AirLiquidBreak! logs={logs:?}, fx={air_fx:?}"
+    );
+}
+
+// ============================================================================
+// M52: Falling Blocks (Sand, Gravel, Concrete Powder) + Soul Sand Under Feet
+// ============================================================================
+#[test]
+fn m52_falling_block_on_soul_sand() {
+    let mut h = SessionHarness::new(
+        "m52_falling_soul_sand",
+        "SoulWalker",
+        V2641,
+        ViaOrder::Native,
+        true,
+        None,
+        |_| {},
+    );
+
+    // 3x3 Soul Sand floor at y = 63 (top collision y = 63.875)
+    for x in 7..=9 {
+        for z in 7..=11 {
+            send_block_update(&mut h, x, 63, z, Block::SOUL_SAND.default_state.id);
+        }
+    }
+    h.ack_all_pings();
+
+    // Teleport player onto Soul Sand at y = 63.875
+    let tp = CPlayerPosition::new(
+        VarInt(150),
+        Vector3::new(8.5, 63.875, 8.5),
+        Vector3::new(0.0, 0.0, 0.0),
+        0.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+    h.ack_all_pings();
+    let mut all_fx = h.confirm_teleport(150, 8.5, 63.875, 8.5, 0.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+    }
+
+    // 52A. Attempting to place Sand onto Soul Sand directly under player's feet (intersecting legs)
+    //      must NOT insert a ghost solid Sand block inside the player's bounding box!
+    send_set_player_inventory_slot(&mut h, 0, ItemStack::new(16, &Item::SAND));
+    let use_under_feet = pumpkin_protocol::java::server::play::SUseItemOn {
+        hand: VarInt(0),
+        position: BlockPos::new(8, 63, 8),
+        face: VarInt(1), // Up -> targets (8, 64, 8), which intersects player_bb [63.875..65.675]!
+        cursor_pos: Vector3::new(0.5_f32, 1.0_f32, 0.5_f32),
+        inside_block: false,
+        is_against_world_border: false,
+        sequence: VarInt(1),
+    };
+    let (_, fx_u) =
+        h.send_inbound_raw(serverbound::play::USE_ITEM_ON.0, &enc(&use_under_feet, V2641));
+    all_fx.extend(fx_u);
+    assert_eq!(
+        h.rt.players[&h.uuid].world.get_block(8, 64, 8).name,
+        "air",
+        "Entity-intersecting placement on Soul Sand must NOT predict a ghost solid block!"
+    );
+
+    // 52B. Sand, Gravel, and Red Concrete Powder falling onto/beside Soul Sand while player walks!
+    let mut z = 8.5_f64;
+    let mut vz = 0.0_f64;
+    let soul_drag = f64::from(0.6_f32) * f64::from(0.91_f32);
+    let falling_blocks = [
+        (Block::SAND.default_state.id, 401_i32),
+        (Block::GRAVEL.default_state.id, 402_i32),
+        (Block::RED_CONCRETE_POWDER.default_state.id, 403_i32),
+    ];
+
+    h.send_input(true, false, false);
+    for (idx, (blk_sid, fb_eid)) in falling_blocks.into_iter().enumerate() {
+        // Server spawns block at y = 66, then converts to AIR + FALLING_BLOCK entity, then breaks/lands
+        send_block_update(&mut h, 8, 66, 9, blk_sid);
+        h.ack_all_pings();
+
+        send_block_update(&mut h, 8, 66, 9, BlockStateId::AIR);
+        let fb_spawn = CSpawnEntity::new(
+            VarInt(fb_eid),
+            Uuid::from_u128(fb_eid as u128),
+            VarInt(i32::from(EntityType::FALLING_BLOCK.id)),
+            Vector3::new(8.5, 66.0, 9.5),
+            0.0,
+            0.0,
+            0.0,
+            VarInt(i32::from(blk_sid.as_u16())),
+            Vector3::new(0.0, -0.04, 0.0),
+        );
+        h.send_outbound(clientbound::play::ADD_ENTITY.0, &enc(&fb_spawn, V2641));
+        // Walk 2 ticks BEFORE PONG returns (testing ping-before-schedule on BLOCK_UPDATE!)
+        for _ in 0..2 {
+            reset_timer(&mut h);
+            // Soul sand speed factor = 0.4 (`BlockProperties::block_speed_factor`)
+            vz += f64::from(0.1_f32) * f64::from(0.98_f32);
+            vz *= 0.4;
+            z += vz;
+            let (_, fx) = h.send_pos_ground(8.5, 63.875, z, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= soul_drag;
+        }
+        h.ack_all_pings();
+
+        // Falling block lands adjacent at (9, 64, 9 + idx as i32) and triggers PointThreeEstimator
+        send_block_update(&mut h, 9, 64, 9 + idx as i32, blk_sid);
+        h.ack_all_pings();
+        reset_timer(&mut h);
+        vz += f64::from(0.1_f32) * f64::from(0.98_f32);
+        vz *= 0.4;
+        z += vz;
+        let (_, fx) = h.send_pos_ground(8.5, 63.875, z, true);
+        all_fx.extend(fx);
+        let _ = h.send_tick_end();
+        vz *= soul_drag;
+    }
+
+    assert_no_false_flags(&h, &all_fx, "m52_falling_block_on_soul_sand");
+}
+
+// ============================================================================
+// M53: Flowing Water — Walking / Wading / Swimming Upstream Against Current
+// ============================================================================
+#[test]
+fn m53_flowing_water_walk_upstream() {
+    for (ver, order) in [
+        (V2641, ViaOrder::Native),
+        (JavaMinecraftVersion::V_26_3, ViaOrder::GrimBeforeVia),
+        (V12111, ViaOrder::GrimBeforeVia),
+    ] {
+        let mut h = SessionHarness::new(
+            &format!("m53_upstream_{ver:?}"),
+            "SalmonWalker",
+            ver,
+            order,
+            true,
+            None,
+            |_| {},
+        );
+
+        // Build a 1-wide flowing water channel along +Z (z = 6..=13, level 0..=7) at y = 64
+        // with stone walls at x = 7 and x = 9 and stone floor at y = 63!
+        for z in 6..=13_i32 {
+            send_block_update(&mut h, 7, 64, z, Block::STONE.default_state.id);
+            send_block_update(&mut h, 9, 64, z, Block::STONE.default_state.id);
+            let lvl = (z - 6) as u8;
+            let wsid = Block::WATER
+                .with_property(Block::WATER.default_state.id, Property::Level(lvl))
+                .unwrap_or(Block::WATER.default_state.id);
+            send_block_update(&mut h, 8, 64, z, wsid);
+        }
+        h.ack_all_pings();
+
+        // Confirm flow points strongly along +Z (`flow.z > 0.5`)
+        let flow = h.rt.players[&h.uuid]
+            .world
+            .get_fluid_flow_versioned(8, 64, 9, ver);
+        assert!(
+            flow.z > 0.5 && flow.x.abs() < 1e-6,
+            "Flowing channel must push in +Z on {ver:?}, got {flow:?}"
+        );
+
+        // Teleport player into the flowing stream at z = 11.5, facing North (yaw = 180.0 => -Z upstream!)
+        let tp = CPlayerPosition::new(
+            VarInt(160),
+            Vector3::new(8.5, 64.0, 11.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            180.0,
+            0.0,
+            Vec::new(),
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+        h.ack_all_pings();
+        let mut all_fx = h.confirm_teleport(160, 8.5, 64.0, 11.5, 180.0, 0.0);
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.setback.post_teleport_grace_ticks = 0;
+        }
+
+        // Walk UPSTREAM (-Z) against +Z water current for 14 ticks (including jumping/wading)!
+        h.send_input(true, false, false);
+        let mut z = 11.5_f64;
+        let mut vz = 0.0_f64;
+        for _ in 0..14 {
+            reset_timer(&mut h);
+            // Vanilla fluid push (+Z flow * 0.014) computed over player's AABB `[z-0.3, z+0.3]`
+            let z0 = grimac_core::math::GrimMath::floor(z - 0.3 + 0.001);
+            let z1 = grimac_core::math::GrimMath::ceil(z + 0.3 - 0.001);
+            let mut push_z = 0.0_f64;
+            let mut count = 0_i32;
+            for bz in z0..z1 {
+                let lvl = h.rt.players[&h.uuid].world.get_water_fluid_level_at(8, 64, bz);
+                if lvl > 0.0 {
+                    let f = h.rt.players[&h.uuid]
+                        .world
+                        .get_fluid_flow_versioned(8, 64, bz, ver);
+                    push_z += f.z;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let norm = if push_z.abs() < 1.0E-4 { 0.0 } else { push_z.signum() };
+                vz += norm * 0.014_f64;
+            }
+            // Water walking acceleration upstream (-Z, yaw = 180 deg): -0.02 * 0.98
+            vz -= f64::from(0.02_f32) * f64::from(0.98_f32);
+            z += vz;
+
+            let (_, fx) = h.send_pos_rot(8.5, 64.0, z, 180.0, 0.0, true);
+            all_fx.extend(fx);
+            let _ = h.send_tick_end();
+            vz *= f64::from(0.8_f32);
+        }
+        assert!(
+            z < 11.2,
+            "Player must make genuine upstream progress against current (z={z:.3}) on {ver:?}"
+        );
+        assert_no_false_flags(&h, &all_fx, &format!("m53_flowing_water_upstream_{ver:?}"));
+    }
+}
