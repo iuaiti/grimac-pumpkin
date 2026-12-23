@@ -4984,7 +4984,13 @@ fn m50_pointed_dripstone_land_jump_and_exit() {
         false,
         V2641,
     );
-    let outcome = placed.expect("Pointed dripstone placement on stone must succeed");
+    assert!(
+        placed.is_some(),
+        "Pointed dripstone placement on stone must succeed"
+    );
+    let Some(outcome) = placed else {
+        return;
+    };
     assert_eq!(outcome.primary_pos, BlockPos::new(8, 64, 8));
     let pb = outcome.primary_state.to_block();
     assert_eq!(pb.name, "pointed_dripstone");
