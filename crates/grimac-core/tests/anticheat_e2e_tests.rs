@@ -4803,8 +4803,12 @@ fn m48_partial_collision_sneak_descend() {
 
             let mut y = 66.0_f64;
             let mut vy = 0.0_f64;
-            for _ in 0..16 {
+            for _ in 0..24 {
                 reset_timer(&mut h);
+                // Vanilla scaffolding is climbable: sneaking inside scaffolding clamps descent to -0.15/tick!
+                if label == "hanging_scaffolding" && y < 65.0 {
+                    vy = vy.max(-0.15);
+                }
                 let next_y = y + vy;
                 let (ny, grounded) = if next_y <= top_y {
                     vy = 0.0;
@@ -5374,32 +5378,61 @@ fn m53_flowing_water_walk_upstream() {
         h.send_input(true, false, false);
         let mut z = 11.5_f64;
         let mut vz = 0.0_f64;
+        let height_base = if ver >= JavaMinecraftVersion::V_26_3 {
+            64.0_f64
+        } else {
+            64.001_f64
+        };
         for _ in 0..18 {
             reset_timer(&mut h);
-            // Vanilla fluid push (+Z flow * 0.014) computed over player's AABB `[z-0.3, z+0.3]`
+            // Exact vanilla fluid pushing (`EntityFluidInteraction` / `PlayerBaseTick`):
+            // includes `if water_h < 0.4 { flow *= water_h }`, `0.0045` minimum push, and `0.003` cutoff!
             let z0 = grimac_core::math::GrimMath::floor(z - 0.3 + 0.001);
-            let z1 = grimac_core::math::GrimMath::ceil(z + 0.3 - 0.001);
+            let z1 = grimac_core::math::GrimMath::ceil(z + 0.3 - 0.001) - 1;
+            let mut water_h = 0.0_f64;
             let mut push_z = 0.0_f64;
-            let mut count = 0_i32;
-            for bz in z0..z1 {
-                let lvl = h.rt.players[&h.uuid].world.get_water_fluid_level_at(8, 64, bz);
-                if lvl > 0.0 {
-                    let f = h.rt.players[&h.uuid]
-                        .world
-                        .get_fluid_flow_versioned(8, 64, bz, ver);
-                    push_z += f.z;
-                    count += 1;
+            let mut count = 0_usize;
+            for bz in z0..=z1 {
+                let wh = h.rt.players[&h.uuid].world.get_water_fluid_level_at(8, 64, bz);
+                if wh > 0.0_f32 {
+                    let top = 64.0 + f64::from(wh);
+                    if top >= 64.001 {
+                        water_h = water_h.max(top - height_base);
+                        let mut f = h.rt.players[&h.uuid]
+                            .world
+                            .get_fluid_flow_versioned(8, 64, bz, ver)
+                            .z;
+                        if water_h < 0.4 {
+                            f *= water_h;
+                        }
+                        push_z += f;
+                        count += 1;
+                    }
                 }
             }
-            if count > 0 {
-                let norm = if push_z.abs() < 1.0E-4 { 0.0 } else { push_z.signum() };
-                vz += norm * 0.014_f64;
+            if count > 0 && push_z * push_z >= f64::from(1.0E-5_f32) {
+                let mut imp = (push_z / count as f64) * 0.014_f64;
+                let bump = if ver >= JavaMinecraftVersion::V_26_4 {
+                    let next_z = vz + imp;
+                    next_z * next_z < 9.0E-6
+                        && imp.abs() > f64::from(1.0E-5_f32)
+                        && imp.abs() < 0.004_500_000_000_000_000_5
+                } else {
+                    vz.abs() < 0.003 && imp.abs() < 0.004_500_000_000_000_000_5
+                };
+                if bump {
+                    imp = imp.signum() * 0.004_500_000_000_000_000_5;
+                }
+                vz += imp;
+            }
+            if vz.abs() < 0.003 {
+                vz = 0.0;
             }
             // Water walking acceleration upstream (-Z, yaw = 180 deg): -0.02 * 0.98
             vz -= f64::from(0.02_f32) * f64::from(0.98_f32);
             z += vz;
 
-            let (_, fx) = h.send_pos_rot(8.5, 64.0, z, 180.0, 0.0, true);
+            let (_, fx) = h.send_pos_ground(8.5, 64.0, z, true);
             all_fx.extend(fx);
             let _ = h.send_tick_end();
             vz *= f64::from(0.8_f32);

@@ -1594,6 +1594,11 @@ impl PlayerBaseTick {
             !ps.is_flying
         };
 
+        let height_base_min_y = if ps.client_version >= JavaMinecraftVersion::V_26_3 {
+            base_min_y
+        } else {
+            aabb.min_y
+        };
         if !world.are_chunks_unloaded_at(min_x, min_y, min_z, max_x, max_y, max_z) {
             for x in min_x..=max_x {
                 for y in min_y..=max_y {
@@ -1601,10 +1606,10 @@ impl PlayerBaseTick {
                         let wh = world.get_water_fluid_level_at(x, y, z);
                         if wh > 0.0_f32 {
                             let top = f64::from(y) + f64::from(wh);
-                            // Verbatim `EntityFluidInteraction.java:84` & `PlayerBaseTick.java:420`:
-                            // test against shrunk `aabb.min_y`, then measure depth from `base_min_y`.
+                            // Verbatim `EntityFluidInteraction.java:84` (26.3+: unshrunk min_y)
+                            // & `PlayerBaseTick.java:530` (<=1.21.11: shrunk aabb.min_y).
                             if top >= aabb.min_y {
-                                water_h = water_h.max(top - base_min_y);
+                                water_h = water_h.max(top - height_base_min_y);
                                 if is_pushed_by_fluid {
                                     let mut flow = world.get_fluid_flow_versioned(x, y, z, ps.client_version);
                                     if water_h < 0.4 {
@@ -1619,7 +1624,7 @@ impl PlayerBaseTick {
                         if lh > 0.0_f32 {
                             let top = f64::from(y) + f64::from(lh);
                             if top >= aabb.min_y {
-                                lava_h = lava_h.max(top - base_min_y);
+                                lava_h = lava_h.max(top - height_base_min_y);
                                 if is_pushed_by_fluid {
                                     let mut flow = world.get_fluid_flow_versioned(x, y, z, ps.client_version);
                                     if lava_h < 0.4 {
