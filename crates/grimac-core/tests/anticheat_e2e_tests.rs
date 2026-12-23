@@ -3886,8 +3886,8 @@ fn parity_5_step_up_step_down_1_block_slabs_and_fences() {
     // Full stone block ledge at (8, 64, 11) and (8, 64, 12)
     send_block_update(&mut h, 8, 64, 11, Block::STONE.default_state.id);
     send_block_update(&mut h, 8, 64, 12, Block::STONE.default_state.id);
-    // Fence at (8, 64, 14) (1.5 tall => top at y = 65.5!)
-    send_block_update(&mut h, 8, 64, 14, Block::OAK_FENCE.default_state.id);
+    // Fence at (12, 64, 14) (inside chunk (0,0), 1.5 tall => top at y = 65.5!), well clear of the x=8.5 walk path
+    send_block_update(&mut h, 12, 64, 14, Block::OAK_FENCE.default_state.id);
     h.ack_all_pings();
 
     let mut all_fx = Vec::new();
@@ -4010,12 +4010,12 @@ fn parity_5_step_up_step_down_1_block_slabs_and_fences() {
 
     // 5C. Verify `MainSupportingBlockPosFinder` finds 1.5-block-tall `oak_fence` at y=64 when standing at y=65.5!
     let fence_support = h.rt.players.get(&h.uuid).map(|gp| {
-        let bb = grimac_core::math::Aabb::from_pos_size(8.5, 65.5, 14.5, 0.6, 1.8);
+        let bb = grimac_core::math::Aabb::from_pos_size(12.5, 65.5, 14.5, 0.6, 1.8);
         grimac_core::collisions::Collisions::find_main_supporting_block_ex(
             &gp.world,
             bb,
-            Vec3d::new(8.5, 65.5, 14.5),
-            Vec3d::new(8.5, 65.5, 14.5),
+            Vec3d::new(12.5, 65.5, 14.5),
+            Vec3d::new(12.5, 65.5, 14.5),
             true,
             false,
             false,
@@ -4028,8 +4028,8 @@ fn parity_5_step_up_step_down_1_block_slabs_and_fences() {
     });
     assert_eq!(
         fence_support.and_then(|s| s.block_pos),
-        Some(BlockPos::new(8, 64, 14)),
-        "MainSupportingBlockPosFinder must find 1.5-tall oak_fence at (8, 64, 14)!"
+        Some(BlockPos::new(12, 64, 14)),
+        "MainSupportingBlockPosFinder must find 1.5-tall oak_fence at (12, 64, 14)!"
     );
 
     assert_no_false_flags(&h, &all_fx, "parity_5_step_up_down_slabs_fences");
