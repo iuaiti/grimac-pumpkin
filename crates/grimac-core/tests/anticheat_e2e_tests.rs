@@ -1205,10 +1205,11 @@ fn idle_pause_with_tick_end_does_not_bypass_fly_detection() {
     }
     let _ = h.send_tick_end();
 
-    // Now immediately cheat-fly upward -> lag_spike_grace_ticks MUST be 0 and Fly MUST flag!
+    // Now immediately cheat-fly upward at 20 TPS -> lag_spike_grace_ticks MUST be 0 and Fly MUST flag!
     let mut y = 64.0_f64;
     let mut saw_sim = false;
     for _ in 0..4 {
+        SessionHarness::sleep_tick();
         y += 0.5;
         let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
         let _ = h.send_tick_end();
@@ -5261,6 +5262,11 @@ fn m52_falling_block_on_soul_sand() {
 
     // 52A. Attempting to place Sand onto Soul Sand directly under player's feet (intersecting legs)
     //      must NOT insert a ghost solid Sand block inside the player's bounding box!
+    //      Look down at the Soul Sand block at (8, 63, 8) just like a real vanilla client so RotationPlace passes.
+    reset_timer(&mut h);
+    let (_, fx_look) = h.send_pos_rot(8.5, 63.875, 8.5, 0.0, 85.0, true);
+    all_fx.extend(fx_look);
+    let _ = h.send_tick_end();
     send_set_player_inventory_slot(&mut h, 0, ItemStack::new(16, &Item::SAND));
     let use_under_feet = pumpkin_protocol::java::server::play::SUseItemOn {
         hand: VarInt(0),

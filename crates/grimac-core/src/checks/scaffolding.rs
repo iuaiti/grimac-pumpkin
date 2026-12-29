@@ -339,7 +339,24 @@ impl ScaffoldingChecks {
         }
 
         // RotationPlace (pre-flying, `RotationPlace.java:39` exempts scaffolding)
-        if camera_is_self && !in_vehicle && !is_scaffolding_item && self.rp_buffer > 0.0 && !Self::ray_hits(ctx.position, player_pos, eye_heights, [(yaw, pitch), (last_yaw, pitch), (last_yaw, last_pitch)], block_reach, trig) {
+        if camera_is_self
+            && !in_vehicle
+            && !is_scaffolding_item
+            && self.rp_buffer > 0.0
+            && !Self::ray_hits(
+                ctx.position,
+                player_pos,
+                eye_heights,
+                movement_threshold,
+                yaw,
+                pitch,
+                last_yaw,
+                last_pitch,
+                block_reach,
+                client_version,
+                trig,
+            )
+        {
             self.rp_ignore_post = true;
             if self.rotation_place.flag(flags, "pre-flying", disable, exp, false, true)
                 && self.rotation_place.should_modify_packets(disable, no_mod)
@@ -361,7 +378,10 @@ impl ScaffoldingChecks {
         last_pitch: f32,
         eye_heights: &[f64],
         block_reach: f64,
+        movement_threshold: f64,
+        camera_is_self: bool,
         in_vehicle: bool,
+        client_version: JavaMinecraftVersion,
         trig: &TrigHandler,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
@@ -384,29 +404,76 @@ impl ScaffoldingChecks {
             self.dr_last_placed_dx = self.dr_delta_x;
             self.dr_rotated = false;
         }
-        // RotationPlace (post-flying, `RotationPlace.java:55` exempts scaffolding)
-        if self.rp_ignore_post || ctx.item_id == pumpkin_data::item::Item::SCAFFOLDING.id {
+        // RotationPlace (post-flying, `RotationPlace.java:55-64`)
+        if ctx.item_id == pumpkin_data::item::Item::SCAFFOLDING.id || !camera_is_self || in_vehicle {
+            return;
+        }
+        if self.rp_ignore_post {
             self.rp_ignore_post = false;
             return;
         }
-        if !in_vehicle {
-            if Self::ray_hits(ctx.position, player_pos, eye_heights, [(yaw, pitch), (last_yaw, pitch), (last_yaw, last_pitch)], block_reach, trig) {
-                self.rp_buffer = (self.rp_buffer - 0.1).max(0.0);
-            } else {
-                self.rp_buffer = 1.0;
-                let _ = self.rotation_place.flag(flags, "post-flying", disable, exp, false, true);
-            }
+        if Self::ray_hits(
+            ctx.position,
+            player_pos,
+            eye_heights,
+            movement_threshold,
+            yaw,
+            pitch,
+            last_yaw,
+            last_pitch,
+            block_reach,
+            client_version,
+            trig,
+        ) {
+            self.rp_buffer = (self.rp_buffer - 0.1).max(0.0);
+        } else {
+            self.rp_buffer = 1.0;
+            let _ = self.rotation_place.flag(flags, "post-flying", disable, exp, false, true);
         }
     }
 
-    fn ray_hits(pos: BlockPos, player_pos: Vec3d, eye_heights: &[f64], looks: [(f32, f32); 3], reach: f64, trig: &TrigHandler) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn ray_hits(
+        pos: BlockPos,
+        player_pos: Vec3d,
+        eye_heights: &[f64],
+        movement_threshold: f64,
+        yaw: f32,
+        pitch: f32,
+        last_yaw: f32,
+        last_pitch: f32,
+        reach: f64,
+        client_version: JavaMinecraftVersion,
+        trig: &TrigHandler,
+    ) -> bool {
         let box_ = Aabb::unit_at(pos.0.x, pos.0.y, pos.0.z);
-        for &(ly, lp) in &looks {
-            for &eye in eye_heights {
-                let origin = Vec3d::new(player_pos.x, player_pos.y + eye, player_pos.z);
-                if ReachUtils::is_vec_inside(box_, origin) {
-                    return true;
-                }
+        // Verbatim `RotationPlace.java:93-107`: check if expanded eye box intersects target block.
+        let min_e = eye_heights.iter().copied().fold(f64::MAX, f64::min);
+        let max_e = eye_heights.iter().copied().fold(f64::MIN, f64::max);
+        let eye_box = Aabb::new(
+            player_pos.x,
+            player_pos.y + min_e,
+            player_pos.z,
+            player_pos.x,
+            player_pos.y + max_e,
+            player_pos.z,
+        )
+        .expand_uniform(movement_threshold);
+        if eye_box.is_intersected(box_) {
+            return true;
+        }
+        // Verbatim `RotationPlace.java:86-116` versioned look directions.
+        let looks_buf = [(yaw, pitch), (last_yaw, pitch), (last_yaw, last_pitch)];
+        let looks: &[(f32, f32)] = if client_version < JavaMinecraftVersion::V_1_8 {
+            &looks_buf[..1]
+        } else if client_version < JavaMinecraftVersion::V_1_9 {
+            &looks_buf[..2]
+        } else {
+            &looks_buf[..3]
+        };
+        for &eye in eye_heights {
+            let origin = Vec3d::new(player_pos.x, player_pos.y + eye, player_pos.z);
+            for &(ly, lp) in looks {
                 let ray = Ray::from_look(origin, ly, lp, trig);
                 if ReachUtils::calculate_intercept(box_, origin, ray.point_at(reach)).is_some() {
                     return true;

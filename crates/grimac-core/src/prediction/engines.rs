@@ -187,12 +187,13 @@ impl PredictionEngine {
             && ps.point_three.is_near_climbable
         {
             let is_falling = ps.actual_movement.y <= 0.0;
-            ps.last_was_climbing = crate::collisions::fluid_falling_adjusted_movement(
+            ps.last_was_climbing = crate::collisions::fluid_falling_adjusted_movement_versioned(
                 ps.gravity,
                 is_falling,
                 ps.client_velocity.with_y(0.2 * (0.8_f32 as f64)),
                 ps.has_gravity,
                 ps.is_sprinting,
+                ps.client_version,
             )
             .y;
         }

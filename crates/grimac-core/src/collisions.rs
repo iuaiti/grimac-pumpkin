@@ -153,17 +153,24 @@ impl BlockProperties {
                 (speed as f32) * (0.216_000_02_f32 / (bf * bf * bf))
             } else {
                 let f = bf * 0.91_f32;
-                (speed as f32) * (0.162_771_36_f32 / (f * f * f))
+                let accel = if client_version < JavaMinecraftVersion::V_1_13 {
+                    0.162_771_36_f32
+                } else {
+                    0.162_771_37_f32
+                };
+                (speed as f32) * (accel / (f * f * f))
             }
         } else if in_rideable_air_vehicle {
             (speed as f32) * 0.1_f32
         } else if is_flying {
             fly_speed * 20.0_f32 * if is_sprinting { 0.1_f32 } else { 0.05_f32 }
         } else if is_sprinting {
-            if client_version < JavaMinecraftVersion::V_1_19_4 {
-                (f64::from(0.02_f32) + 0.005_999_999_865_889_549_f64) as f32
-            } else {
+            if client_version >= JavaMinecraftVersion::V_1_19_4 {
                 0.025_999_999_f32
+            } else if client_version >= JavaMinecraftVersion::V_1_18_2 {
+                0.02_f32 + 0.006_f32
+            } else {
+                (f64::from(0.02_f32) + 0.005_999_999_865_889_549_f64) as f32
             }
         } else {
             0.02_f32
@@ -473,7 +480,34 @@ impl BlockProperties {
     }
 }
 
-/// `FluidFallingAdjustedMovement`.
+/// Version-exact `FluidFallingAdjustedMovement.getFluidFallingAdjustedMovement`
+/// (`FluidFallingAdjustedMovement.java:16-19`: `< 1.14` uses `vel.y < 0.0` instead of `is_falling`).
+#[must_use]
+pub fn fluid_falling_adjusted_movement_versioned(
+    gravity: f64,
+    is_falling: bool,
+    vel: Vec3d,
+    has_gravity: bool,
+    is_sprinting: bool,
+    client_version: JavaMinecraftVersion,
+) -> Vec3d {
+    if !has_gravity || is_sprinting {
+        return vel;
+    }
+    let falling = if client_version >= JavaMinecraftVersion::V_1_14 {
+        is_falling
+    } else {
+        vel.y < 0.0
+    };
+    let new_y = if falling && (vel.y - 0.005).abs() >= 0.003 && (vel.y - gravity / 16.0).abs() < 0.003 {
+        -0.003
+    } else {
+        vel.y - gravity / 16.0
+    };
+    vel.with_y(new_y)
+}
+
+/// `FluidFallingAdjustedMovement` (1.14+ / 26.4.1).
 #[must_use]
 pub fn fluid_falling_adjusted_movement(
     gravity: f64,
@@ -482,15 +516,14 @@ pub fn fluid_falling_adjusted_movement(
     has_gravity: bool,
     is_sprinting: bool,
 ) -> Vec3d {
-    if !has_gravity || is_sprinting {
-        return vel;
-    }
-    let new_y = if is_falling && (vel.y - 0.005).abs() >= 0.003 && (vel.y - gravity / 16.0).abs() < 0.003 {
-        -0.003
-    } else {
-        vel.y - gravity / 16.0
-    };
-    vel.with_y(new_y)
+    fluid_falling_adjusted_movement_versioned(
+        gravity,
+        is_falling,
+        vel,
+        has_gravity,
+        is_sprinting,
+        JavaMinecraftVersion::V_26_4_1,
+    )
 }
 
 /// Version-exact `JumpPower.jumpFromGround` (`JumpPower.java:18-56`).
@@ -2512,16 +2545,9 @@ impl BlockBreakSpeed {
         client_version: JavaMinecraftVersion,
     ) -> f32 {
         if is_creative {
-            return if matches!(
-                held_item_name,
-                "wooden_sword"
-                    | "stone_sword"
-                    | "iron_sword"
-                    | "golden_sword"
-                    | "diamond_sword"
-                    | "netherite_sword"
-                    | "trident"
-            ) || (held_item_name == "debug_stick" && client_version >= JavaMinecraftVersion::V_1_13)
+            return if held_item_name.ends_with("_sword")
+                || held_item_name == "trident"
+                || (held_item_name == "debug_stick" && client_version >= JavaMinecraftVersion::V_1_13)
                 || (held_item_name == "mace" && client_version >= JavaMinecraftVersion::V_1_20_5)
             {
                 0.0_f32
@@ -2529,7 +2555,36 @@ impl BlockBreakSpeed {
                 1.0_f32
             };
         }
-        let hardness = block.hardness;
+        let mut hardness = block.hardness;
+        // Verbatim `BlockBreakSpeed.java:113-131` version-specific hardness overrides:
+        if matches!(block.name, "piston" | "piston_head" | "sticky_piston")
+            && client_version <= JavaMinecraftVersion::V_1_15_2
+        {
+            hardness = 0.5_f32;
+        } else if matches!(
+            block.name,
+            "end_stone_bricks"
+                | "end_stone_brick_stairs"
+                | "end_stone_brick_slab"
+                | "end_stone_brick_wall"
+        ) && client_version <= JavaMinecraftVersion::V_1_14_4
+        {
+            hardness = 0.8_f32;
+        } else if matches!(
+            block.name,
+            "infested_stone"
+                | "infested_cobblestone"
+                | "infested_stone_bricks"
+                | "infested_mossy_stone_bricks"
+                | "infested_cracked_stone_bricks"
+                | "infested_chiseled_stone_bricks"
+        ) {
+            if client_version <= JavaMinecraftVersion::V_1_12_2 {
+                hardness = 0.75_f32;
+            } else if client_version <= JavaMinecraftVersion::V_1_16_4 {
+                hardness = 0.0_f32;
+            }
+        }
         if hardness < 0.0_f32 {
             return 0.0_f32;
         }
@@ -2593,8 +2648,10 @@ impl BlockBreakSpeed {
                 can_harvest = true;
             } else if block.has_tag(&BlockTag::MINECRAFT_WOOL) {
                 speed = 5.0_f32;
+                can_harvest = true;
             } else if block.name == "vine" || block.name == "glow_lichen" {
                 speed = 2.0_f32;
+                can_harvest = true;
             } else if block.name == "redstone_wire" || block.name == "tripwire" {
                 can_harvest = true;
             }
@@ -2632,7 +2689,7 @@ impl BlockBreakSpeed {
         if !on_ground {
             speed /= 5.0_f32;
         }
-        if speed <= 0.0_f32 {
+        if speed.is_nan() || speed <= 0.0_f32 {
             return 0.0_f32;
         }
         if hardness == 0.0_f32 {

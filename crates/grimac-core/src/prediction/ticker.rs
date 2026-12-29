@@ -4,7 +4,7 @@
 use pumpkin_util::version::JavaMinecraftVersion;
 
 use crate::collisions::{
-    BlockProperties, Collisions, effect_ids, fluid_falling_adjusted_movement,
+    BlockProperties, Collisions, effect_ids, fluid_falling_adjusted_movement_versioned,
 };
 use crate::config::GrimConfig;
 use crate::data::{Movement, PacketStateData, StuckSpeed, VehicleData, VelocityData};
@@ -639,7 +639,14 @@ impl MovementTicker {
                     0.8_f32 as f64,
                     f64::from(swim_friction),
                 );
-                ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
+                ps.client_velocity = fluid_falling_adjusted_movement_versioned(
+                    g,
+                    is_falling,
+                    ps.client_velocity,
+                    ps.has_gravity,
+                    ps.is_sprinting,
+                    ps.client_version,
+                );
                 // `MovementTicker.floatInLiquidWhileRidden` (`>= 1.21.11` for horses & camels in water > 0.4)
                 if ps.client_version >= JavaMinecraftVersion::V_1_21_11
                     && matches!(vehicle, Some((EntityKind::Horse | EntityKind::Camel, _)))
@@ -655,12 +662,13 @@ impl MovementTicker {
                 && ps.client_version >= JavaMinecraftVersion::V_1_14
                 && ps.is_climbing
             {
-                ps.last_was_climbing = fluid_falling_adjusted_movement(
+                ps.last_was_climbing = fluid_falling_adjusted_movement_versioned(
                     g,
                     is_falling,
                     ps.client_velocity.with_y(0.2 * (0.8_f32 as f64)),
                     ps.has_gravity,
                     ps.is_sprinting,
+                    ps.client_version,
                 )
                 .y;
             }
@@ -706,7 +714,14 @@ impl MovementTicker {
             } else {
                 if ps.client_version >= JavaMinecraftVersion::V_1_16 && ps.fluid_height_lava <= 0.4 {
                     ps.client_velocity = ps.client_velocity.mul_components(0.5, 0.800_000_011_920_929, 0.5);
-                    ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
+                    ps.client_velocity = fluid_falling_adjusted_movement_versioned(
+                    g,
+                    is_falling,
+                    ps.client_velocity,
+                    ps.has_gravity,
+                    ps.is_sprinting,
+                    ps.client_version,
+                );
                 } else {
                     ps.client_velocity *= 0.5;
                 }
