@@ -9,7 +9,7 @@ use crate::collisions::{
 };
 use crate::config::GrimConfig;
 use crate::data::{
-    Hand, PacketStateData, StuckSpeed, VectorData, VectorType, VehicleData, VelocityData,
+    PacketStateData, StuckSpeed, VectorData, VectorType, VehicleData, VelocityData,
 };
 use crate::entities::{CompensatedEntities, CompensatedFireworks, CompensatedInventory, EntityKind};
 use crate::math::{Aabb, COLLISION_EPSILON, GrimMath, ReachUtils, TrigHandler, Vec3d};
@@ -825,15 +825,11 @@ impl PredictionEngine {
                     }
                 }
                 let in_vehicle = entities.self_entity.riding.is_some();
-                let item_use_speed_multiplier = if ps.client_version >= JavaMinecraftVersion::V_1_21_11 {
-                    let item = match packet_state.item_in_use_hand {
-                        Hand::MainHand => inv.held_item(),
-                        Hand::OffHand => inv.off_hand(),
-                    };
-                    item.use_effects_speed_multiplier.unwrap_or(0.2_f32)
-                } else {
-                    0.2_f32
-                };
+                let item_use_speed_multiplier = ModernInputTransformer::item_use_speed_multiplier(
+                    ps.client_version,
+                    inv,
+                    packet_state.item_in_use_hand,
+                );
                 let mut slow_flag = ps.is_slow_movement;
                 for loop_slow in 0..2 {
                     let mut use_flag = packet_state.is_slowed_by_using_item();

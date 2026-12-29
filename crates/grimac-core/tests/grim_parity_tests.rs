@@ -905,6 +905,9 @@ fn parse_check_data(text: &str, class: &str) -> TestResult<Option<JavaCheckMeta>
     if meta.stable_key.is_empty() {
         return Err(format!("missing @CheckData stableKey in {class}"));
     }
+    if meta.config_name == "DEFAULT" {
+        meta.config_name = meta.name.clone();
+    }
     Ok(Some(meta))
 }
 

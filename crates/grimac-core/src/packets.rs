@@ -24,9 +24,9 @@ use crate::data::{
 use crate::entities::TrackedItem;
 use crate::flag_config::FlagConfig;
 use crate::latency::{LatencyTask, now_millis};
-use crate::math::Vec3d;
+use crate::math::{Vec2f, Vec3d};
 use crate::player::GrimPlayer;
-use crate::prediction::MovementCheckRunner;
+use crate::prediction::{ModernInputTransformer, MovementCheckRunner};
 use crate::{GrimRuntime, InboundResult, SideEffect};
 use uuid::Uuid;
 
@@ -656,37 +656,21 @@ pub fn handle_inbound_for_version(
                 // 1.21.5+ normalizes `(forward, sideways)` and applies `modifyInputSpeedForSquareMovement`;
                 // 1.21.6+ drives `is_sneaking` from `PLAYER_INPUT.shift` (1.21.4/1.21.5 use `PLAYER_COMMAND`).
                 let (fwd, side) = if gp.client_version >= JavaMinecraftVersion::V_1_21_5 {
-                    let len_sq = raw_fwd * raw_fwd + raw_side * raw_side;
-                    if len_sq == 0.0_f32 {
-                        (0.0_f32, 0.0_f32)
-                    } else {
-                        let inv = if len_sq < 1.0E-4_f32 { 0.0_f32 } else { 1.0_f32 / len_sq.sqrt() };
-                        let mut x = raw_fwd * inv * 0.98_f32;
-                        let mut y = raw_side * inv * 0.98_f32;
-                        if gp.packet_state.is_slowed_by_using_item()
-                            && gp.entities.self_entity.riding.is_none()
-                        {
-                            x *= 0.2_f32;
-                            y *= 0.2_f32;
-                        }
-                        if gp.physics.is_slow_movement {
-                            x *= gp.physics.sneaking_speed_multiplier;
-                            y *= gp.physics.sneaking_speed_multiplier;
-                        }
-                        let mlen = (x * x + y * y).sqrt();
-                        if mlen <= 0.0_f32 {
-                            (x, y)
-                        } else {
-                            let ux = x / mlen;
-                            let uy = y / mlen;
-                            let ax = ux.abs();
-                            let ay = uy.abs();
-                            let add = if ay > ax { ax / ay } else { ay / ax };
-                            let dist = (1.0_f32 + add * add).sqrt();
-                            let m = (mlen * dist).min(1.0_f32);
-                            (ux * m, uy * m)
-                        }
-                    }
+                    let in_vehicle = gp.entities.self_entity.riding.is_some();
+                    let use_mult = ModernInputTransformer::item_use_speed_multiplier(
+                        gp.client_version,
+                        &gp.inventory,
+                        gp.packet_state.item_in_use_hand,
+                    );
+                    let v = ModernInputTransformer::modify_input(
+                        Vec2f::new(raw_fwd, raw_side).normalized(),
+                        gp.physics.is_slow_movement,
+                        gp.physics.sneaking_speed_multiplier,
+                        gp.packet_state.is_slowed_by_using_item(),
+                        in_vehicle,
+                        use_mult,
+                    );
+                    (v.x, v.y)
                 } else {
                     (raw_fwd * 0.98_f32, raw_side * 0.98_f32)
                 };
@@ -1615,7 +1599,9 @@ fn run_prediction(
     }
 
     let in_hard_settle = gp.in_join_or_respawn_grace(flag_cfg)
-        || gp.setback.has_inflight_teleport(gp.tx.smoothed_ping_ms())
+        || gp
+            .setback
+            .has_inflight_server_teleport(gp.tx.smoothed_ping_ms())
         || gp.setback.in_post_teleport_grace();
     let in_spike = gp.lag_spike_grace_ticks > 0;
     // Small offsets during a genuine network lag-spike burst are damped, while blatant

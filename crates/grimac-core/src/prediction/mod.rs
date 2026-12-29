@@ -1281,19 +1281,33 @@ impl ModernInputTransformer {
         (f64::from(value).sqrt()) as f32
     }
 
-    /// ModernInputTransformer.transformInputsToVector (1.21.5+).
+    /// `ModernInputTransformer.getItemUseSpeedMultiplier` (1.21.11+ `USE_EFFECTS` component).
     #[must_use]
-    fn modern_transform(
-        sideways: f32,
-        vertical: f32,
-        forward: f32,
+    pub fn item_use_speed_multiplier(
+        client_version: JavaMinecraftVersion,
+        inv: &CompensatedInventory,
+        hand: crate::data::Hand,
+    ) -> f32 {
+        if client_version < JavaMinecraftVersion::V_1_21_11 {
+            return 0.2_f32;
+        }
+        let item = match hand {
+            crate::data::Hand::MainHand => inv.held_item(),
+            crate::data::Hand::OffHand => inv.off_hand(),
+        };
+        item.use_effects_speed_multiplier.unwrap_or(0.2_f32)
+    }
+
+    /// `ModernInputTransformer.modifyInput` (1.21.5+), also used by `PacketPlayerSteer`.
+    #[must_use]
+    pub fn modify_input(
+        move_vector: Vec2f,
         is_slow_movement: bool,
         sneaking_speed_multiplier: f32,
         is_slowed_by_item: bool,
         in_vehicle: bool,
         item_use_speed_multiplier: f32,
-    ) -> Vec3d {
-        let move_vector = Vec2f::new(sideways, forward).normalized();
+    ) -> Vec2f {
         let mut v = move_vector;
         if v.length_sq() != 0.0_f32 {
             v = v.scale(0.98_f32);
@@ -1315,7 +1329,31 @@ impl ModernInputTransformer {
                 v = multiplied.scale(min);
             }
         }
-        Vec3d::new(f64::from(v.x), f64::from(vertical), f64::from(v.y))
+        v
+    }
+
+    /// ModernInputTransformer.transformInputsToVector (1.21.5+).
+    #[must_use]
+    fn modern_transform(
+        sideways: f32,
+        _vertical: f32,
+        forward: f32,
+        is_slow_movement: bool,
+        sneaking_speed_multiplier: f32,
+        is_slowed_by_item: bool,
+        in_vehicle: bool,
+        item_use_speed_multiplier: f32,
+    ) -> Vec3d {
+        let move_vector = Vec2f::new(sideways, forward).normalized();
+        let v = Self::modify_input(
+            move_vector,
+            is_slow_movement,
+            sneaking_speed_multiplier,
+            is_slowed_by_item,
+            in_vehicle,
+            item_use_speed_multiplier,
+        );
+        Vec3d::new(f64::from(v.x), 0.0, f64::from(v.y))
     }
 
     /// DoubleInputTransformer.transformInputsToVector (1.14 - 1.21.4).

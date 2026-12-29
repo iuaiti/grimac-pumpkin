@@ -324,7 +324,9 @@ impl GrimPlayer {
     #[must_use]
     pub fn in_movement_settle_grace(&self, flag_cfg: &FlagConfig) -> bool {
         self.in_join_or_respawn_grace(flag_cfg)
-            || self.setback.has_inflight_teleport(self.tx.smoothed_ping_ms())
+            || self
+                .setback
+                .has_inflight_server_teleport(self.tx.smoothed_ping_ms())
             || self.setback.in_post_teleport_grace()
             || self.lag_spike_grace_ticks > 0
     }
@@ -1033,7 +1035,7 @@ impl GrimPlayer {
         self.flag_tracker.expire(now_ms, expire_ms);
 
         let smoothed_ping = self.tx.smoothed_ping_ms();
-        let inflight_tp = self.setback.has_inflight_teleport(smoothed_ping);
+        let inflight_tp = self.setback.has_inflight_server_teleport(smoothed_ping);
         let post_tp = self.setback.in_post_teleport_grace();
         let in_spike = self.lag_spike_grace_ticks > 0;
         let uuid_str = self.uuid.to_string();

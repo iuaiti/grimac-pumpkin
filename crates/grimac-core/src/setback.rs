@@ -58,10 +58,29 @@ impl SetbackTeleportUtil {
     }
 
     /// Returns `true` while a teleport or setback is still within its expected RTT window.
-    /// Suppresses duplicate setbacks and stale-position false flags on high-ping connections.
+    /// Used to avoid spamming stacked setback teleports while one is already in flight.
     #[must_use]
     pub fn has_inflight_teleport(&self, ping_ms: i64) -> bool {
         let Some(latest) = self.pending_teleports.back() else {
+            return false;
+        };
+        let window_ms = ((ping_ms.max(0) as u64).saturating_mul(2).saturating_add(450)).clamp(700, 4_000);
+        now_millis().saturating_sub(latest.sent_ms) < window_ms
+    }
+
+    /// Returns `true` while a server/plugin teleport (`teleport_id >= 0`, NOT a Grim
+    /// violation setback) is still within its expected RTT window.
+    ///
+    /// Matches Grim `SetbackTeleportUtil`: violation setbacks do NOT set `blockOffsets`
+    /// and must never exempt a cheater who ignores a setback from ongoing checks/alerts.
+    #[must_use]
+    pub fn has_inflight_server_teleport(&self, ping_ms: i64) -> bool {
+        let Some(latest) = self
+            .pending_teleports
+            .iter()
+            .rev()
+            .find(|tp| tp.teleport_id >= 0)
+        else {
             return false;
         };
         let window_ms = ((ping_ms.max(0) as u64).saturating_mul(2).saturating_add(450)).clamp(700, 4_000);

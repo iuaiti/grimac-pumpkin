@@ -649,7 +649,7 @@ fn legit_low_ping_gameplay_has_zero_false_flags_and_zero_setbacks() {
     // Decelerate cleanly to rest before jumping (obeying real vanilla ground friction)
     h.set_sprinting(false);
     h.send_input(false, false, false);
-    for _ in 0..6 {
+    for _ in 0..7 {
         SessionHarness::sleep_tick();
         if vz.abs() < 0.003 {
             vz = 0.0;
@@ -2036,14 +2036,21 @@ fn legit_ladder_and_trapdoor_climbing_zero_false_flags_and_fastclimb_caught() {
         all_fx.extend(fx_hb);
         let _ = h.send_tick_end();
 
-        // Phase D: Release Sneak and resume climbing UP through the open oak trapdoor at y = 68!
+        // Phase D: Release Sneak, face the +Z ladder again (yaw=0), and resume climbing UP
+        // through the open oak trapdoor at y = 68!
         h.send_input(true, true, false);
+        let mut phase_d_tick = 0_usize;
         while y < 68.55 {
             if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
                 gp.checks.timer.reset_for_teleport();
             }
             y += climb_dy;
-            let (_, fx) = h.send_pos_ground(x, y, z, false);
+            let (_, fx) = if phase_d_tick == 0 {
+                h.send_pos_rot(x, y, z, 0.0, 0.0, false)
+            } else {
+                h.send_pos_ground(x, y, z, false)
+            };
+            phase_d_tick += 1;
             all_fx.extend(fx);
             let _ = h.send_tick_end();
         }
@@ -3533,6 +3540,14 @@ fn parity_2_fall_damage_blocks_bed_hay_slime_honey_cobweb_scaffolding() {
         let mut cvz = 0.0_f64;
         let mut stuck_active = true;
         let ground_fric = 0.6_f32 as f64 * 0.91_f32 as f64;
+        // First settle one grounded tick inside the cobweb so vanilla `applyEffectsFromBlocks`
+        // sets `stuckSpeedMultiplier` (0.25) and `onGround = true` before walking forward.
+        h.send_input(false, false, false);
+        reset_timer(&mut h);
+        let (_, fx_settle) = h.send_pos_ground(8.5, 64.0, cz, true);
+        all_fx.extend(fx_settle);
+        let _ = h.send_tick_end();
+        h.send_input(true, false, false);
         for _ in 0..45 {
             reset_timer(&mut h);
             let prev_z = cz;
@@ -3948,10 +3963,12 @@ fn parity_5_step_up_step_down_1_block_slabs_and_fences() {
     }
 
     // Establish grounded state on stone floor before approaching the slab (vanilla cannot step up while `last_on_ground == false` and `vy == 0`).
+    h.send_input(false, false, false);
     reset_timer(&mut h);
     let (_, fx0) = h.send_pos_ground(8.5, 64.0, 9.4, true);
     all_fx.extend(fx0);
     let _ = h.send_tick_end();
+    h.send_input(true, false, false);
 
     let floor_at = |pz: f64| -> f64 {
         if pz + 0.3 > 11.0 && pz - 0.3 < 13.0 {
@@ -4114,6 +4131,7 @@ fn parity_6_corner_lag_sneak_edge_and_door_open() {
     assert!((cx - 9.7).abs() < 1e-6 && (cz - 9.7).abs() < 1e-6, "Must have pressed cleanly into L-corner");
 
     // 6B. Right-click closed oak door at (8, 64, 6) (`USE_ITEM_ON`) from outside (`z=7.4`, `min_z=7.1 > 7.0`)!
+    h.send_input(false, false, false);
     let tp_door = CPlayerPosition::new(
         VarInt(61),
         Vector3::new(8.5, 64.0, 7.4),
@@ -4128,6 +4146,10 @@ fn parity_6_corner_lag_sneak_edge_and_door_open() {
     if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
         gp.setback.post_teleport_grace_ticks = 0;
     }
+    reset_timer(&mut h);
+    let (_, fx_door_g) = h.send_pos_ground(8.5, 64.0, 7.4, true);
+    all_fx.extend(fx_door_g);
+    let _ = h.send_tick_end();
 
     let use_door = pumpkin_protocol::java::server::play::SUseItemOn {
         hand: VarInt(0),
@@ -4160,7 +4182,8 @@ fn parity_6_corner_lag_sneak_edge_and_door_open() {
         .players
         .get(&h.uuid)
         .map_or(Vec3d::ZERO, |gp| Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z));
-    // Walk slightly away first (`z=7.498`, `min_z=7.198 > 7.0`, NOT intersecting door at `z=6..7`)
+    // Walk slightly backwards away from the door (`yaw=180`, backward=+Z -> `z=7.498`, `min_z=7.198 > 7.0`)
+    send_full_input(&mut h, false, true, false, false, false, false, false);
     reset_timer(&mut h);
     let (_, fx) = h.send_pos_ground(8.5, 64.0, 7.498, true);
     all_fx.extend(fx);
@@ -4487,9 +4510,12 @@ fn m46_boat_mount_and_row_no_kick_or_flag() {
 
         for tick in 0..16_usize {
             reset_timer(&mut h);
-            // Vanilla sends SPlayerRotation (even with ground=true on mount tick!) + SMoveVehicle + SPaddleBoat + TickEnd
+            // Vanilla sends SPlayerRotation (even with ground=true on mount tick!), SPlayerInput, then SMoveVehicle + SPaddleBoat + TickEnd
             let (_, fx_r) = send_player_rot(&mut h, 0.0, 0.0, tick == 0);
             all_fx.extend(fx_r);
+            if tick == 1 {
+                send_full_input(&mut h, true, false, false, false, false, false, false);
+            }
 
             // Boat tick physics (`AbstractBoat.floatBoat` + `controlBoat`)
             let d1 = -(0.04_f32 as f64);
@@ -4521,9 +4547,6 @@ fn m46_boat_mount_and_row_no_kick_or_flag() {
                 );
             }
 
-            if tick == 1 {
-                send_full_input(&mut h, true, false, false, false, false, false, false);
-            }
             let (pc, fx_p) = send_paddle_boat(&mut h, tick >= 1, tick >= 1);
             assert!(!pc, "Legit SPaddleBoat cancelled at tick {tick} on {ver:?}");
             all_fx.extend(fx_p);

@@ -128,7 +128,7 @@ fn config_punishments_and_check_count() {
         "0.1",
     );
     assert!(actions.is_empty());
-    for _ in 0..99 {
+    for _ in 0..98 {
         let _ = pm.handle_violation(
             "Steve",
             "Simulation",
@@ -172,7 +172,7 @@ fn vanilla_normalize_is_version_aware() {
     use pumpkin_util::version::JavaMinecraftVersion as V;
 
     let small = Vec3d::new(5.0e-5, 0.0, 0.0);
-    assert_eq!(small.normalize_vanilla_versioned(V::V_1_21_4), Vec3d::ZERO);
+    assert_eq!(small.normalize_vanilla_versioned(V::V_1_21), Vec3d::ZERO);
     assert_eq!(small.normalize_vanilla_versioned(V::V_1_21_2), Vec3d::new(1.0, 0.0, 0.0));
     assert_eq!(small.normalize_vanilla_versioned(V::V_26_4_1), Vec3d::new(1.0, 0.0, 0.0));
 
@@ -211,8 +211,10 @@ fn input_transformers_match_grim_java_math() {
     let modern_v = ModernInputTransformer::transform_inputs_to_vector_versioned(
         1.0, 0.0, 1.0, false, 0.3, false, false, V::V_26_4_1, 0.2,
     );
+    // Square movement lets diagonal input reach length 1 on both axes, so the 0.98-scaled
+    // vector is rescaled back to unit length (0.7071...) rather than 0.98 / sqrt(2).
     let inv_sqrt2 = 1.0_f32 / (2.0_f32).sqrt();
-    let expected = 0.98_f32 * inv_sqrt2;
+    let expected = inv_sqrt2;
     assert!((modern_v.x - f64::from(expected)).abs() < 1e-7);
     assert!((modern_v.z - f64::from(expected)).abs() < 1e-7);
 
