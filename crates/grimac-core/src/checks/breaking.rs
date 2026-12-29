@@ -1,16 +1,18 @@
 //! ALL 10 breaking checks: `AirLiquidBreak`, `FarBreak`, `FastBreak`, `InvalidBreak`,
 //! `MultiBreak`, `NoSwingBreak`, `PositionBreakA`, `PositionBreakB`, `RotationBreak`, `WrongBreak`.
 
-use pumpkin_data::BlockDirection;
+use pumpkin_data::{BlockDirection, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::version::JavaMinecraftVersion;
 
-use crate::collisions::BlockBreakSpeed;
+use crate::collisions::{BlockBreakSpeed, Collisions, effect_ids};
 use crate::config::GrimConfig;
 use crate::data::{BlockBreakContext, DiggingAction};
 use crate::entities::CompensatedEntities;
 use crate::latency::now_millis;
 use crate::math::{Aabb, Ray, ReachUtils, TrigHandler, Vec3d};
 use crate::punishment::PunishmentManager;
+use crate::world::CompensatedWorld;
 
 use super::{CheckMeta, CheckState, FlagEvent};
 
@@ -130,6 +132,46 @@ impl BreakingChecks {
         }
     }
 
+    /// Update `FastBreak`'s tracked max break damage mid-mine (on animation/flying ticks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_update_fast_break_damage(
+        &mut self,
+        entities: &CompensatedEntities,
+        is_creative: bool,
+        held_item_name: &str,
+        eye_in_water: bool,
+        on_ground: bool,
+        client_version: JavaMinecraftVersion,
+    ) {
+        let Some(ref target) = self.fb_target else {
+            return;
+        };
+        let block = BlockStateId::from_raw(target.state_id).to_block();
+        let haste_or_conduit = match (
+            entities.self_entity.potion_amplifier(effect_ids::HASTE),
+            entities.self_entity.potion_amplifier(effect_ids::CONDUIT_POWER),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let fatigue = entities.self_entity.potion_amplifier(effect_ids::MINING_FATIGUE);
+        let dmg = BlockBreakSpeed::get_block_damage_versioned(
+            block,
+            is_creative,
+            held_item_name,
+            entities.self_entity.attributes.mining_efficiency.get(),
+            entities.self_entity.attributes.block_break_speed.get(),
+            entities.self_entity.attributes.submerged_mining_speed.get(),
+            haste_or_conduit,
+            fatigue,
+            eye_in_water,
+            on_ground,
+            client_version,
+        );
+        self.fb_max_damage = self.fb_max_damage.max(f64::from(dmg));
+    }
+
     pub fn on_tick_reset(&mut self, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool) {
         if self.ns_sent_break && !self.ns_sent_anim {
             let _ = self.no_swing_break.flag(flags, "", disable, exp, false, true);
@@ -143,13 +185,22 @@ impl BreakingChecks {
     pub fn on_block_break(
         &mut self,
         ctx: &mut BlockBreakContext,
+        world: &CompensatedWorld,
         player_pos: Vec3d,
+        last_y: f64,
         yaw: f32,
         pitch: f32,
         last_yaw: f32,
         last_pitch: f32,
         eye_heights: &[f64],
         entities: &CompensatedEntities,
+        held_item_name: &str,
+        eye_in_water: bool,
+        on_ground: bool,
+        is_sneaking: bool,
+        wearing_boots: bool,
+        fall_distance: f64,
+        client_version: JavaMinecraftVersion,
         is_creative: bool,
         in_vehicle: bool,
         camera_is_self: bool,
@@ -219,9 +270,36 @@ impl BreakingChecks {
             self.mb_last_pos = Some(ctx.position);
             self.mb_has_broken = true;
 
-            // PositionBreakA
+            // PositionBreakA (intersect actual single-block collision shapes, matching `PositionBreakA.java`)
             if !in_vehicle && block.name != "redstone_wire" && let Some(face) = ctx.face {
-                let combined = Aabb::unit_at(ctx.position.0.x, ctx.position.0.y, ctx.position.0.z);
+                let mut shapes = Vec::new();
+                let unit = Aabb::unit_at(ctx.position.0.x, ctx.position.0.y, ctx.position.0.z);
+                let _ = Collisions::get_single_block_collision_boxes(
+                    world,
+                    ctx.position.0.x,
+                    ctx.position.0.y,
+                    ctx.position.0.z,
+                    unit,
+                    last_y,
+                    is_sneaking,
+                    wearing_boots,
+                    fall_distance,
+                    in_vehicle,
+                    client_version,
+                    false,
+                    &mut shapes,
+                );
+                let mut combined = unit;
+                for s in shapes {
+                    combined = Aabb::new(
+                        s.min_x.max(combined.min_x),
+                        s.min_y.max(combined.min_y),
+                        s.min_z.max(combined.min_z),
+                        s.max_x.min(combined.max_x),
+                        s.max_y.min(combined.max_y),
+                        s.max_z.min(combined.max_z),
+                    );
+                }
                 let min_e = eye_heights.iter().copied().fold(f64::MAX, f64::min);
                 let max_e = eye_heights.iter().copied().fold(f64::MIN, f64::max);
                 let eye_box = Aabb::new(player_pos.x, player_pos.y + min_e, player_pos.z, player_pos.x, player_pos.y + max_e, player_pos.z).expand_uniform(0.0002);
@@ -256,18 +334,28 @@ impl BreakingChecks {
 
         // FastBreak & WrongBreak
         let block = ctx.state_id.to_block();
+        let haste_or_conduit = match (
+            entities.self_entity.potion_amplifier(effect_ids::HASTE),
+            entities.self_entity.potion_amplifier(effect_ids::CONDUIT_POWER),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let fatigue = entities.self_entity.potion_amplifier(effect_ids::MINING_FATIGUE);
         let dmg = ctx.mining_start_damage.unwrap_or_else(|| {
-            BlockBreakSpeed::get_block_damage(
+            BlockBreakSpeed::get_block_damage_versioned(
                 block,
                 is_creative,
-                "",
+                held_item_name,
                 entities.self_entity.attributes.mining_efficiency.get(),
                 entities.self_entity.attributes.block_break_speed.get(),
                 entities.self_entity.attributes.submerged_mining_speed.get(),
-                None,
-                None,
-                false,
-                true,
+                haste_or_conduit,
+                fatigue,
+                eye_in_water,
+                on_ground,
+                client_version,
             )
         });
         ctx.mining_start_damage = Some(dmg);
@@ -372,6 +460,7 @@ impl BreakingChecks {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_post_flying_break(
         &mut self,
         ctx: &BlockBreakContext,
@@ -382,12 +471,15 @@ impl BreakingChecks {
         last_pitch: f32,
         eye_heights: &[f64],
         reach: f64,
+        camera_is_self: bool,
+        in_vehicle: bool,
         trig: &TrigHandler,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
         exp: bool,
     ) {
-        if ctx.action == DiggingAction::CancelledDigging {
+        if ctx.action == DiggingAction::CancelledDigging || !camera_is_self || in_vehicle {
+            self.rb_ignore_post = false;
             return;
         }
         if Self::ray_hits_block(ctx.position, player_pos, eye_heights, [(yaw, pitch), (last_yaw, pitch), (last_yaw, last_pitch)], reach, trig) {

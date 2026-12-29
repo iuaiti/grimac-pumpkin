@@ -1,6 +1,8 @@
 //! All 5 timer checks: `Timer` (`TimerA`), `NegativeTimer`, `TickTimer`,
 //! `TimerLimit`, and `VehicleTimer`.
 
+use pumpkin_util::version::JavaMinecraftVersion;
+
 use crate::config::GrimConfig;
 use crate::latency::now_nanos;
 use crate::punishment::{PunishmentManager, ServerStall};
@@ -213,6 +215,7 @@ impl TimerChecks {
         is_standalone_tick_end: bool,
         is_vehicle_move: bool,
         last_was_teleport: bool,
+        client_version: JavaMinecraftVersion,
         smoothed_ping_ms: i64,
         ping_jitter_ms: i64,
         high_ping_threshold_ms: i64,
@@ -242,59 +245,65 @@ impl TimerChecks {
         let extra_drift_ns = extra_drift_ms.saturating_mul(1_000_000);
         let stalled = server_stall.has_stalled_since(now - 2_000_000_000);
 
-        // TickTimer (26.4.1 supportsEndTick() == true)
-        if is_flying && !last_was_teleport {
-            if !self.tick_received_end && !in_grace_or_spike && !stalled {
-                let _ = self.tick_timer.flag(
-                    flags,
-                    format!("type=flying, packets={}", self.tick_flying_count),
-                    disable_grim,
-                    exp_enabled,
-                    false,
-                    global_no_setback,
-                );
-            } else {
-                self.tick_timer.reward();
+        // TickTimer (`supportsEndTick()` -> `>= 1.21.2`, verbatim `TickTimer.java`)
+        if client_version >= JavaMinecraftVersion::V_1_21_2 {
+            if is_flying && !last_was_teleport {
+                if !self.tick_received_end
+                    && !in_grace_or_spike
+                    && !stalled
+                    && self.tick_timer.flag(
+                        flags,
+                        format!("type=flying, packets={}", self.tick_flying_count),
+                        disable_grim,
+                        exp_enabled,
+                        true,
+                        global_no_setback,
+                    )
+                    && self.tick_timer.should_setback(global_no_setback)
+                {
+                    setback = true;
+                }
+                self.tick_received_end = false;
+                self.tick_flying_count += 1;
+            } else if is_tick_end {
+                self.tick_received_end = true;
+                if self.tick_flying_count > 1
+                    && !in_grace_or_spike
+                    && !stalled
+                    && self.tick_timer.flag(
+                        flags,
+                        format!("type=end, packets={}", self.tick_flying_count),
+                        disable_grim,
+                        exp_enabled,
+                        true,
+                        global_no_setback,
+                    )
+                    && self.tick_timer.should_setback(global_no_setback)
+                {
+                    setback = true;
+                }
+                self.tick_flying_count = 0;
             }
-            self.tick_received_end = false;
-            self.tick_flying_count += 1;
-        } else if is_tick_end {
-            self.tick_received_end = true;
-            if self.tick_flying_count > 1 && !in_grace_or_spike && !stalled {
-                let _ = self.tick_timer.flag(
-                    flags,
-                    format!("type=end, packets={}", self.tick_flying_count),
-                    disable_grim,
-                    exp_enabled,
-                    false,
-                    global_no_setback,
-                );
-            } else {
-                self.tick_timer.reward();
-            }
-            self.tick_flying_count = 0;
         }
 
-        // VehicleTimer
+        // VehicleTimer (`VehicleTimer.java` / `Timer.java`: cancel on `shouldModifyPackets`, setback on `shouldSetback`, no `reward()`)
         if is_vehicle_move && !last_was_teleport {
             self.veh_is_dummy = false;
             self.veh_core.has_movement_after_tx = true;
             self.veh_core.balance_ns += TICK_NANOS;
             let veh_drift = self.veh_core.drift_ns.saturating_add(extra_drift_ns);
             if self.veh_core.balance_ns > now + extra_drift_ns {
-                if !in_grace_or_spike && !stalled {
-                    if self.vehicle_timer.flag(flags, "", disable_grim, exp_enabled, false, global_no_setback) {
-                        if self.vehicle_timer.should_setback(global_no_setback) {
-                            if self.vehicle_timer.should_modify_packets(disable_grim, global_no_modify) {
-                                cancel = true;
-                            }
-                            setback = true;
-                        }
+                if !in_grace_or_spike && !stalled
+                    && self.vehicle_timer.flag(flags, "", disable_grim, exp_enabled, false, global_no_setback)
+                {
+                    if self.vehicle_timer.should_modify_packets(disable_grim, global_no_modify) {
+                        cancel = true;
+                    }
+                    if self.vehicle_timer.should_setback(global_no_setback) {
+                        setback = true;
                     }
                 }
                 self.veh_core.balance_ns -= TICK_NANOS;
-            } else {
-                self.vehicle_timer.reward();
             }
             self.veh_core.balance_ns = self
                 .veh_core
@@ -308,33 +317,29 @@ impl TimerChecks {
             return (cancel, setback);
         }
 
-        // TimerA (with server-stall + lag-spike + high-ping drift compensation)
+        // TimerA (`Timer.java`: cancel on `shouldModifyPackets`, setback on `shouldSetback`, no `reward()`)
         self.a_core.has_movement_after_tx = true;
         self.a_core.balance_ns += TICK_NANOS;
         let a_drift = self.a_core.drift_ns.saturating_add(extra_drift_ns);
         if self.a_core.balance_ns > now + extra_drift_ns {
-            if !in_grace_or_spike && !stalled {
-                if self.timer_a.flag(flags, format!("ping={smoothed_ping_ms}ms"), disable_grim, exp_enabled, false, global_no_setback)
-                    && self.timer_a.should_setback(global_no_setback)
-                {
-                    if self.timer_a.should_modify_packets(disable_grim, global_no_modify)
-                        && smoothed_ping_ms <= high_ping_threshold_ms
-                    {
-                        cancel = true;
-                    }
+            if !in_grace_or_spike && !stalled
+                && self.timer_a.flag(flags, format!("ping={smoothed_ping_ms}ms"), disable_grim, exp_enabled, false, global_no_setback)
+            {
+                if self.timer_a.should_modify_packets(disable_grim, global_no_modify) {
+                    cancel = true;
+                }
+                if self.timer_a.should_setback(global_no_setback) {
                     setback = true;
                 }
             }
             self.a_core.balance_ns -= TICK_NANOS;
-        } else {
-            self.timer_a.reward();
         }
         self.a_core.balance_ns = self
             .a_core
             .balance_ns
             .max(self.a_core.last_movement_player_clock_ns - a_drift);
 
-        // TimerLimit
+        // TimerLimit (`TimerLimit.java`: no `reward()`)
         self.limit_core.has_movement_after_tx = true;
         self.limit_core.balance_ns += TICK_NANOS;
         let limit_drift = self.limit_core.drift_ns.saturating_add(extra_drift_ns);
@@ -348,8 +353,6 @@ impl TimerChecks {
                 setback = true;
             }
             self.limit_core.balance_ns -= TICK_NANOS;
-        } else {
-            self.timer_limit.reward();
         }
         let mut limit_clock = self.limit_core.last_movement_player_clock_ns;
         let abuse_limit = if self.limit_abuse_over_ping_ns == -1 {

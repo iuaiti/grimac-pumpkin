@@ -411,8 +411,8 @@ impl CheckSuite {
 
     #[must_use]
     pub fn total_check_count(&self) -> usize {
-        // Explicit sum of registered checks (processors excluded): 129 total.
-        // Grim registers every @CheckData check except the disabled, unregistered Baritone.
-        5 + 2 + 5 + 8 + 3 + 26 + 18 + 10 + 9 + 9 + 7 + 7 + 6 + 9 + 6
+        // Registered check count matching Grim `CheckManager` (every @CheckData check except
+        // the disabled, unregistered Baritone): 129 total.
+        self.all_states().len()
     }
 }

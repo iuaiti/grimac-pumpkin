@@ -29,9 +29,11 @@ pub fn round_trip_lp_vector(v: Vec3d) -> Vec3d {
 /// Quantizes velocity through `<= 1.21.7` legacy `i16 / 8000` wire format (`VectorPrecisionConverter.lpToLegacy`).
 #[must_use]
 pub fn round_trip_legacy_vector(v: Vec3d) -> Vec3d {
+    // Verbatim Java `Math.round(double)`: `floor(x + 0.5)` clamped to `[Short.MIN_VALUE, Short.MAX_VALUE]`.
     let q = |c: f64| -> f64 {
-        let scaled = (c.clamp(-3.9, 3.9) * 8000.0).trunc() as i32;
-        f64::from(scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX))) / 8000.0
+        let rounded = (c * 8000.0 + 0.5).floor();
+        let clamped = rounded.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        f64::from(clamped) / 8000.0
     };
     Vec3d::new(q(v.x), q(v.y), q(v.z))
 }
@@ -384,7 +386,9 @@ impl VelocityChecks {
                     } else {
                         format!("o: {:.5}", complete.offset)
                     };
-                    if self.explosion.flag(flags, verbose, disable_grim, exp_enabled, true, global_no_setback) {
+                    if self.explosion.flag(flags, verbose, disable_grim, exp_enabled, true, global_no_setback)
+                        && self.explosion.should_setback(global_no_setback)
+                    {
                         need_setback = true;
                     }
                 } else {

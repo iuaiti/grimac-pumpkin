@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use pumpkin_data::block_state::BlockState;
 use pumpkin_data::effect::StatusEffect;
+use pumpkin_data::tag::{Block as BlockTag, Taggable};
 use pumpkin_data::{Block, Property, PropertyKey};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -97,16 +98,81 @@ pub struct BlockProperties;
 
 impl BlockProperties {
     #[must_use]
-    pub fn modified_friction(base: f32, friction_modifier: f32) -> f32 {
+    #[must_use]
+    pub fn modified_friction_versioned(
+        base: f32,
+        friction_modifier: f32,
+        client_version: JavaMinecraftVersion,
+    ) -> f32 {
+        if client_version < JavaMinecraftVersion::V_26_2 {
+            return base;
+        }
         (1.0_f32 - (1.0_f32 - base) * friction_modifier).clamp(0.0_f32, 1.0_f32)
     }
 
     #[must_use]
-    pub fn modified_air_drag(base: f32, air_drag_modifier: f32) -> f32 {
+    pub fn modified_friction(base: f32, friction_modifier: f32) -> f32 {
+        Self::modified_friction_versioned(base, friction_modifier, JavaMinecraftVersion::V_26_4_1)
+    }
+
+    #[must_use]
+    pub fn modified_air_drag_versioned(
+        base: f32,
+        air_drag_modifier: f32,
+        client_version: JavaMinecraftVersion,
+    ) -> f32 {
+        if client_version < JavaMinecraftVersion::V_26_2 {
+            return base;
+        }
         (1.0_f32 - (1.0_f32 - base) * air_drag_modifier).clamp(0.0_f32, 1.0_f32)
     }
 
+    #[must_use]
+    pub fn modified_air_drag(base: f32, air_drag_modifier: f32) -> f32 {
+        Self::modified_air_drag_versioned(base, air_drag_modifier, JavaMinecraftVersion::V_26_4_1)
+    }
+
+    /// Version-exact `BlockProperties.getFrictionInfluencedSpeed`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn friction_influenced_speed_versioned(
+        block_friction: f32,
+        speed: f64,
+        last_on_ground: bool,
+        in_rideable_air_vehicle: bool,
+        is_flying: bool,
+        fly_speed: f32,
+        is_sprinting: bool,
+        friction_modifier: f32,
+        client_version: JavaMinecraftVersion,
+    ) -> f32 {
+        if last_on_ground {
+            let bf = Self::modified_friction_versioned(block_friction, friction_modifier, client_version);
+            if client_version >= JavaMinecraftVersion::V_26_2 && bf <= 0.6_f32 {
+                speed as f32
+            } else if client_version >= JavaMinecraftVersion::V_1_14 {
+                (speed as f32) * (0.216_000_02_f32 / (bf * bf * bf))
+            } else {
+                let f = bf * 0.91_f32;
+                (speed as f32) * (0.162_771_36_f32 / (f * f * f))
+            }
+        } else if in_rideable_air_vehicle {
+            (speed as f32) * 0.1_f32
+        } else if is_flying {
+            fly_speed * 20.0_f32 * if is_sprinting { 0.1_f32 } else { 0.05_f32 }
+        } else if is_sprinting {
+            if client_version < JavaMinecraftVersion::V_1_19_4 {
+                (f64::from(0.02_f32) + 0.005_999_999_865_889_549_f64) as f32
+            } else {
+                0.025_999_999_f32
+            }
+        } else {
+            0.02_f32
+        }
+    }
+
     /// 26.2+/26.4.1 `BlockProperties.getFrictionInfluencedSpeed`.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn friction_influenced_speed(
         block_friction: f32,
@@ -118,32 +184,63 @@ impl BlockProperties {
         is_sprinting: bool,
         friction_modifier: f32,
     ) -> f32 {
-        if last_on_ground {
-            let bf = Self::modified_friction(block_friction, friction_modifier);
-            if bf <= 0.6_f32 {
-                speed as f32
-            } else {
-                (speed as f32) * (0.216_000_02_f32 / (bf * bf * bf))
+        Self::friction_influenced_speed_versioned(
+            block_friction,
+            speed,
+            last_on_ground,
+            in_vehicle,
+            is_flying,
+            fly_speed,
+            is_sprinting,
+            friction_modifier,
+            JavaMinecraftVersion::V_26_4_1,
+        )
+    }
+
+    /// Version-exact `BlockProperties.getMaterialFriction`.
+    #[must_use]
+    pub fn material_friction_versioned(
+        block: &'static Block,
+        client_version: JavaMinecraftVersion,
+    ) -> f32 {
+        match block.name {
+            "blue_ice" => {
+                if client_version < JavaMinecraftVersion::V_1_13 {
+                    0.98_f32
+                } else {
+                    0.989_f32
+                }
             }
-        } else if in_vehicle {
-            (speed as f32) * 0.1_f32
-        } else if is_flying {
-            fly_speed * 20.0_f32 * if is_sprinting { 0.1_f32 } else { 0.05_f32 }
-        } else if is_sprinting {
-            0.025_999_999_f32
-        } else {
-            0.02_f32
+            "ice" | "packed_ice" | "frosted_ice" | "brittle_ice" => 0.98_f32,
+            "packed_ice_bricks" | "chiseled_packed_ice" => {
+                if client_version < JavaMinecraftVersion::V_26_4 {
+                    0.98_f32
+                } else {
+                    block.slipperiness
+                }
+            }
+            "slime_block" => {
+                if client_version < JavaMinecraftVersion::V_1_8 {
+                    0.6_f32
+                } else {
+                    0.8_f32
+                }
+            }
+            "honey_block" => {
+                if client_version < JavaMinecraftVersion::V_1_15 {
+                    0.8_f32
+                } else {
+                    block.slipperiness
+                }
+            }
+            _ => block.slipperiness,
         }
     }
 
     /// `BlockProperties.getMaterialFriction` reading `pumpkin_data::Block::slipperiness`.
     #[must_use]
     pub fn material_friction(block: &'static Block) -> f32 {
-        match block.name {
-            "blue_ice" => 0.989_f32,
-            "ice" | "packed_ice" | "frosted_ice" | "brittle_ice" => 0.98_f32,
-            _ => block.slipperiness,
-        }
+        Self::material_friction_versioned(block, JavaMinecraftVersion::V_26_4_1)
     }
 
     #[must_use]
@@ -201,7 +298,7 @@ impl BlockProperties {
             let below = Self::get_on_pos(pos, supporting, world, 0.500_001_f32);
             world.get_block_pos(below).velocity_multiplier
         };
-        GrimMath::lerp_f32(movement_efficiency, factor, 1.0_f32)
+        GrimMath::lerp(f64::from(movement_efficiency), f64::from(factor), 1.0) as f32
     }
 
     #[must_use]
@@ -229,14 +326,31 @@ impl BlockProperties {
         client_version: JavaMinecraftVersion,
     ) -> f32 {
         match block.name {
-            "slime_block" => 1.0_f32,
+            "slime_block" => {
+                if client_version < JavaMinecraftVersion::V_1_8 {
+                    0.0_f32
+                } else {
+                    1.0_f32
+                }
+            }
+            "honey_block" => {
+                if client_version >= JavaMinecraftVersion::V_1_8
+                    && client_version <= JavaMinecraftVersion::V_1_14_4
+                {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                }
+            }
             "straw_bed" => {
                 if client_version >= JavaMinecraftVersion::V_26_3 {
                     0.0_f32
                 } else if client_version >= JavaMinecraftVersion::V_26_2 {
                     0.75_f32
-                } else {
+                } else if client_version >= JavaMinecraftVersion::V_1_12 {
                     0.66_f32
+                } else {
+                    0.0_f32
                 }
             }
             "shelf_mushroom" => {
@@ -249,8 +363,10 @@ impl BlockProperties {
             name if name.ends_with("_bed") => {
                 if client_version >= JavaMinecraftVersion::V_26_2 {
                     0.75_f32
-                } else {
+                } else if client_version >= JavaMinecraftVersion::V_1_12 {
                     0.66_f32
+                } else {
+                    0.0_f32
                 }
             }
             _ => {
@@ -330,12 +446,31 @@ impl BlockProperties {
     }
 
     #[must_use]
-    pub fn effective_gravity(vy: f64, base_gravity: f64, has_slow_falling: bool) -> f64 {
+    pub fn effective_gravity_versioned(
+        vy: f64,
+        base_gravity: f64,
+        has_slow_falling: bool,
+        client_version: JavaMinecraftVersion,
+    ) -> f64 {
         if vy <= 0.0 && has_slow_falling {
-            base_gravity.min(0.01)
+            if client_version < JavaMinecraftVersion::V_1_20_5 {
+                0.01
+            } else {
+                base_gravity.min(0.01)
+            }
         } else {
             base_gravity
         }
+    }
+
+    #[must_use]
+    pub fn effective_gravity(vy: f64, base_gravity: f64, has_slow_falling: bool) -> f64 {
+        Self::effective_gravity_versioned(
+            vy,
+            base_gravity,
+            has_slow_falling,
+            JavaMinecraftVersion::V_26_4_1,
+        )
     }
 }
 
@@ -359,6 +494,55 @@ pub fn fluid_falling_adjusted_movement(
     vel.with_y(new_y)
 }
 
+/// Version-exact `JumpPower.jumpFromGround` (`JumpPower.java:18-56`).
+#[allow(clippy::too_many_arguments)]
+pub fn jump_from_ground_versioned(
+    vel: &mut Vec3d,
+    jump_strength: f32,
+    on_honey: bool,
+    jump_boost_amp: Option<i32>,
+    is_sprinting: bool,
+    yaw: f32,
+    trig: &TrigHandler,
+    client_version: JavaMinecraftVersion,
+) {
+    let base_strength = if client_version < JavaMinecraftVersion::V_1_20_5 {
+        0.42_f32
+    } else {
+        jump_strength
+    };
+    let mut jump_power = base_strength * if on_honey { 0.5_f32 } else { 1.0_f32 };
+    if client_version < JavaMinecraftVersion::V_1_14 {
+        let mut jump_velocity = f64::from(jump_power);
+        if let Some(amp) = jump_boost_amp {
+            jump_velocity += f64::from((amp + 1) as f32 * 0.1_f32);
+        }
+        vel.y = jump_velocity;
+    } else {
+        if let Some(amp) = jump_boost_amp {
+            jump_power += 0.1_f32 * (amp + 1) as f32;
+        }
+        if client_version >= JavaMinecraftVersion::V_1_20_5 && jump_power <= 1.0E-5_f32 {
+            return;
+        }
+        vel.y = if client_version < JavaMinecraftVersion::V_1_21_2 {
+            f64::from(jump_power)
+        } else {
+            vel.y.max(f64::from(jump_power))
+        };
+    }
+    if is_sprinting {
+        let rad = GrimMath::radians(yaw);
+        if client_version >= JavaMinecraftVersion::V_1_20_5 {
+            vel.x -= f64::from(trig.sin(rad)) * 0.2;
+            vel.z += f64::from(trig.cos(rad)) * 0.2;
+        } else {
+            vel.x -= f64::from(trig.sin(rad) * 0.2_f32);
+            vel.z += f64::from(trig.cos(rad) * 0.2_f32);
+        }
+    }
+}
+
 /// `JumpPower.jumpFromGround` (26.4.1 / 1.21.2+).
 pub fn jump_from_ground(
     vel: &mut Vec3d,
@@ -369,22 +553,19 @@ pub fn jump_from_ground(
     yaw: f32,
     trig: &TrigHandler,
 ) {
-    let mut jump_power = jump_strength * if on_honey { 0.5_f32 } else { 1.0_f32 };
-    if let Some(amp) = jump_boost_amp {
-        jump_power += 0.1_f32 * (amp + 1) as f32;
-    }
-    if jump_power <= 1.0E-5_f32 {
-        return;
-    }
-    vel.y = vel.y.max(f64::from(jump_power));
-    if is_sprinting {
-        let rad = GrimMath::radians(yaw);
-        vel.x -= f64::from(trig.sin(rad)) * 0.2;
-        vel.z += f64::from(trig.cos(rad)) * 0.2;
-    }
+    jump_from_ground_versioned(
+        vel,
+        jump_strength,
+        on_honey,
+        jump_boost_amp,
+        is_sprinting,
+        yaw,
+        trig,
+        JavaMinecraftVersion::V_26_4_1,
+    );
 }
 
-/// `Riptide.getRiptideVelocity`.
+/// `Riptide.getRiptideVelocity` (exact `f32` intermediate math matching `Riptide.java:29-43`).
 #[must_use]
 pub fn riptide_velocity(
     riptide_level: i32,
@@ -399,50 +580,289 @@ pub fn riptide_velocity(
     let yaw_rad = GrimMath::radians(yaw);
     let pitch_rad = GrimMath::radians(pitch);
     let pc = trig.cos(pitch_rad);
-    let x = f64::from(-trig.sin(yaw_rad) * pc);
-    let y = f64::from(-trig.sin(pitch_rad));
-    let z = f64::from(trig.cos(yaw_rad) * pc);
-    let len = (x * x + y * y + z * z).sqrt() as f32;
+    let x = -trig.sin(yaw_rad) * pc;
+    let y = -trig.sin(pitch_rad);
+    let z = trig.cos(yaw_rad) * pc;
+    let len = f64::from(x * x + y * y + z * z).sqrt() as f32;
     if len == 0.0_f32 {
         return Vec3d::ZERO;
     }
-    let mult = (3.0_f32 * ((1.0_f32 + riptide_level as f32) / 4.0_f32) / len) as f64;
-    Vec3d::new(x * mult, if vertical_collision { 0.0 } else { y * mult }, z * mult)
+    let mult = 3.0_f32 * ((1.0_f32 + riptide_level as f32) / 4.0_f32) / len;
+    Vec3d::new(
+        f64::from(x * mult),
+        if vertical_collision { 0.0 } else { f64::from(y * mult) },
+        f64::from(z * mult),
+    )
 }
 
 /// `Collisions` engine backed directly by `pumpkin_data::BlockState::get_block_collision_shapes_at`.
 pub struct Collisions;
 
 impl Collisions {
+    #[must_use]
+    fn shape_exceeds_cube(name: &str) -> bool {
+        name.ends_with("_fence")
+            || name.ends_with("_fence_gate")
+            || name.ends_with("_wall")
+            || name == "piston_head"
+            || name == "moving_piston"
+            || name.ends_with("shulker_box")
+            || name == "lectern"
+            || name == "bamboo"
+            || name == "scaffolding"
+            || name == "sniffer_egg"
+    }
+
+    /// `Collisions.addWorldBorder`: returns `true` if `only_check_collide` hit a border wall.
+    pub fn add_world_border_boxes_versioned(
+        world: &CompensatedWorld,
+        wanted: Aabb,
+        last_x: f64,
+        last_z: f64,
+        client_version: JavaMinecraftVersion,
+        only_check_collide: bool,
+        out: &mut Vec<Aabb>,
+    ) -> bool {
+        if client_version < JavaMinecraftVersion::V_1_8 {
+            return false;
+        }
+        let b = &world.border;
+        let min_x = b.min_x().floor();
+        let max_x = b.max_x().ceil();
+        let min_z = b.min_z().floor();
+        let max_z = b.max_z().ceil();
+        if last_x > min_x
+            && last_x < max_x
+            && last_z > min_z
+            && last_z < max_z
+            && ((last_x - min_x).abs() < 16.0
+                || (max_x - last_x).abs() < 16.0
+                || (last_z - min_z).abs() < 16.0
+                || (max_z - last_z).abs() < 16.0)
+        {
+            let walls = [
+                Aabb::new(min_x - 10.0, f64::NEG_INFINITY, max_z, max_x + 10.0, f64::INFINITY, max_z),
+                Aabb::new(min_x - 10.0, f64::NEG_INFINITY, min_z, max_x + 10.0, f64::INFINITY, min_z),
+                Aabb::new(max_x, f64::NEG_INFINITY, min_z - 10.0, max_x, f64::INFINITY, max_z + 10.0),
+                Aabb::new(min_x, f64::NEG_INFINITY, min_z - 10.0, min_x, f64::INFINITY, max_z + 10.0),
+            ];
+            for wall in walls {
+                if only_check_collide {
+                    if wall.is_collided(wanted) {
+                        return true;
+                    }
+                } else {
+                    out.push(wall);
+                }
+            }
+        }
+        false
+    }
+
     pub fn add_world_border_boxes(
         world: &CompensatedWorld,
         last_x: f64,
         last_z: f64,
         out: &mut Vec<Aabb>,
     ) {
-        let b = &world.border;
-        let min_x = b.min_x();
-        let max_x = b.max_x();
-        let min_z = b.min_z();
-        let max_z = b.max_z();
-        if last_x > min_x.floor()
-            && last_x < max_x.ceil()
-            && last_z > min_z.floor()
-            && last_z < max_z.ceil()
-            && ((last_x - min_x).abs() < 16.0
-                || (max_x - last_x).abs() < 16.0
-                || (last_z - min_z).abs() < 16.0
-                || (max_z - last_z).abs() < 16.0)
-        {
-            out.push(Aabb::new(min_x - 10.0, -1.0E9, min_z - 10.0, min_x, 1.0E9, max_z + 10.0));
-            out.push(Aabb::new(max_x, -1.0E9, min_z - 10.0, max_x + 10.0, 1.0E9, max_z + 10.0));
-            out.push(Aabb::new(min_x - 10.0, -1.0E9, min_z - 10.0, max_x + 10.0, 1.0E9, min_z));
-            out.push(Aabb::new(min_x - 10.0, -1.0E9, max_z, max_x + 10.0, 1.0E9, max_z + 10.0));
+        let _ = Self::add_world_border_boxes_versioned(
+            world,
+            Aabb::ZERO,
+            last_x,
+            last_z,
+            JavaMinecraftVersion::V_26_4_1,
+            false,
+            out,
+        );
+    }
+
+    /// Collect collision boxes for a SINGLE block `(x, y, z)` without scanning any neighbors.
+    /// Returns `true` immediately when `only_check_collide && box.is_collided(wanted)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_single_block_collision_boxes(
+        world: &CompensatedWorld,
+        x: i32,
+        y: i32,
+        z: i32,
+        wanted: Aabb,
+        last_y: f64,
+        is_sneaking: bool,
+        wearing_leather_boots: bool,
+        fall_distance: f64,
+        in_vehicle: bool,
+        client_version: JavaMinecraftVersion,
+        only_check_collide: bool,
+        out: &mut Vec<Aabb>,
+    ) -> bool {
+        let st = world.get_block_state(x, y, z);
+        if st.is_air() {
+            return false;
         }
+        let block = st.id.to_block();
+        let pos = BlockPos::new(x, y, z);
+        if block.name == "powder_snow" {
+            // GrimAC `CollisionData.java:1006-1024`: `fallDistance > 2.5` is checked FIRST!
+            if client_version <= JavaMinecraftVersion::V_1_16_4 {
+                let b = Aabb::unit_at(x, y, z);
+                return if only_check_collide {
+                    b.is_collided(wanted)
+                } else {
+                    out.push(b);
+                    false
+                };
+            }
+            let b_opt = if fall_distance > 2.5 {
+                if client_version == JavaMinecraftVersion::V_1_21_4 {
+                    Some(Aabb::unit_at(x, y, z))
+                } else {
+                    Some(Aabb::new(
+                        f64::from(x),
+                        f64::from(y),
+                        f64::from(z),
+                        f64::from(x + 1),
+                        f64::from(y) + 0.9,
+                        f64::from(z + 1),
+                    ))
+                }
+            } else if last_y > f64::from(y) + 1.0 - 1.0E-5
+                && wearing_leather_boots
+                && !is_sneaking
+                && !in_vehicle
+            {
+                Some(Aabb::unit_at(x, y, z))
+            } else {
+                None
+            };
+            if let Some(b) = b_opt {
+                if only_check_collide {
+                    return b.is_collided(wanted);
+                }
+                out.push(b);
+            }
+            return false;
+        }
+        if block.name == "scaffolding" {
+            let is_bottom = matches!(
+                block.get_property(state_id_of(st), PropertyKey::Bottom),
+                Some(Property::Bottom(true))
+            );
+            let distance = match block.get_property(state_id_of(st), PropertyKey::Distance) {
+                Some(Property::Distance(d)) => d,
+                _ => 0,
+            };
+            let xf = f64::from(x);
+            let yf = f64::from(y);
+            let zf = f64::from(z);
+            if !is_sneaking && last_y > yf + 1.0 - 1.0E-5 {
+                let parts = [
+                    Aabb::new(xf, yf + 14.0 / 16.0, zf, xf + 1.0, yf + 1.0, zf + 1.0),
+                    Aabb::new(xf, yf, zf, xf + 2.0 / 16.0, yf + 1.0, zf + 2.0 / 16.0),
+                    Aabb::new(xf + 14.0 / 16.0, yf, zf, xf + 1.0, yf + 1.0, zf + 2.0 / 16.0),
+                    Aabb::new(xf, yf, zf + 14.0 / 16.0, xf + 2.0 / 16.0, yf + 1.0, zf + 1.0),
+                    Aabb::new(xf + 14.0 / 16.0, yf, zf + 14.0 / 16.0, xf + 1.0, yf + 1.0, zf + 1.0),
+                ];
+                for part in parts {
+                    if only_check_collide {
+                        if part.is_collided(wanted) {
+                            return true;
+                        }
+                    } else {
+                        out.push(part);
+                    }
+                }
+            } else if distance != 0 && is_bottom && last_y > yf - 1.0E-5 {
+                let bottom = Aabb::new(xf, yf, zf, xf + 1.0, yf + 2.0 / 16.0, zf + 1.0);
+                if only_check_collide {
+                    if bottom.is_collided(wanted) {
+                        return true;
+                    }
+                } else {
+                    out.push(bottom);
+                }
+            }
+            return false;
+        }
+        if block.name == "icicle" && client_version < JavaMinecraftVersion::V_26_4 {
+            let (off_x, off_z) = match (
+                Block::POINTED_DRIPSTONE.default_state.get_block_collision_shapes().next(),
+                Block::POINTED_DRIPSTONE
+                    .default_state
+                    .get_block_collision_shapes_at(&pos)
+                    .next(),
+            ) {
+                (Some(base), Some(shifted)) => (
+                    shifted.min.x - base.min.x - 0.125,
+                    shifted.min.z - base.min.z - 0.125,
+                ),
+                _ => (0.0, 0.0),
+            };
+            for shape in st.get_block_collision_shapes() {
+                let b = Aabb::from_pumpkin(shape).offset(
+                    f64::from(x) + off_x,
+                    f64::from(y),
+                    f64::from(z) + off_z,
+                );
+                if only_check_collide {
+                    if b.is_collided(wanted) {
+                        return true;
+                    }
+                } else {
+                    out.push(b);
+                }
+            }
+            return false;
+        }
+        if block.name == "straw_bed" && client_version < JavaMinecraftVersion::V_26_3 {
+            let b = Aabb::new(
+                f64::from(x),
+                f64::from(y),
+                f64::from(z),
+                f64::from(x + 1),
+                f64::from(y) + 9.0 / 16.0,
+                f64::from(z + 1),
+            );
+            if only_check_collide {
+                return b.is_collided(wanted);
+            }
+            out.push(b);
+            return false;
+        }
+        if block.name == "chorus_plant" {
+            for b in chorus_plant_boxes(world, x, y, z) {
+                if only_check_collide {
+                    if b.is_collided(wanted) {
+                        return true;
+                    }
+                } else {
+                    out.push(b);
+                }
+            }
+            return false;
+        }
+        if block.name.ends_with("_fence_gate")
+            && matches!(
+                block.get_property(state_id_of(st), PropertyKey::Open),
+                Some(Property::Open(true))
+            )
+        {
+            return false;
+        }
+
+        for shape in st.get_block_collision_shapes_at(&pos) {
+            let b = Aabb::from_pumpkin(shape).offset(f64::from(x), f64::from(y), f64::from(z));
+            if only_check_collide {
+                if b.is_collided(wanted) {
+                    return true;
+                }
+            } else {
+                out.push(b);
+            }
+        }
+        false
     }
 
     /// Collect collision boxes intersecting `wanted`, honoring dynamic scaffolding, powder snow,
-    /// chorus plant, open fence gates, and version-specific bed shapes (`CollisionData.java`).
+    /// chorus plant, open fence gates, version-specific bed shapes, and Tuinity `edgeCount` filtering (`Collisions.java:323-336`).
     #[allow(clippy::too_many_arguments)]
     pub fn get_collision_boxes_versioned(
         world: &CompensatedWorld,
@@ -458,206 +878,65 @@ impl Collisions {
         only_check_collide: bool,
         out: &mut Vec<Aabb>,
     ) -> bool {
-        if !only_check_collide {
-            Self::add_world_border_boxes(world, last_x, last_z, out);
+        if Self::add_world_border_boxes_versioned(
+            world,
+            wanted,
+            last_x,
+            last_z,
+            client_version,
+            only_check_collide,
+            out,
+        ) {
+            return true;
         }
         let min_x = GrimMath::floor(wanted.min_x - COLLISION_EPSILON) - 1;
         let max_x = GrimMath::floor(wanted.max_x + COLLISION_EPSILON) + 1;
-        let min_y = (GrimMath::floor(wanted.min_y - COLLISION_EPSILON) - 1).max(world.min_height);
-        let max_y = (GrimMath::floor(wanted.max_y + COLLISION_EPSILON) + 1).min(world.max_height - 1);
+        let raw_min_y = GrimMath::floor(wanted.min_y - COLLISION_EPSILON) - 1;
+        let raw_max_y = GrimMath::floor(wanted.max_y + COLLISION_EPSILON) + 1;
+        let min_y = raw_min_y.max(world.min_height);
+        let max_y = raw_max_y.min(world.max_height - 1);
         let min_z = GrimMath::floor(wanted.min_z - COLLISION_EPSILON) - 1;
         let max_z = GrimMath::floor(wanted.max_z + COLLISION_EPSILON) + 1;
 
         for x in min_x..=max_x {
+            let ex = i32::from(x == min_x || x == max_x);
             for z in min_z..=max_z {
                 if !world.is_chunk_loaded(x >> 4, z >> 4) {
                     continue;
                 }
-                let mut y = min_y;
-                while y <= max_y {
+                let ez = i32::from(z == min_z || z == max_z);
+                for y in min_y..=max_y {
+                    let edge_count = ex + ez + i32::from(y == raw_min_y || y == raw_max_y);
+                    if edge_count == 3 {
+                        continue;
+                    }
                     let st = world.get_block_state(x, y, z);
                     if st.is_air() {
-                        y += 1;
                         continue;
                     }
-                    let block = st.id.to_block();
-                    let pos = BlockPos::new(x, y, z);
-                    if block.name == "powder_snow" {
-                        // GrimAC `CollisionData.java:1012-1020`: uses `1.0E-5` epsilon,
-                        // and `1.21.4` uses a full block when `fall_distance > 2.5`.
-                        let top_solid = last_y > f64::from(y) + 1.0 - 1.0E-5
-                            && wearing_leather_boots
-                            && !is_sneaking
-                            && !in_vehicle;
-                        if fall_distance > 2.5 || top_solid {
-                            let b = if fall_distance > 2.5 && !top_solid {
-                                if client_version <= JavaMinecraftVersion::V_1_21_4 {
-                                    Aabb::unit_at(x, y, z)
-                                } else {
-                                    Aabb::new(
-                                        f64::from(x),
-                                        f64::from(y),
-                                        f64::from(z),
-                                        f64::from(x + 1),
-                                        f64::from(y) + 0.9,
-                                        f64::from(z + 1),
-                                    )
-                                }
-                            } else {
-                                Aabb::unit_at(x, y, z)
-                            };
-                            if only_check_collide {
-                                if b.is_collided(wanted) {
-                                    return true;
-                                }
-                            } else {
-                                out.push(b);
-                            }
-                        }
-                        y += 1;
-                        continue;
-                    }
-                    if block.name == "scaffolding" {
-                        // GrimAC `CollisionData.java:322-339`:
-                        // - Standing on top (`!is_sneaking && last_y > y + 1 - 1e-5`): top 2px slab + 4 corner posts
-                        // - Bottom slab (`distance != 0 && is_bottom && last_y > y - 1e-5`): solid EVEN WHEN SNEAKING!
-                        let is_bottom = matches!(
-                            block.get_property(state_id_of(st), PropertyKey::Bottom),
-                            Some(Property::Bottom(true))
-                        );
-                        let distance = match block.get_property(state_id_of(st), PropertyKey::Distance) {
-                            Some(Property::Distance(d)) => d,
-                            _ => 0,
-                        };
-                        let xf = f64::from(x);
-                        let yf = f64::from(y);
-                        let zf = f64::from(z);
-                        if !is_sneaking && last_y > yf + 1.0 - 1.0E-5 {
-                            let parts = [
-                                Aabb::new(xf, yf + 14.0 / 16.0, zf, xf + 1.0, yf + 1.0, zf + 1.0),
-                                Aabb::new(xf, yf, zf, xf + 2.0 / 16.0, yf + 1.0, zf + 2.0 / 16.0),
-                                Aabb::new(xf + 14.0 / 16.0, yf, zf, xf + 1.0, yf + 1.0, zf + 2.0 / 16.0),
-                                Aabb::new(xf, yf, zf + 14.0 / 16.0, xf + 2.0 / 16.0, yf + 1.0, zf + 1.0),
-                                Aabb::new(xf + 14.0 / 16.0, yf, zf + 14.0 / 16.0, xf + 1.0, yf + 1.0, zf + 1.0),
-                            ];
-                            for part in parts {
-                                if only_check_collide {
-                                    if part.is_collided(wanted) {
-                                        return true;
-                                    }
-                                } else {
-                                    out.push(part);
-                                }
-                            }
-                        } else if distance != 0 && is_bottom && last_y > yf - 1.0E-5 {
-                            let bottom = Aabb::new(xf, yf, zf, xf + 1.0, yf + 2.0 / 16.0, zf + 1.0);
-                            if only_check_collide {
-                                if bottom.is_collided(wanted) {
-                                    return true;
-                                }
-                            } else {
-                                out.push(bottom);
-                            }
-                        }
-                        y += 1;
-                        continue;
-                    }
-                    if block.name == "icicle" && client_version < JavaMinecraftVersion::V_26_4 {
-                        // GrimAC `CollisionData.java:991-993`: pre-26.4 clients receive `icicle` as
-                        // `pointed_dripstone` with its `±0.125` XZ coordinate offset.
-                        let (off_x, off_z) = match (
-                            Block::POINTED_DRIPSTONE.default_state.get_block_collision_shapes().next(),
-                            Block::POINTED_DRIPSTONE
-                                .default_state
-                                .get_block_collision_shapes_at(&pos)
-                                .next(),
-                        ) {
-                            (Some(base), Some(shifted)) => (
-                                shifted.min.x - base.min.x - 0.125,
-                                shifted.min.z - base.min.z - 0.125,
-                            ),
-                            _ => (0.0, 0.0),
-                        };
-                        for shape in st.get_block_collision_shapes() {
-                            let b = Aabb::from_pumpkin(shape).offset(
-                                f64::from(x) + off_x,
-                                f64::from(y),
-                                f64::from(z) + off_z,
-                            );
-                            if only_check_collide {
-                                if b.is_collided(wanted) {
-                                    return true;
-                                }
-                            } else {
-                                out.push(b);
-                            }
-                        }
-                        y += 1;
-                        continue;
-                    }
-                    if block.name == "straw_bed" && client_version < JavaMinecraftVersion::V_26_3 {
-                        // ViaBackwards maps `straw_bed` to a standard bed (`0..9/16`) on `< 26.3`.
-                        let b = Aabb::new(
-                            f64::from(x),
-                            f64::from(y),
-                            f64::from(z),
-                            f64::from(x + 1),
-                            f64::from(y) + 9.0 / 16.0,
-                            f64::from(z + 1),
-                        );
-                        if only_check_collide {
-                            if b.is_collided(wanted) {
-                                return true;
-                            }
-                        } else {
-                            out.push(b);
-                        }
-                        y += 1;
-                        continue;
-                    }
-                    if block.name == "chorus_plant" {
-                        let mut hit = false;
-                        for b in chorus_plant_boxes(world, x, y, z) {
-                            if only_check_collide {
-                                if b.is_collided(wanted) {
-                                    hit = true;
-                                    break;
-                                }
-                            } else {
-                                out.push(b);
-                            }
-                        }
-                        if hit {
-                            return true;
-                        }
-                        y += 1;
-                        continue;
-                    }
-                    if block.name.ends_with("_fence_gate")
-                        && matches!(
-                            block.get_property(state_id_of(st), PropertyKey::Open),
-                            Some(Property::Open(true))
-                        )
+                    let bname = st.id.to_block().name;
+                    if (edge_count == 1 && !Self::shape_exceeds_cube(bname))
+                        || (edge_count == 2 && bname != "piston_head")
                     {
-                        y += 1;
                         continue;
                     }
-
-                    for shape in st.get_block_collision_shapes_at(&pos) {
-                        let b = Aabb::from_pumpkin(shape).offset(
-                            f64::from(x),
-                            f64::from(y),
-                            f64::from(z),
-                        );
-                        if only_check_collide {
-                            if b.is_collided(wanted) {
-                                return true;
-                            }
-                        } else {
-                            out.push(b);
-                        }
+                    if Self::get_single_block_collision_boxes(
+                        world,
+                        x,
+                        y,
+                        z,
+                        wanted,
+                        last_y,
+                        is_sneaking,
+                        wearing_leather_boots,
+                        fall_distance,
+                        in_vehicle,
+                        client_version,
+                        only_check_collide,
+                        out,
+                    ) {
+                        return true;
                     }
-                    y += 1;
                 }
             }
         }
@@ -1111,13 +1390,14 @@ impl Collisions {
     }
 
     /// Mirrors `Collisions.suffocatesAt` for `PlayerBaseTick.moveTowardsClosestSpaceModern`.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn suffocates_at(
         world: &CompensatedWorld,
         player_bb: Aabb,
-        last_x: f64,
+        _last_x: f64,
         last_y: f64,
-        last_z: f64,
+        _last_z: f64,
         is_sneaking: bool,
         wearing_leather_boots: bool,
         fall_distance: f64,
@@ -1130,18 +1410,22 @@ impl Collisions {
         let max_z = GrimMath::ceil(player_bb.max_z);
         let min_x = GrimMath::floor(player_bb.min_x);
         let max_x = GrimMath::ceil(player_bb.max_x);
+        let mut boxes = Vec::new();
         for y in min_y..max_y {
             for z in min_z..max_z {
                 for x in min_x..max_x {
                     if Self::does_block_suffocate(world, x, y, z) {
-                        let single = Aabb::unit_at(x, y, z);
-                        let mut boxes = Vec::new();
-                        let _ = Self::get_collision_boxes_versioned(
+                        if client_version < JavaMinecraftVersion::V_1_16 {
+                            return true;
+                        }
+                        boxes.clear();
+                        let _ = Self::get_single_block_collision_boxes(
                             world,
-                            single.expand_uniform(-COLLISION_EPSILON),
-                            last_x,
+                            x,
+                            y,
+                            z,
+                            player_bb,
                             last_y,
-                            last_z,
                             is_sneaking,
                             wearing_leather_boots,
                             fall_distance,
@@ -1557,16 +1841,19 @@ impl Collisions {
                         }
                         let pos = BlockPos::new(x, y, z);
                         let block = st.id.to_block();
-                        let hit = if matches!(block.name, "powder_snow" | "scaffolding" | "chorus_plant" | "straw_bed")
-                            || block.name.ends_with("_fence_gate")
+                        let hit = if matches!(
+                            block.name,
+                            "powder_snow" | "scaffolding" | "chorus_plant" | "straw_bed" | "icicle"
+                        ) || block.name.ends_with("_fence_gate")
                         {
                             single_boxes.clear();
-                            let _ = Self::get_collision_boxes_versioned(
+                            let _ = Self::get_single_block_collision_boxes(
                                 world,
-                                Aabb::unit_at(x, y, z).expand_uniform(-COLLISION_EPSILON),
-                                last_pos.x,
+                                x,
+                                y,
+                                z,
+                                search_box,
                                 last_pos.y,
-                                last_pos.z,
                                 is_sneaking,
                                 wearing_leather_boots,
                                 fall_distance,
@@ -1668,24 +1955,90 @@ impl Collisions {
         }
     }
 
-    /// `BlockCollisions.getFurthestCorner`.
+    /// Exact `BlockCollisions.getFurthestCorner` (`BlockCollisions.java:19-30`).
     #[must_use]
-    fn furthest_corner(dir: Vec3d) -> (i32, i32, i32) {
-        (
-            if dir.x < 0.0 { -1 } else { 1 },
-            if dir.y < 0.0 { -1 } else { 1 },
-            if dir.z < 0.0 { -1 } else { 1 },
-        )
+    pub fn furthest_corner(dir: Vec3d) -> (i32, i32, i32) {
+        let x_dot = dir.x.abs();
+        let y_dot = dir.y.abs();
+        let z_dot = dir.z.abs();
+        let x_sign = if dir.x >= 0.0 { 1 } else { -1 };
+        let y_sign = if dir.y >= 0.0 { 1 } else { -1 };
+        let z_sign = if dir.z >= 0.0 { 1 } else { -1 };
+        if x_dot <= y_dot && x_dot <= z_dot {
+            (-x_sign, -z_sign, y_sign)
+        } else if y_dot <= z_dot {
+            (z_sign, -y_sign, -x_sign)
+        } else {
+            (-y_sign, x_sign, -z_sign)
+        }
     }
 
-    /// `BlockCollisions.clip` (slab ray-AABB clip matching `BlockEffectsResolverV1_21_10.java`).
+    /// Exact `BlockCollisions.clip` (`BlockCollisions.java:33-108`).
     #[must_use]
-    fn clip_unit_box(bx: i32, by: i32, bz: i32, start: Vec3d, end: Vec3d) -> Option<Vec3d> {
-        let box_ = Aabb::unit_at(bx, by, bz);
-        if ReachUtils::is_vec_inside(box_, start) {
-            return Some(start);
+    pub fn clip_unit_box(bx: i32, by: i32, bz: i32, start: Vec3d, end: Vec3d) -> Option<Vec3d> {
+        let min_x = f64::from(bx);
+        let min_y = f64::from(by);
+        let min_z = f64::from(bz);
+        let max_x = min_x + 1.0;
+        let max_y = min_y + 1.0;
+        let max_z = min_z + 1.0;
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let dz = end.z - start.z;
+        let mut min_dist = 1.0_f64;
+        let mut hit = false;
+
+        let mut clip_point = |d_side: f64,
+                              d_a: f64,
+                              d_b: f64,
+                              plane: f64,
+                              min_a: f64,
+                              max_a: f64,
+                              min_b: f64,
+                              max_b: f64,
+                              s_side: f64,
+                              s_a: f64,
+                              s_b: f64| {
+            let side_dist = (plane - s_side) / d_side;
+            let other_a = s_a + side_dist * d_a;
+            let other_b = s_b + side_dist * d_b;
+            if side_dist > 0.0
+                && side_dist < min_dist
+                && min_a - COLLISION_EPSILON < other_a
+                && other_a < max_a + COLLISION_EPSILON
+                && min_b - COLLISION_EPSILON < other_b
+                && other_b < max_b + COLLISION_EPSILON
+            {
+                min_dist = side_dist;
+                hit = true;
+            }
+        };
+
+        if dx > COLLISION_EPSILON {
+            clip_point(dx, dy, dz, min_x, min_y, max_y, min_z, max_z, start.x, start.y, start.z);
+        } else if dx < -COLLISION_EPSILON {
+            clip_point(dx, dy, dz, max_x, min_y, max_y, min_z, max_z, start.x, start.y, start.z);
         }
-        ReachUtils::calculate_intercept(box_, start, end).map(|(hit, _)| hit)
+        if dy > COLLISION_EPSILON {
+            clip_point(dy, dz, dx, min_y, min_z, max_z, min_x, max_x, start.y, start.z, start.x);
+        } else if dy < -COLLISION_EPSILON {
+            clip_point(dy, dz, dx, max_y, min_z, max_z, min_x, max_x, start.y, start.z, start.x);
+        }
+        if dz > COLLISION_EPSILON {
+            clip_point(dz, dx, dy, min_z, min_x, max_x, min_y, max_y, start.z, start.x, start.y);
+        } else if dz < -COLLISION_EPSILON {
+            clip_point(dz, dx, dy, max_z, min_x, max_x, min_y, max_y, start.z, start.x, start.y);
+        }
+
+        if hit {
+            Some(Vec3d::new(
+                start.x + min_dist * dx,
+                start.y + min_dist * dy,
+                start.z + min_dist * dz,
+            ))
+        } else {
+            None
+        }
     }
 
     /// `BlockEffectsResolverV1_21_10.collidedAlongVector`.
@@ -1774,9 +2127,6 @@ impl Collisions {
                     }
                 }
             }
-            if iter_count > 64 {
-                break;
-            }
         }
         iter_count
     }
@@ -1858,7 +2208,7 @@ impl Collisions {
             if visited.insert(key) {
                 let magic = pre_1_21_10
                     || far_enough
-                    || bb.is_intersected(Aabb::unit_at(bp.0.x, bp.0.y, bp.0.z));
+                    || bb.intersects_strict(Aabb::unit_at(bp.0.x, bp.0.y, bp.0.z));
                 Self::on_inside_block(
                     world,
                     bp,
@@ -2147,6 +2497,152 @@ impl Collisions {
 pub struct BlockBreakSpeed;
 
 impl BlockBreakSpeed {
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn get_block_damage_versioned(
+        block: &'static Block,
+        is_creative: bool,
+        held_item_name: &str,
+        mining_efficiency_attr: f64,
+        block_break_speed_attr: f64,
+        submerged_mining_speed_attr: f64,
+        haste_or_conduit_amp: Option<i32>,
+        mining_fatigue_amp: Option<i32>,
+        eye_in_water: bool,
+        on_ground: bool,
+        client_version: JavaMinecraftVersion,
+    ) -> f32 {
+        if is_creative {
+            return if matches!(
+                held_item_name,
+                "wooden_sword"
+                    | "stone_sword"
+                    | "iron_sword"
+                    | "golden_sword"
+                    | "diamond_sword"
+                    | "netherite_sword"
+                    | "trident"
+            ) || (held_item_name == "debug_stick" && client_version >= JavaMinecraftVersion::V_1_13)
+                || (held_item_name == "mace" && client_version >= JavaMinecraftVersion::V_1_20_5)
+            {
+                0.0_f32
+            } else {
+                1.0_f32
+            };
+        }
+        let hardness = block.hardness;
+        if hardness < 0.0_f32 {
+            return 0.0_f32;
+        }
+
+        let tier_info = |name: &str| -> Option<(u8, f32)> {
+            if name.starts_with("wooden_") {
+                Some((0, 2.0_f32))
+            } else if name.starts_with("stone_") {
+                Some((1, 4.0_f32))
+            } else if name.starts_with("copper_") {
+                Some((1, 5.0_f32))
+            } else if name.starts_with("iron_") {
+                Some((2, 6.0_f32))
+            } else if name.starts_with("diamond_") {
+                Some((3, 8.0_f32))
+            } else if name.starts_with("netherite_") {
+                Some((4, 9.0_f32))
+            } else if name.starts_with("golden_") {
+                Some((0, 12.0_f32))
+            } else {
+                None
+            }
+        };
+
+        let mut speed = 1.0_f32;
+        let mut can_harvest = !block.default_state.tool_required();
+
+        let (tool_matches_mineable, tool_tier, tool_speed) = if held_item_name.ends_with("_pickaxe") {
+            let (tier, spd) = tier_info(held_item_name).unwrap_or((0, 1.0_f32));
+            (block.has_tag(&BlockTag::MINECRAFT_MINEABLE_PICKAXE), tier, spd)
+        } else if held_item_name.ends_with("_axe") {
+            let (tier, spd) = tier_info(held_item_name).unwrap_or((0, 1.0_f32));
+            (block.has_tag(&BlockTag::MINECRAFT_MINEABLE_AXE), tier, spd)
+        } else if held_item_name.ends_with("_shovel") {
+            let (tier, spd) = tier_info(held_item_name).unwrap_or((0, 1.0_f32));
+            (block.has_tag(&BlockTag::MINECRAFT_MINEABLE_SHOVEL), tier, spd)
+        } else if held_item_name.ends_with("_hoe") {
+            let (tier, spd) = tier_info(held_item_name).unwrap_or((0, 1.0_f32));
+            (block.has_tag(&BlockTag::MINECRAFT_MINEABLE_HOE), tier, spd)
+        } else {
+            (false, 0, 1.0_f32)
+        };
+
+        if tool_matches_mineable {
+            speed = tool_speed;
+            let tier_ok = if block.has_tag(&BlockTag::MINECRAFT_NEEDS_DIAMOND_TOOL) {
+                tool_tier >= 3
+            } else if block.has_tag(&BlockTag::MINECRAFT_NEEDS_IRON_TOOL) {
+                tool_tier >= 2
+            } else if block.has_tag(&BlockTag::MINECRAFT_NEEDS_STONE_TOOL) {
+                tool_tier >= 1
+            } else {
+                true
+            };
+            if tier_ok {
+                can_harvest = true;
+            }
+        } else if held_item_name == "shears" {
+            if block.name == "cobweb" || block.has_tag(&BlockTag::MINECRAFT_LEAVES) {
+                speed = 15.0_f32;
+                can_harvest = true;
+            } else if block.has_tag(&BlockTag::MINECRAFT_WOOL) {
+                speed = 5.0_f32;
+            } else if block.name == "vine" || block.name == "glow_lichen" {
+                speed = 2.0_f32;
+            } else if block.name == "redstone_wire" || block.name == "tripwire" {
+                can_harvest = true;
+            }
+        } else if held_item_name.ends_with("_sword") {
+            if block.name == "cobweb" {
+                speed = 15.0_f32;
+                can_harvest = true;
+            } else if block.has_tag(&BlockTag::MINECRAFT_SWORD_EFFICIENT) {
+                speed = 1.5_f32;
+            }
+        }
+
+        if speed > 1.0_f32 {
+            speed += mining_efficiency_attr as f32;
+        }
+        if let Some(level) = haste_or_conduit_amp {
+            speed *= 1.0_f32 + (level + 1) as f32 * 0.2_f32;
+        }
+        if let Some(level) = mining_fatigue_amp {
+            if client_version < JavaMinecraftVersion::V_26_3 {
+                speed *= match level {
+                    0 => 0.3_f32,
+                    1 => 0.09_f32,
+                    2 => 0.0027_f32,
+                    _ => 0.00081_f32,
+                };
+            } else {
+                speed *= 0.3_f64.powi(level + 1) as f32;
+            }
+        }
+        speed *= block_break_speed_attr as f32;
+        if eye_in_water {
+            speed *= submerged_mining_speed_attr as f32;
+        }
+        if !on_ground {
+            speed /= 5.0_f32;
+        }
+        if speed <= 0.0_f32 {
+            return 0.0_f32;
+        }
+        if hardness == 0.0_f32 {
+            return 1.0_f32;
+        }
+        (speed / hardness) / if can_harvest { 30.0_f32 } else { 100.0_f32 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn get_block_damage(
         block: &'static Block,
@@ -2160,84 +2656,18 @@ impl BlockBreakSpeed {
         eye_in_water: bool,
         on_ground: bool,
     ) -> f32 {
-        if is_creative {
-            return if matches!(
-                held_item_name,
-                "wooden_sword"
-                    | "stone_sword"
-                    | "iron_sword"
-                    | "golden_sword"
-                    | "diamond_sword"
-                    | "netherite_sword"
-                    | "trident"
-                    | "debug_stick"
-                    | "mace"
-            ) {
-                0.0_f32
-            } else {
-                1.0_f32
-            };
-        }
-        let hardness = block.hardness;
-        if hardness < 0.0_f32 {
-            return 0.0_f32;
-        }
-        if hardness == 0.0_f32 {
-            return 1.0_f32;
-        }
-
-        let mut speed = 1.0_f32;
-        let mut can_harvest = !block.default_state.tool_required();
-
-        if held_item_name.ends_with("_pickaxe") || held_item_name.ends_with("_axe") || held_item_name.ends_with("_shovel") || held_item_name.ends_with("_hoe") {
-            let tier_speed = if held_item_name.starts_with("wooden_") {
-                2.0_f32
-            } else if held_item_name.starts_with("stone_") {
-                4.0_f32
-            } else if held_item_name.starts_with("iron_") {
-                6.0_f32
-            } else if held_item_name.starts_with("diamond_") {
-                8.0_f32
-            } else if held_item_name.starts_with("golden_") {
-                12.0_f32
-            } else if held_item_name.starts_with("netherite_") {
-                9.0_f32
-            } else {
-                1.0_f32
-            };
-            speed = tier_speed;
-            can_harvest = true;
-        } else if held_item_name == "shears" {
-            if block.name == "cobweb" || block.name.ends_with("_leaves") {
-                speed = 15.0_f32;
-                can_harvest = block.name == "cobweb";
-            } else if block.name.ends_with("_wool") {
-                speed = 5.0_f32;
-            }
-        } else if held_item_name.ends_with("_sword") && block.name == "cobweb" {
-            speed = 15.0_f32;
-            can_harvest = true;
-        }
-
-        if speed > 1.0_f32 {
-            speed += mining_efficiency_attr as f32;
-        }
-        if let Some(level) = haste_or_conduit_amp {
-            speed *= 1.0_f32 + (level + 1) as f32 * 0.2_f32;
-        }
-        if let Some(level) = mining_fatigue_amp {
-            speed *= 0.3_f32.powi(level + 1);
-        }
-        speed *= block_break_speed_attr as f32;
-        if eye_in_water {
-            speed *= submerged_mining_speed_attr as f32;
-        }
-        if !on_ground {
-            speed /= 5.0_f32;
-        }
-        if speed <= 0.0_f32 {
-            return 0.0_f32;
-        }
-        (speed / hardness) / if can_harvest { 30.0_f32 } else { 100.0_f32 }
+        Self::get_block_damage_versioned(
+            block,
+            is_creative,
+            held_item_name,
+            mining_efficiency_attr,
+            block_break_speed_attr,
+            submerged_mining_speed_attr,
+            haste_or_conduit_amp,
+            mining_fatigue_amp,
+            eye_in_water,
+            on_ground,
+            JavaMinecraftVersion::V_26_4_1,
+        )
     }
 }

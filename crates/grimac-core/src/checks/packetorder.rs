@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+use pumpkin_util::version::JavaMinecraftVersion;
+
 use crate::config::GrimConfig;
 use crate::data::DiggingAction;
 use crate::punishment::PunishmentManager;
@@ -53,6 +55,7 @@ impl PacketOrderProcessor {
 #[derive(Debug)]
 struct PendingKeepAlive {
     id: i64,
+    sent_after_tx: i32,
     late: bool,
 }
 
@@ -201,8 +204,22 @@ impl PacketOrderChecks {
         self.processor.reset();
     }
 
-    pub fn on_post_check(&mut self, packet_name: &str, is_async: bool, is_vehicle_move: bool, in_vehicle: bool, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool) {
-        if self.o_flying && !is_async && !is_vehicle_move && !(in_vehicle && packet_name == "player_command") {
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_post_check(
+        &mut self,
+        packet_name: &str,
+        entity_action_name: Option<&str>,
+        is_async: bool,
+        is_vehicle_move: bool,
+        in_vehicle: bool,
+        flags: &mut Vec<FlagEvent>,
+        disable: bool,
+        exp: bool,
+    ) {
+        let exempt_vehicle_sprint = in_vehicle
+            && packet_name == "player_command"
+            && matches!(entity_action_name, Some("start_sprinting" | "stop_sprinting"));
+        if self.o_flying && !is_async && !is_vehicle_move && !exempt_vehicle_sprint {
             let _ = self.o.flag(flags, format!("type={packet_name}"), disable, exp, false, true);
         }
         if self.post_sent_flying && matches!(
@@ -214,21 +231,36 @@ impl PacketOrderChecks {
         }
     }
 
-    pub fn on_transaction_received(&mut self, valid: bool, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool) {
+    pub fn on_transaction_received(
+        &mut self,
+        valid: bool,
+        tx_received: i32,
+        flags: &mut Vec<FlagEvent>,
+        disable: bool,
+        exp: bool,
+    ) {
         if valid {
             if self.post_sent_flying && let Some(first) = self.post_queue.pop_front() {
                 let _ = self.post.flag(flags, first, disable, exp, false, true);
             }
             self.post_queue.clear();
             self.post_sent_flying = false;
-        }
-        for ka in &mut self.p_pending {
-            ka.late = true;
+            // Verbatim `PacketOrderP.java:81`: only mark late once a VALID transaction strictly
+            // newer than the keepalive's `sent_after_tx` arrives (`addRealTimeTaskNext`).
+            for ka in &mut self.p_pending {
+                if tx_received > ka.sent_after_tx {
+                    ka.late = true;
+                }
+            }
         }
     }
 
-    pub fn on_server_keepalive(&mut self, id: i64) {
-        self.p_pending.push(PendingKeepAlive { id, late: false });
+    pub fn on_server_keepalive(&mut self, id: i64, sent_after_tx: i32) {
+        self.p_pending.push(PendingKeepAlive {
+            id,
+            sent_after_tx,
+            late: false,
+        });
     }
 
     pub fn on_client_keepalive(&mut self, id: i64) {
@@ -242,8 +274,8 @@ impl PacketOrderChecks {
         if main_hand {
             self.b_sent_anim_since_attack = true;
             self.b_sent_animation = true;
-            self.b_sent_attack = false;
         }
+        self.b_sent_attack = false;
     }
 
     pub fn on_attack(&mut self, is_spectator: bool, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool, no_mod: bool) -> bool {
@@ -286,12 +318,15 @@ impl PacketOrderChecks {
         }
     }
 
-    /// `PacketOrderD` offhand before mainhand entity interact.
+    /// `PacketOrderD` offhand before mainhand entity interact (`PacketOrderD.java:46-75`).
+    #[allow(clippy::too_many_arguments)]
     pub fn on_interact_hand(
         &mut self,
         entity_id: i32,
         is_offhand: bool,
+        is_interact_at: bool,
         sneaking: bool,
+        client_version: JavaMinecraftVersion,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
         exp: bool,
@@ -299,16 +334,21 @@ impl PacketOrderChecks {
     ) -> bool {
         let mut cancel = false;
         if is_offhand {
-            if !self.d_sent_mainhand
-                && self.d.flag(flags, "Skipped Mainhand", disable, exp, false, true)
+            if !is_interact_at || client_version >= JavaMinecraftVersion::V_26_1 {
+                if !self.d_sent_mainhand
+                    && self.d.flag(flags, "Skipped Mainhand", disable, exp, false, true)
+                    && self.d.should_modify_packets(disable, no_mod)
+                {
+                    cancel = true;
+                }
+                self.d_sent_mainhand = false;
+            }
+            if is_interact_at && (entity_id != self.d_req_entity || sneaking != self.d_req_sneaking)
+                && self.d.flag(flags, format!("req={}/ent={entity_id}", self.d_req_entity), disable, exp, false, true)
                 && self.d.should_modify_packets(disable, no_mod)
             {
                 cancel = true;
             }
-            if entity_id != self.d_req_entity || sneaking != self.d_req_sneaking {
-                let _ = self.d.flag(flags, format!("req={}/ent={entity_id}", self.d_req_entity), disable, exp, false, true);
-            }
-            self.d_sent_mainhand = false;
         } else {
             self.d_req_entity = entity_id;
             self.d_req_sneaking = sneaking;
@@ -326,7 +366,7 @@ impl PacketOrderChecks {
     }
 
     /// `PacketOrderE` held slot switch during conflicting actions.
-    pub fn on_slot_change(&mut self, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool) {
+    pub fn on_slot_change(&mut self, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool, no_setback: bool) {
         let p = &self.processor;
         let conflict = p.is_attacking_or_stabbing()
             || p.is_right_clicking()
@@ -338,12 +378,21 @@ impl PacketOrderChecks {
             || p.starting_to_glide
             || p.jumping_with_mount;
         if conflict {
-            let _ = self.e.flag(flags, "slot conflict", disable, exp, p.using, true);
+            let _ = self.e.flag(flags, "slot conflict", disable, exp, p.using, no_setback);
         }
     }
 
     /// `PacketOrderG` / `PacketOrderL` on swap or drop digging actions.
-    pub fn on_digging_action(&mut self, action: DiggingAction, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool, no_mod: bool) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_digging_action(
+        &mut self,
+        action: DiggingAction,
+        flags: &mut Vec<FlagEvent>,
+        disable: bool,
+        exp: bool,
+        no_setback: bool,
+        no_mod: bool,
+    ) -> bool {
         let mut cancel = false;
         match action {
             DiggingAction::SwapItem | DiggingAction::DropItem | DiggingAction::DropItemStack => {
@@ -370,7 +419,7 @@ impl PacketOrderChecks {
             DiggingAction::ReleaseItemInUse => {
                 let p = &self.processor;
                 if p.is_attacking_or_stabbing() || p.is_right_clicking() || p.picking || p.digging {
-                    let _ = self.i.flag(flags, "type=release", disable, exp, true, true);
+                    let _ = self.i.flag(flags, "type=release", disable, exp, true, no_setback);
                 }
                 self.processor.releasing = true;
             }

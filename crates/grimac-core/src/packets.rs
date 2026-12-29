@@ -321,6 +321,8 @@ pub fn handle_inbound_for_version(
                 };
                 gp.packet_state.last_transaction_packet_was_valid = valid;
                 gp.checks.elytra.on_non_input_tick(
+                    gp.packet_state.known_input.jump,
+                    gp.client_version,
                     &mut gp.pending_flags,
                     gp.disable_grim,
                     gp.experimental_checks,
@@ -328,6 +330,7 @@ pub fn handle_inbound_for_version(
                 );
                 gp.checks.packetorder.on_transaction_received(
                     valid,
+                    gp.tx.last_received_id(),
                     &mut gp.pending_flags,
                     gp.disable_grim,
                     gp.experimental_checks,
@@ -405,17 +408,18 @@ pub fn handle_inbound_for_version(
                 gp.record_move_timing(po.lag_spike_gap_ms, po.lag_spike_grace_ticks);
                 let pos = Vec3d::from_pumpkin(pkt.position);
                 let (cr, sb) = gp.checks.crash.on_move_bounds(
-                    pos.x, pos.y, pos.z, 0.0, 0.0, true, false, gp.packet_state.last_packet_was_teleport,
+                    pos.x, pos.y, pos.z, 0.0, 0.0, true, false, gp.packet_state.last_packet_was_teleport, false,
                     &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm,
                 );
                 if cr {
                     cancel = true;
                     if sb { gp.execute_setback(true, false, base_cd, effects); }
                 } else {
-                    let _ = gp.checks.badpackets.on_flying_flags(pkt.collision, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
+                    let _ = gp.checks.badpackets.on_flying_flags(pkt.collision, gp.client_version, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                     let in_grace = gp.in_movement_settle_grace(flag_cfg);
                     let (tc, tsb) = gp.checks.timer.on_tick_packet(
                         true, false, false, false, gp.packet_state.last_packet_was_teleport,
+                        gp.client_version,
                         gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                         po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                         in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -437,7 +441,7 @@ pub fn handle_inbound_for_version(
                     && let Some(tp_id) = gp.pending_via_teleport_id.take()
                 {
                     let (c, _) = gp.checks.crash.on_move_bounds(
-                        pos.x, pos.y, pos.z, pkt.yaw, pkt.pitch, true, true, false,
+                        pos.x, pos.y, pos.z, pkt.yaw, pkt.pitch, true, true, false, false,
                         &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm,
                     );
                     if c {
@@ -468,7 +472,7 @@ pub fn handle_inbound_for_version(
                 } else {
                     gp.record_move_timing(po.lag_spike_gap_ms, po.lag_spike_grace_ticks);
                     let (cr, sb) = gp.checks.crash.on_move_bounds(
-                        pos.x, pos.y, pos.z, pkt.yaw, pkt.pitch, true, true, gp.packet_state.last_packet_was_teleport,
+                        pos.x, pos.y, pos.z, pkt.yaw, pkt.pitch, true, true, gp.packet_state.last_packet_was_teleport, false,
                         &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm,
                     );
                     let dp = gp.checks.badpackets.on_pitch(pkt.pitch, gp.packet_state.last_packet_was_teleport, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
@@ -476,10 +480,11 @@ pub fn handle_inbound_for_version(
                         cancel = true;
                         if sb { gp.execute_setback(true, false, base_cd, effects); }
                     } else {
-                        let _ = gp.checks.badpackets.on_flying_flags(pkt.collision, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
+                        let _ = gp.checks.badpackets.on_flying_flags(pkt.collision, gp.client_version, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                         let in_grace = gp.in_movement_settle_grace(flag_cfg);
                         let (tc, tsb) = gp.checks.timer.on_tick_packet(
                             true, false, false, false, gp.packet_state.last_packet_was_teleport,
+                            gp.client_version,
                             gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                             po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                             in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -496,10 +501,11 @@ pub fn handle_inbound_for_version(
             }
         }
         id if id == serverbound::play::MOVE_PLAYER_ROT.0 => {
+            let raw_flags = slice.last().copied().unwrap_or(0);
             if let Ok(pkt) = SPlayerRotation::read(&mut slice, &read_ver) {
                 gp.record_move_timing(po.lag_spike_gap_ms, po.lag_spike_grace_ticks);
                 let (cr, sb) = gp.checks.crash.on_move_bounds(
-                    0.0, 0.0, 0.0, pkt.yaw, pkt.pitch, false, true, gp.packet_state.last_packet_was_teleport,
+                    0.0, 0.0, 0.0, pkt.yaw, pkt.pitch, false, true, gp.packet_state.last_packet_was_teleport, false,
                     &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm,
                 );
                 let dp = gp.checks.badpackets.on_pitch(pkt.pitch, gp.packet_state.last_packet_was_teleport, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
@@ -507,9 +513,11 @@ pub fn handle_inbound_for_version(
                     cancel = true;
                     if sb { gp.execute_setback(true, false, base_cd, effects); }
                 } else {
+                    let _ = gp.checks.badpackets.on_flying_flags(raw_flags, gp.client_version, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                     let in_grace = gp.in_movement_settle_grace(flag_cfg);
                     let (tc, tsb) = gp.checks.timer.on_tick_packet(
                         true, false, false, false, gp.packet_state.last_packet_was_teleport,
+                        gp.client_version,
                         gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                         po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                         in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -528,11 +536,14 @@ pub fn handle_inbound_for_version(
             }
         }
         id if id == serverbound::play::MOVE_PLAYER_STATUS_ONLY.0 => {
+            let raw_flags = slice.last().copied().unwrap_or(0);
             if let Ok(pkt) = SSetPlayerGround::read(&mut slice, &read_ver) {
                 gp.record_move_timing(po.lag_spike_gap_ms, po.lag_spike_grace_ticks);
+                let _ = gp.checks.badpackets.on_flying_flags(raw_flags, gp.client_version, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                 let in_grace = gp.in_movement_settle_grace(flag_cfg);
                 let (tc, tsb) = gp.checks.timer.on_tick_packet(
                     true, false, false, false, gp.packet_state.last_packet_was_teleport,
+                    gp.client_version,
                     gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                     po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                     in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -559,15 +570,32 @@ pub fn handle_inbound_for_version(
                 gp.packet_state.did_last_movement_include_position = false;
                 gp.checks.elytra.on_tick_reset(gp.camera.is_self(), false);
                 gp.checks.elytra.on_non_input_tick(
+                    gp.packet_state.known_input.jump,
+                    gp.client_version,
                     &mut gp.pending_flags,
                     gp.disable_grim,
                     gp.experimental_checks,
                     gp.no_setback_perm,
                 );
                 gp.checks.multiactions.on_tick_reset();
+                gp.checks.breaking.on_tick_reset(&mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
                 gp.checks.scaffolding.on_tick_reset();
                 gp.checks.combat.on_tick_reset();
+                gp.checks.badpackets.on_tick_check_j(
+                    gp.physics.yaw,
+                    gp.physics.pitch,
+                    gp.physics.last_yaw,
+                    gp.physics.last_pitch,
+                    false,
+                    gp.camera.is_self(),
+                    gp.physics.can_skip_ticks(),
+                    gp.client_version,
+                    &mut gp.pending_flags,
+                    gp.disable_grim,
+                    gp.experimental_checks,
+                );
                 gp.checks.badpackets.on_tick_reset(gp.camera.is_self());
+                gp.checks.vehicle.last_tick_vehicle_id = gp.entities.self_entity.riding;
                 gp.physics.uncertainty.last_point_three.reset();
                 if gp.physics.is_sprinting != gp.physics.last_sprinting {
                     gp.entities.has_sprinting_attribute_enabled = gp.physics.is_sprinting;
@@ -591,6 +619,7 @@ pub fn handle_inbound_for_version(
             let in_grace = gp.in_movement_settle_grace(flag_cfg);
             let (tc, tsb) = gp.checks.timer.on_tick_packet(
                 false, true, standalone_tick_end, false, false,
+                gp.client_version,
                 gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                 po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                 in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -605,7 +634,7 @@ pub fn handle_inbound_for_version(
         id if id == serverbound::play::MOVE_VEHICLE.0 => {
             if let Ok(pkt) = SMoveVehicle::read(&mut slice, &read_ver) {
                 gp.record_move_timing(po.lag_spike_gap_ms, po.lag_spike_grace_ticks);
-                let (cr, sb) = gp.checks.crash.on_move_bounds(pkt.x, pkt.y, pkt.z, pkt.yaw, pkt.pitch, true, true, false, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm);
+                let (cr, sb) = gp.checks.crash.on_move_bounds(pkt.x, pkt.y, pkt.z, pkt.yaw, pkt.pitch, true, true, false, true, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm);
                 if cr {
                     cancel = true;
                     if sb { gp.execute_setback(true, false, base_cd, effects); }
@@ -616,6 +645,7 @@ pub fn handle_inbound_for_version(
                     let in_grace = gp.in_movement_settle_grace(flag_cfg);
                     let (tc, tsb) = gp.checks.timer.on_tick_packet(
                         false, false, false, true, is_tp,
+                        gp.client_version,
                         gp.tx.smoothed_ping_ms(), gp.tx.ping_jitter_ms(),
                         po.high_ping_threshold_ms, po.max_ping_timer_compensation_ms,
                         in_grace, &state.server_stall, &mut gp.pending_flags,
@@ -683,7 +713,7 @@ pub fn handle_inbound_for_version(
                 if ki.jump {
                     gp.packet_state.had_jump_input = true;
                 }
-                gp.checks.elytra.on_update_input(ki.jump, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm);
+                gp.checks.elytra.on_update_input(ki.jump, gp.client_version, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm);
             }
         }
         id if id == serverbound::play::PLAYER_COMMAND.0 => {
@@ -729,33 +759,36 @@ pub fn handle_inbound_for_version(
                         "open_vehicle_inventory"
                     }
                     pumpkin_protocol::java::server::play::Action::StartFlyingElytra => {
+                        let can_glide = gp.physics.can_glide(&gp.inventory);
+                        let ec = gp.checks.elytra.on_start_gliding(
+                            &gp.physics,
+                            &gp.entities,
+                            gp.packet_state.known_input.jump,
+                            can_glide,
+                            &mut gp.pending_flags,
+                            gp.disable_grim,
+                            gp.experimental_checks,
+                            gp.no_setback_perm,
+                            gp.no_modify_perm,
+                        );
                         // Verbatim `PacketEntityAction.java:53-78`:
-                        // Return early on `on_ground || last_on_ground` BEFORE running ElytraChecks,
-                        // and ALWAYS resync client gliding metadata + force-resync when cancelled!
+                        // `on_ground || last_on_ground` or `!can_glide` triggers force-resync;
+                        // check-only cancellations cancel + resync gliding state (setback deferred to `take_pending_setback`).
                         if gp.physics.on_ground || gp.physics.last_on_ground {
                             cancel = true;
                             gp.resync_gliding_state(effects);
                             gp.execute_setback(false, true, base_cd, effects);
-                        } else {
-                            let can_glide = gp.physics.can_glide(&gp.inventory);
-                            let ec = gp.checks.elytra.on_start_gliding(
-                                &gp.physics,
-                                &gp.entities,
-                                gp.packet_state.known_input.jump,
-                                can_glide,
-                                &mut gp.pending_flags,
-                                gp.disable_grim,
-                                gp.experimental_checks,
-                                gp.no_setback_perm,
-                                gp.no_modify_perm,
-                            );
-                            if ec || !can_glide {
+                        } else if ec {
+                            cancel = true;
+                            gp.resync_gliding_state(effects);
+                        } else if gp.client_version >= JavaMinecraftVersion::V_1_15 {
+                            if can_glide {
+                                gp.physics.is_gliding = true;
+                                gp.physics.point_three.is_gliding = true;
+                            } else {
                                 cancel = true;
                                 gp.resync_gliding_state(effects);
                                 gp.execute_setback(false, true, base_cd, effects);
-                            } else {
-                                gp.physics.is_gliding = true;
-                                gp.physics.point_three.is_gliding = true;
                             }
                         }
                         "start_flying_elytra"
@@ -768,9 +801,11 @@ pub fn handle_inbound_for_version(
                     pkt.jump_boost.0,
                     gp.physics.is_in_bed,
                     gp.entities.self_entity.riding.is_some(),
+                    gp.camera.is_self(),
                     &mut gp.pending_flags,
                     gp.disable_grim,
                     gp.experimental_checks,
+                    gp.no_setback_perm,
                     gp.no_modify_perm,
                 );
             }
@@ -803,10 +838,59 @@ pub fn handle_inbound_for_version(
                     cancel |= gp.checks.combat.on_entity_interact(
                         pkt.entity_id.0,
                         cursor,
-                        pkt.sneaking,
+                        Some(pkt.sneaking),
                         gp.entity_id,
                         gp.camera.is_self(),
+                        gp.client_version,
                         &gp.entities,
+                        &mut gp.pending_flags,
+                        gp.disable_grim,
+                        gp.experimental_checks,
+                        gp.no_modify_perm,
+                    );
+                    if !gp.disable_grim {
+                        let eyes = gp.physics.eye_heights(&gp.entities);
+                        let blocked = gp.setback.block_offsets || gp.setback.is_pending_setback();
+                        let smoothed_ping = gp.tx.smoothed_ping_ms();
+                        let high_ping_margin = if smoothed_ping > po.high_ping_threshold_ms {
+                            let ratio = ((smoothed_ping - po.high_ping_threshold_ms) as f64 / 200.0).clamp(0.0, 1.0);
+                            po.high_ping_reach_lenience * ratio
+                        } else {
+                            0.0
+                        };
+                        let hand_item = if is_offhand {
+                            gp.inventory.off_hand()
+                        } else {
+                            gp.inventory.held_item()
+                        };
+                        cancel |= gp.checks.combat.queue_attack(
+                            pkt.entity_id.0,
+                            Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z),
+                            &eyes,
+                            hand_item.attack_range,
+                            matches!(gp.gamemode, GameMode::Creative | GameMode::Spectator),
+                            gp.entities.self_entity.riding.is_some(),
+                            gp.client_version,
+                            gp.physics.movement_threshold(),
+                            !gp.packet_state.did_last_movement_include_position || gp.physics.can_skip_ticks(),
+                            !gp.packet_state.did_last_last_movement_include_position || gp.physics.can_skip_ticks(),
+                            &gp.entities,
+                            gp.disable_grim,
+                            gp.no_modify_perm,
+                            blocked,
+                            high_ping_margin,
+                        );
+                    }
+                    let rowing = crate::checks::multiactions::MultiActionsChecks::is_rowing_boat(
+                        &gp.entities,
+                        gp.vehicle_data.was_vehicle_switch,
+                        gp.vehicle_data.next_vehicle_forward,
+                        gp.vehicle_data.next_vehicle_horizontal,
+                    );
+                    cancel |= gp.checks.multiactions.on_use_or_interact_while_rowing(
+                        "interact",
+                        rowing,
+                        gp.client_version,
                         &mut gp.pending_flags,
                         gp.disable_grim,
                         gp.experimental_checks,
@@ -815,7 +899,9 @@ pub fn handle_inbound_for_version(
                     cancel |= gp.checks.packetorder.on_interact_hand(
                         pkt.entity_id.0,
                         is_offhand,
+                        cursor.is_some(),
                         pkt.sneaking,
+                        gp.client_version,
                         &mut gp.pending_flags,
                         gp.disable_grim,
                         gp.experimental_checks,
@@ -829,6 +915,16 @@ pub fn handle_inbound_for_version(
                 gp.attack_cooldown_ticks = 0;
                 gp.checks.packetorder.on_swing(pkt.hand.0 == 0);
                 gp.checks.breaking.on_animation();
+                let held_name = pumpkin_data::item::Item::from_id(gp.inventory.held_item().item_id)
+                    .map_or("", |i| i.registry_key);
+                gp.checks.breaking.on_update_fast_break_damage(
+                    &gp.entities,
+                    gp.gamemode == GameMode::Creative,
+                    held_name,
+                    gp.physics.eye_in_water_current,
+                    gp.physics.on_ground,
+                    gp.client_version,
+                );
                 cancel |= gp.checks.multiactions.on_swing(&gp.packet_state, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
             }
         }
@@ -836,7 +932,7 @@ pub fn handle_inbound_for_version(
             if let Ok(pkt) = SSetHeldItem::read(&mut slice, &read_ver) {
                 let slot = i32::from(pkt.slot);
                 cancel |= gp.checks.badpackets.on_held_slot(slot, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
-                gp.checks.packetorder.on_slot_change(&mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
+                gp.checks.packetorder.on_slot_change(&mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm);
                 if (0..=8).contains(&slot) {
                     if slot != gp.packet_state.last_slot_selected {
                         gp.attack_cooldown_ticks = 0;
@@ -857,7 +953,7 @@ pub fn handle_inbound_for_version(
                 let seq = pkt.sequence.0;
                 cancel |= gp.checks.crash.on_sequence(seq, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
                 cancel |= gp.checks.badpackets.on_non_dig_action(action, pkt.position.0.x, pkt.position.0.y, pkt.position.0.z, pkt.face, seq, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
-                cancel |= gp.checks.packetorder.on_digging_action(action, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
+                cancel |= gp.checks.packetorder.on_digging_action(action, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_setback_perm, gp.no_modify_perm);
                 if action == DiggingAction::SpearJab {
                     if let Some(min_charge) = gp.inventory.held_item().min_attack_charge {
                         cancel |= gp.checks.combat.on_fast_stab(1.0, min_charge as f32 / 1000.0, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
@@ -866,9 +962,7 @@ pub fn handle_inbound_for_version(
                     gp.packet_state.set_slowed_by_using_item(false);
                     gp.packet_state.slowed_by_using_item_transaction = gp.tx.last_received_id();
                 } else if matches!(action, DiggingAction::StartedDigging | DiggingAction::CancelledDigging | DiggingAction::FinishedDigging) {
-                    if action != DiggingAction::CancelledDigging {
-                        cancel |= gp.checks.badpackets.check_sequence(seq, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
-                    }
+                    cancel |= gp.checks.badpackets.check_sequence(seq, gp.client_version, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                     let raw_state_id = gp.world.get_block_state_id(pkt.position.0.x, pkt.position.0.y, pkt.position.0.z);
                     let state_id = gp
                         .world
@@ -885,17 +979,30 @@ pub fn handle_inbound_for_version(
                         mining_start_damage: None,
                     };
                     let eyes = gp.physics.eye_heights(&gp.entities);
+                    let in_vehicle = gp.entities.self_entity.riding.is_some();
+                    let wearing_boots = gp.physics.wearing_leather_boots(&gp.inventory, in_vehicle);
+                    let held_name = pumpkin_data::item::Item::from_id(gp.inventory.held_item().item_id)
+                        .map_or("", |i| i.registry_key);
                     gp.checks.breaking.on_block_break(
                         &mut ctx,
+                        &gp.world,
                         Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z),
+                        gp.physics.last_y,
                         gp.physics.yaw,
                         gp.physics.pitch,
                         gp.physics.last_yaw,
                         gp.physics.last_pitch,
                         &eyes,
                         &gp.entities,
+                        held_name,
+                        gp.physics.eye_in_water_current,
+                        gp.physics.on_ground,
+                        gp.physics.is_sneaking,
+                        wearing_boots,
+                        gp.physics.fall_distance,
+                        gp.client_version,
                         gp.gamemode == GameMode::Creative,
-                        gp.entities.self_entity.riding.is_some(),
+                        in_vehicle,
                         gp.camera.is_self(),
                         gp.tx.transaction_ping_ms(),
                         &gp.physics.trig,
@@ -904,7 +1011,7 @@ pub fn handle_inbound_for_version(
                         gp.experimental_checks,
                         gp.no_modify_perm,
                     );
-                    cancel |= gp.checks.multiactions.on_block_break(&gp.packet_state, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
+                    cancel |= gp.checks.multiactions.on_block_break(action, &gp.packet_state, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                     cancel |= ctx.cancelled;
                     if !cancel {
                         // Predict block break into `CompensatedWorld` on `FinishedDigging` or instant-break
@@ -912,7 +1019,8 @@ pub fn handle_inbound_for_version(
                         // mined block never false-flags `Phase` / `Simulation`!
                         let instant_break = action == DiggingAction::StartedDigging
                             && (gp.gamemode == GameMode::Creative
-                                || ctx.state_id.to_block().hardness == 0.0_f32);
+                                || ctx.state_id.to_block().hardness == 0.0_f32
+                                || ctx.mining_start_damage.is_some_and(|d| d >= 1.0));
                         if action == DiggingAction::FinishedDigging || instant_break {
                             let ppos = Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z);
                             gp.world.start_predicting();
@@ -924,6 +1032,13 @@ pub fn handle_inbound_for_version(
                                 ppos,
                             );
                             gp.world.stop_predicting(seq);
+                            gp.block_history.add(crate::data::BlockModification {
+                                old_state: state_id,
+                                new_state: pumpkin_data::BlockStateId::AIR,
+                                location: pkt.position,
+                                tick: gp.current_tick,
+                                cause: crate::data::BlockModCause::StartDigging,
+                            });
                         }
                         gp.queued_breaks.push_back(ctx);
                     }
@@ -934,7 +1049,7 @@ pub fn handle_inbound_for_version(
             if let Ok(pkt) = SUseItemOn::read(&mut slice, &read_ver) {
                 let seq = pkt.sequence.0;
                 cancel |= gp.checks.crash.on_sequence(seq, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
-                cancel |= gp.checks.badpackets.check_sequence(seq, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
+                cancel |= gp.checks.badpackets.check_sequence(seq, gp.client_version, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                 cancel |= gp.checks.packetorder.on_use_or_place(true, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                 let hand = if pkt.hand.0 == 1 { Hand::OffHand } else { Hand::MainHand };
                 let held_item_id = if hand == Hand::OffHand {
@@ -974,8 +1089,34 @@ pub fn handle_inbound_for_version(
         id if id == serverbound::play::USE_ITEM.0 => {
             if let Ok(pkt) = SUseItem::read(&mut slice, &read_ver) {
                 cancel |= gp.checks.crash.on_sequence(pkt.sequence.0, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
-                cancel |= gp.checks.badpackets.check_sequence(pkt.sequence.0, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
-                gp.checks.badpackets.on_use_item_rot(pkt.yaw, pkt.pitch, gp.physics.yaw, gp.physics.pitch, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
+                cancel |= gp.checks.badpackets.check_sequence(pkt.sequence.0, gp.client_version, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
+                gp.checks.badpackets.on_use_item_rot(
+                    pkt.yaw,
+                    pkt.pitch,
+                    gp.physics.yaw,
+                    gp.physics.pitch,
+                    gp.camera.is_self(),
+                    gp.physics.can_skip_ticks(),
+                    gp.client_version,
+                    &mut gp.pending_flags,
+                    gp.disable_grim,
+                    gp.experimental_checks,
+                );
+                let rowing = crate::checks::multiactions::MultiActionsChecks::is_rowing_boat(
+                    &gp.entities,
+                    gp.vehicle_data.was_vehicle_switch,
+                    gp.vehicle_data.next_vehicle_forward,
+                    gp.vehicle_data.next_vehicle_horizontal,
+                );
+                cancel |= gp.checks.multiactions.on_use_or_interact_while_rowing(
+                    "use",
+                    rowing,
+                    gp.client_version,
+                    &mut gp.pending_flags,
+                    gp.disable_grim,
+                    gp.experimental_checks,
+                    gp.no_modify_perm,
+                );
                 cancel |= gp.checks.packetorder.on_use_or_place(false, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
                 let hand = if pkt.hand.0 == 1 { Hand::OffHand } else { Hand::MainHand };
                 gp.packet_state.item_in_use_hand = hand;
@@ -999,7 +1140,19 @@ pub fn handle_inbound_for_version(
         }
         id if id == serverbound::play::PADDLE_BOAT.0 => {
             if let Ok(pkt) = SPaddleBoat::read(&mut slice, &read_ver) {
-                cancel |= gp.checks.vehicle.on_paddle_boat(pkt.left_paddle, pkt.right_paddle, gp.packet_state.known_input, &gp.entities, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks, gp.no_modify_perm);
+                cancel |= gp.checks.vehicle.on_paddle_boat(
+                    pkt.left_paddle,
+                    pkt.right_paddle,
+                    gp.packet_state.known_input,
+                    gp.vehicle_data.next_vehicle_forward,
+                    gp.vehicle_data.next_vehicle_horizontal,
+                    gp.client_version,
+                    &gp.entities,
+                    &mut gp.pending_flags,
+                    gp.disable_grim,
+                    gp.experimental_checks,
+                    gp.no_modify_perm,
+                );
             }
         }
         id if id == serverbound::play::CONTAINER_CLICK.0 => {
@@ -1108,21 +1261,23 @@ pub fn handle_inbound_for_version(
         id if id == serverbound::play::CUSTOM_PAYLOAD.0 => {
             if let Ok(pkt) = SCustomPayload::read(&mut slice, &read_ver)
                 && pkt.channel == "minecraft:brand"
-                && let Some(brand) = gp.checks.misc.on_brand_payload(pkt.data)
             {
-                gp.brand.clone_from(&brand);
-                let msg = cfg
-                    .messages
-                    .client_brand_format
-                    .replace("%prefix%", &cfg.messages.prefix)
-                    .replace("%player%", &gp.name)
-                    .replace("%brand%", &brand);
-                let (targets, log_console) = state.alerts.collect_brand();
-                effects.push(SideEffect::BroadcastBrand {
-                    targets,
-                    log_console,
-                    message: msg,
-                });
+                let broadcast = gp.checks.misc.on_brand_payload(pkt.data, &cfg.ignored_clients);
+                gp.brand.clone_from(&gp.checks.misc.brand);
+                if let Some(brand) = broadcast {
+                    let msg = cfg
+                        .messages
+                        .client_brand_format
+                        .replace("%prefix%", &cfg.messages.prefix)
+                        .replace("%player%", &gp.name)
+                        .replace("%brand%", &brand);
+                    let (targets, log_console) = state.alerts.collect_brand();
+                    effects.push(SideEffect::BroadcastBrand {
+                        targets,
+                        log_console,
+                        message: msg,
+                    });
+                }
             }
         }
         _ => {}
@@ -1172,9 +1327,10 @@ fn handle_attack(
     *cancel |= gp.checks.combat.on_entity_interact(
         entity_id,
         None,
-        gp.physics.is_sneaking,
+        None,
         gp.entity_id,
         gp.camera.is_self(),
+        gp.client_version,
         &gp.entities,
         &mut gp.pending_flags,
         gp.disable_grim,
@@ -1214,6 +1370,10 @@ fn handle_attack(
         gp.inventory.held_item().attack_range,
         matches!(gp.gamemode, GameMode::Creative | GameMode::Spectator),
         gp.entities.self_entity.riding.is_some(),
+        gp.client_version,
+        gp.physics.movement_threshold(),
+        !gp.packet_state.did_last_movement_include_position || gp.physics.can_skip_ticks(),
+        !gp.packet_state.did_last_last_movement_include_position || gp.physics.can_skip_ticks(),
         &gp.entities,
         gp.disable_grim,
         gp.no_modify_perm,
@@ -1267,6 +1427,8 @@ fn run_tick_reach(gp: &mut GrimPlayer) {
         gp.physics.last_yaw,
         gp.physics.last_pitch,
         &eyes,
+        gp.client_version,
+        gp.physics.movement_threshold(),
         &gp.entities,
         &gp.physics.trig,
         &mut gp.pending_flags,
@@ -1292,10 +1454,39 @@ fn run_flying(
         gp.attack_cooldown_ticks = gp.attack_cooldown_ticks.saturating_add(1);
     }
     gp.physics.server_opened_inventory_this_tick = false;
-    gp.checks.badpackets.on_flying(has_pos, is_teleport, gp.entities.self_entity.riding.is_some(), &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
+    gp.checks.badpackets.on_flying(
+        has_pos,
+        is_teleport,
+        gp.entities.self_entity.riding.is_some(),
+        gp.client_version,
+        &mut gp.pending_flags,
+        gp.disable_grim,
+        gp.experimental_checks,
+    );
+    if !is_teleport {
+        let p = new_pos.unwrap_or_else(|| Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z));
+        gp.checks.badpackets.on_flying_v(
+            has_pos,
+            gp.physics.can_skip_ticks(),
+            gp.physics.uncertainty.last_teleport_ticks.has_occurred_since(1),
+            gp.physics.last_x,
+            gp.physics.last_y,
+            gp.physics.last_z,
+            p.x,
+            p.y,
+            p.z,
+            gp.physics.movement_threshold(),
+            gp.client_version,
+            &mut gp.pending_flags,
+            gp.disable_grim,
+            gp.experimental_checks,
+        );
+    }
     gp.checks.packetorder.on_tick_packet(true, false, is_teleport, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
     gp.checks.elytra.on_tick_reset(gp.camera.is_self(), is_teleport);
     gp.checks.elytra.on_non_input_tick(
+        gp.packet_state.known_input.jump,
+        gp.client_version,
         &mut gp.pending_flags,
         gp.disable_grim,
         gp.experimental_checks,
@@ -1306,6 +1497,7 @@ fn run_flying(
     gp.checks.scaffolding.on_tick_reset();
     gp.checks.combat.on_tick_reset();
     gp.checks.badpackets.on_tick_reset(gp.camera.is_self());
+    gp.checks.vehicle.last_tick_vehicle_id = gp.entities.self_entity.riding;
 
     if !gp.physics.is_flying {
     }
@@ -1364,7 +1556,29 @@ fn run_flying(
         gp.checks.scaffolding.on_rotation(ru, gp.checks.aim.delta_dots_yaw);
     }
 
-    gp.checks.badpackets.on_tick_check_j(gp.physics.yaw, gp.physics.pitch, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
+    gp.checks.badpackets.on_tick_check_j(
+        gp.physics.yaw,
+        gp.physics.pitch,
+        gp.physics.last_yaw,
+        gp.physics.last_pitch,
+        new_rot.is_some(),
+        gp.camera.is_self(),
+        gp.physics.can_skip_ticks(),
+        gp.client_version,
+        &mut gp.pending_flags,
+        gp.disable_grim,
+        gp.experimental_checks,
+    );
+    let held_name = pumpkin_data::item::Item::from_id(gp.inventory.held_item().item_id)
+        .map_or("", |i| i.registry_key);
+    gp.checks.breaking.on_update_fast_break_damage(
+        &gp.entities,
+        gp.gamemode == GameMode::Creative,
+        held_name,
+        gp.physics.eye_in_water_current,
+        gp.physics.on_ground,
+        gp.client_version,
+    );
     run_tick_reach(gp);
     let eyes = gp.physics.eye_heights(&gp.entities);
 
@@ -1462,9 +1676,11 @@ fn run_flying(
     }
     gp.packet_state.had_jump_input = false;
 
-    // Drain post-flying block break rotation checks
+    // Drain post-flying block break and place rotation checks
     let reach = gp.entities.self_entity.attributes.block_interaction_range.get();
     let ppos = Vec3d::new(gp.physics.x, gp.physics.y, gp.physics.z);
+    let cam_self = gp.camera.is_self();
+    let in_veh = gp.entities.self_entity.riding.is_some();
     while let Some(bb) = gp.queued_breaks.pop_front() {
         gp.checks.breaking.on_post_flying_break(
             &bb,
@@ -1475,6 +1691,25 @@ fn run_flying(
             gp.physics.last_pitch,
             &eyes,
             reach,
+            cam_self,
+            in_veh,
+            &gp.physics.trig,
+            &mut gp.pending_flags,
+            gp.disable_grim,
+            gp.experimental_checks,
+        );
+    }
+    while let Some(bp) = gp.queued_places.pop_front() {
+        gp.checks.scaffolding.on_post_flying_place(
+            &bp,
+            ppos,
+            gp.physics.yaw,
+            gp.physics.pitch,
+            gp.physics.last_yaw,
+            gp.physics.last_pitch,
+            &eyes,
+            reach,
+            in_veh,
             &gp.physics.trig,
             &mut gp.pending_flags,
             gp.disable_grim,
@@ -1680,6 +1915,7 @@ fn run_prediction(
         &outcome.complete,
         &gp.physics,
         &gp.entities,
+        gp.packet_state.is_slowed_by_using_item(),
         &mut gp.pending_flags,
         gp.disable_grim,
         gp.experimental_checks,
@@ -1703,7 +1939,14 @@ fn run_prediction(
     );
     let elytra_sb = gp.checks.elytra.take_pending_setback();
     if outcome.run_vehicle_c {
-        let has_ctrl = gp.inventory.held_item().item_id != 0 || gp.inventory.off_hand().item_id != 0;
+        let required_item_id = match gp.entities.riding_entity().map(|r| r.kind) {
+            Some(crate::entities::EntityKind::Pig) => Some(pumpkin_data::item::Item::CARROT_ON_A_STICK.id),
+            Some(crate::entities::EntityKind::Strider) => Some(pumpkin_data::item::Item::WARPED_FUNGUS_ON_A_STICK.id),
+            _ => None,
+        };
+        let has_ctrl = required_item_id.is_none_or(|req| {
+            gp.inventory.held_item().item_id == req || gp.inventory.off_hand().item_id == req
+        });
         gp.checks.vehicle.on_vehicle_c(has_ctrl, &mut gp.pending_flags, gp.disable_grim, gp.experimental_checks);
     }
 
@@ -1900,7 +2143,7 @@ pub fn handle_outbound_for_version(
         id if id == clientbound::play::KEEP_ALIVE.0 => {
             if let Ok(ka_id) = payload.get_i64_be() {
                 gp.checks.badpackets.on_server_keepalive(ka_id);
-                gp.checks.packetorder.on_server_keepalive(ka_id);
+                gp.checks.packetorder.on_server_keepalive(ka_id, gp.tx.last_sent_id());
                 push_critical_ping(gp, &mut extra_packets);
             }
         }
@@ -2057,7 +2300,9 @@ pub fn handle_outbound_for_version(
                 } else {
                     speed.0
                 };
-                gp.world.border.set_lerp_ticks(old_d, new_d, speed_ticks);
+                gp.world
+                    .border
+                    .set_lerp_for_version(old_d, new_d, speed_ticks, gp.client_version);
             }
         }
         id if id == clientbound::play::GAME_EVENT.0 => {
@@ -2085,6 +2330,11 @@ pub fn handle_outbound_for_version(
             if let (Ok(win_id), Ok(wtype)) = (payload.get_var_int(), payload.get_var_int()) {
                 gp.checks.badpackets.p_container_id = win_id.0;
                 gp.checks.badpackets.p_container_type = wtype.0;
+                let is_lectern = wtype.0 == pumpkin_data::screen::WindowType::Lectern as i32;
+                gp.checks.crash.d_is_lectern = is_lectern;
+                if is_lectern {
+                    gp.checks.crash.d_lectern_id = win_id.0;
+                }
                 let tx = gp.tx.last_sent_id();
                 gp.schedule_or_apply(tx, LatencyTask::SetServerOpenedInventory(true));
                 gp.schedule_or_apply(tx, LatencyTask::SetSlowedByUsingItem(false));

@@ -4,7 +4,9 @@
 
 use pumpkin_data::BlockDirection;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::version::JavaMinecraftVersion;
 
+use crate::collisions::Collisions;
 use crate::config::GrimConfig;
 use crate::data::{BlockModCause, BlockPlaceContext, PlayerBlockHistory, RotationUpdate};
 use crate::math::{Aabb, Ray, ReachUtils, TrigHandler, Vec3d};
@@ -119,12 +121,19 @@ impl ScaffoldingChecks {
         history: &PlayerBlockHistory,
         current_tick: i32,
         player_pos: Vec3d,
+        last_y: f64,
         yaw: f32,
         pitch: f32,
         last_yaw: f32,
         last_pitch: f32,
         eye_heights: &[f64],
         block_reach: f64,
+        movement_threshold: f64,
+        give_movement_threshold: bool,
+        is_sneaking: bool,
+        wearing_boots: bool,
+        fall_distance: f64,
+        client_version: JavaMinecraftVersion,
         is_creative: bool,
         in_vehicle: bool,
         camera_is_self: bool,
@@ -236,12 +245,80 @@ impl ScaffoldingChecks {
         self.mp_last_pos = Some(ctx.position);
         self.mp_has_placed = true;
 
-        // PositionPlace (`PositionPlace.java:20` exempts scaffolding)
+        // PositionPlace (`PositionPlace.java:20` exempts scaffolding; `BlockPlaceCheck.getCombinedBox` handles weird/buggy boxes)
         if !in_vehicle && !is_scaffolding_item && let Some(face) = ctx.face {
-            let combined = Aabb::unit_at(ctx.position.0.x, ctx.position.0.y, ctx.position.0.z);
+            let against_name = ctx.against_state_id.to_block().name;
+            let is_weird_or_buggy = against_name.ends_with("_fence")
+                || against_name.ends_with("_wall")
+                || against_name.ends_with("_door")
+                || against_name.ends_with("_stairs")
+                || matches!(
+                    against_name,
+                    "lectern"
+                        | "chest"
+                        | "trapped_chest"
+                        | "chorus_plant"
+                        | "kelp"
+                        | "kelp_plant"
+                        | "twisting_vines"
+                        | "twisting_vines_plant"
+                        | "weeping_vines"
+                        | "weeping_vines_plant"
+                        | "redstone_wire"
+                );
+            let combined = if is_weird_or_buggy {
+                // Verbatim `BlockPlaceCheck.java:74-75`: inverted box gives lenience for weird/buggy blocks.
+                Aabb::new(
+                    f64::from(ctx.position.0.x + 1),
+                    f64::from(ctx.position.0.y + 1),
+                    f64::from(ctx.position.0.z + 1),
+                    f64::from(ctx.position.0.x),
+                    f64::from(ctx.position.0.y),
+                    f64::from(ctx.position.0.z),
+                )
+            } else {
+                let unit = Aabb::unit_at(ctx.position.0.x, ctx.position.0.y, ctx.position.0.z);
+                let mut shapes = Vec::new();
+                let _ = Collisions::get_single_block_collision_boxes(
+                    world,
+                    ctx.position.0.x,
+                    ctx.position.0.y,
+                    ctx.position.0.z,
+                    unit,
+                    last_y,
+                    is_sneaking,
+                    wearing_boots,
+                    fall_distance,
+                    in_vehicle,
+                    client_version,
+                    false,
+                    &mut shapes,
+                );
+                let mut comb = unit;
+                for s in shapes {
+                    comb = Aabb::new(
+                        s.min_x.max(comb.min_x),
+                        s.min_y.max(comb.min_y),
+                        s.min_z.max(comb.min_z),
+                        s.max_x.min(comb.max_x),
+                        s.max_y.min(comb.max_y),
+                        s.max_z.min(comb.max_z),
+                    );
+                }
+                comb
+            };
             let min_e = eye_heights.iter().copied().fold(f64::MAX, f64::min);
             let max_e = eye_heights.iter().copied().fold(f64::MIN, f64::max);
-            let eye_box = Aabb::new(player_pos.x, player_pos.y + min_e, player_pos.z, player_pos.x, player_pos.y + max_e, player_pos.z).expand_uniform(0.0002);
+            let thr = if give_movement_threshold { movement_threshold } else { 0.0 };
+            let eye_box = Aabb::new(
+                player_pos.x,
+                player_pos.y + min_e,
+                player_pos.z,
+                player_pos.x,
+                player_pos.y + max_e,
+                player_pos.z,
+            )
+            .expand_uniform(thr);
             if !eye_box.is_intersected(combined) {
                 let bad = match face {
                     BlockDirection::North => eye_box.min_z > combined.min_z,

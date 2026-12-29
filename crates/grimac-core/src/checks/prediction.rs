@@ -255,8 +255,6 @@ impl PredictionChecks {
             {
                 self.flip_player_ground_status = true;
             }
-        } else {
-            self.ground_spoof.reward();
         }
     }
 
@@ -295,6 +293,18 @@ impl PredictionChecks {
             );
             for b in boxes {
                 if new_bb.is_intersected(b) && !self.phase_old_bb.is_intersected(b) {
+                    if client_version <= JavaMinecraftVersion::V_1_8 {
+                        let cx = crate::math::GrimMath::floor((b.min_x + b.max_x) * 0.5);
+                        let cy = crate::math::GrimMath::floor((b.min_y + b.max_y) * 0.5);
+                        let cz = crate::math::GrimMath::floor((b.min_z + b.max_z) * 0.5);
+                        let blk = world.get_block(cx, cy, cz);
+                        if blk.name.ends_with("anvil")
+                            || blk.name == "chest"
+                            || blk.name == "trapped_chest"
+                        {
+                            continue;
+                        }
+                    }
                     let _ = self.phase.flag(flags, "", disable_grim, exp_enabled, true, global_no_setback);
                     return; // Note: intentionally does not update phase_old_bb on flag.
                 }
@@ -354,13 +364,9 @@ impl PredictionChecks {
                 || near_hard_entity;
             if !near {
                 let _ = self.no_fall.flag(flags, "", disable_grim, exp_enabled, true, global_no_setback);
-                if self.no_fall.should_modify_packets(disable_grim, global_no_modify)
-                    && self.no_fall.should_setback(global_no_setback)
-                {
+                if self.no_fall.should_modify_packets(disable_grim, global_no_modify) {
                     rewrite_ground = Some(false);
                 }
-            } else {
-                self.no_fall.reward();
             }
         }
         if self.flip_player_ground_status {

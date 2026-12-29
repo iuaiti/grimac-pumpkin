@@ -559,9 +559,9 @@ impl CompensatedFireworks {
     #[must_use]
     pub fn boost(velocity: Vec3d, look: Vec3d) -> Vec3d {
         Vec3d::new(
-            velocity.x + look.x * 0.1 + (look.x * 1.5 - velocity.x) * 0.5,
-            velocity.y + look.y * 0.1 + (look.y * 1.5 - velocity.y) * 0.5,
-            velocity.z + look.z * 0.1 + (look.z * 1.5 - velocity.z) * 0.5,
+            velocity.x + (look.x * 0.1 + (look.x * 1.5 - velocity.x) * 0.5),
+            velocity.y + (look.y * 0.1 + (look.y * 1.5 - velocity.y) * 0.5),
+            velocity.z + (look.z * 0.1 + (look.z * 1.5 - velocity.z) * 0.5),
         )
     }
 
@@ -581,7 +581,7 @@ impl CompensatedFireworks {
         }
         let unboosted = *client_velocity;
         self.possible_velocities.push(unboosted);
-        let count = self.active.len().min(8);
+        let count = self.active.len();
         for fast_math in 0..=1 {
             let look = crate::math::ReachUtils::get_look(yaw, pitch, trig);
             let mut vel = unboosted;

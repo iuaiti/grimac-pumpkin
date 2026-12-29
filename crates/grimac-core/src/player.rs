@@ -771,6 +771,11 @@ impl GrimPlayer {
                 effect_id,
                 amplifier,
             } => {
+                if entity_id == self.entity_id
+                    && effect_id == crate::collisions::effect_ids::BLINDNESS
+                {
+                    self.checks.sprint.started_sprinting_before_blind = self.physics.is_sprinting;
+                }
                 if let Some(ent) = self.entities.get_entity_mut(entity_id) {
                     ent.potions.insert(effect_id, amplifier);
                 }
@@ -876,10 +881,11 @@ impl GrimPlayer {
             LatencyTask::InitBorder(border) => {
                 self.world.border.center_x = border.center_x;
                 self.world.border.center_z = border.center_z;
-                self.world.border.set_lerp_ticks(
+                self.world.border.set_lerp_for_version(
                     border.old_diameter,
                     border.new_diameter,
                     border.speed_ticks,
+                    self.client_version,
                 );
             }
             LatencyTask::SetRaining(raining) => {

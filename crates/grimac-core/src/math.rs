@@ -844,7 +844,11 @@ impl Aabb {
 
     #[must_use]
     pub fn expand_to_absolute_coordinates(self, x: f64, y: f64, z: f64) -> Self {
-        self.combine_to_minimum(x, y, z)
+        self.expand_to_coordinate(
+            x - (self.min_x + self.max_x) / 2.0,
+            y - (self.min_y + self.max_y) / 2.0,
+            z - (self.min_z + self.max_z) / 2.0,
+        )
     }
 
     #[must_use]
@@ -903,6 +907,17 @@ impl Aabb {
             && other.min_y <= self.max_y
             && other.max_z >= self.min_z
             && other.min_z <= self.max_z
+    }
+
+    /// Strict box intersection without epsilon (`SimpleCollisionBox.intersects`).
+    #[must_use]
+    pub fn intersects_strict(self, other: Self) -> bool {
+        self.min_x < other.max_x
+            && self.max_x > other.min_x
+            && self.min_y < other.max_y
+            && self.max_y > other.min_y
+            && self.min_z < other.max_z
+            && self.max_z > other.min_z
     }
 
     /// Epsilon-shrunk intersection (`SimpleCollisionBox.isIntersected`).
@@ -1026,9 +1041,6 @@ impl Aabb {
     /// `SimpleCollisionBox.getYPointPositions()` for 1.21+ step-up collection.
     #[must_use]
     pub fn y_point_positions(self) -> Vec<f64> {
-        let local_min_x = self.min_x - self.min_x.floor();
-        let local_min_y = self.min_y - self.min_y.floor();
-        let local_min_z = self.min_z - self.min_z.floor();
         let sx = self.max_x - self.min_x;
         let sy = self.max_y - self.min_y;
         let sz = self.max_z - self.min_z;
@@ -1051,19 +1063,18 @@ impl Aabb {
             }
             -1
         };
-        let xb = find_bits(local_min_x, local_min_x + sx);
-        let yb = find_bits(local_min_y, local_min_y + sy);
-        let zb = find_bits(local_min_z, local_min_z + sz);
+        let xb = find_bits(self.min_x, self.max_x);
+        let yb = find_bits(self.min_y, self.max_y);
+        let zb = find_bits(self.min_z, self.max_z);
         if xb < 0 || yb < 0 || zb < 0 {
             return vec![self.min_y, self.max_y];
         }
         if xb == 0 && yb == 0 && zb == 0 {
-            return vec![self.min_y.floor(), self.min_y.floor() + 1.0];
+            return vec![0.0, 1.0];
         }
         let steps = 1_i32 << yb;
-        let base = self.min_y.floor();
         (0..=steps)
-            .map(|i| base + f64::from(i) / f64::from(steps))
+            .map(|i| f64::from(i) / f64::from(steps))
             .collect()
     }
 
@@ -1107,13 +1118,14 @@ impl Aabb {
 
     #[must_use]
     pub fn between_closed(self) -> Vec<BlockPos> {
+        let s = self.sort_const();
         let mut out = Vec::new();
-        let x0 = GrimMath::floor(self.min_x);
-        let y0 = GrimMath::floor(self.min_y);
-        let z0 = GrimMath::floor(self.min_z);
-        let x1 = GrimMath::floor(self.max_x);
-        let y1 = GrimMath::floor(self.max_y);
-        let z1 = GrimMath::floor(self.max_z);
+        let x0 = GrimMath::floor(s.min_x);
+        let y0 = GrimMath::floor(s.min_y);
+        let z0 = GrimMath::floor(s.min_z);
+        let x1 = GrimMath::floor(s.max_x);
+        let y1 = GrimMath::floor(s.max_y);
+        let z1 = GrimMath::floor(s.max_z);
         for z in z0..=z1 {
             for y in y0..=y1 {
                 for x in x0..=x1 {
@@ -1240,9 +1252,19 @@ impl Ray {
 pub struct ReachUtils;
 
 impl ReachUtils {
-    /// Modern (1.13+ / 26.4.1) `ReachUtils.getLook`.
+    /// Version-aware `ReachUtils.getLook` (`<= 1.12.2` legacy vs `1.13+` modern).
     #[must_use]
     pub fn get_look(yaw: f32, pitch: f32, trig: &TrigHandler) -> Vec3d {
+        if trig.client_version <= JavaMinecraftVersion::V_1_12_2 {
+            let yaw_rad = GrimMath::radians(-yaw) - (PI as f32);
+            let pitch_rad = GrimMath::radians(-pitch);
+            let pitch_cos = -trig.cos(pitch_rad);
+            return Vec3d::new(
+                f64::from(trig.sin(yaw_rad) * pitch_cos),
+                f64::from(trig.sin(pitch_rad)),
+                f64::from(trig.cos(yaw_rad) * pitch_cos),
+            );
+        }
         let pitch_rad = GrimMath::radians(pitch);
         let yaw_rad = GrimMath::radians(-yaw);
         let pitch_cos = trig.cos(pitch_rad);
@@ -1324,11 +1346,11 @@ impl ReachUtils {
         ];
 
         let mut best: Option<(Vec3d, BlockDirection)> = None;
-        let mut best_dist_sq = f64::MAX;
+        let mut best_dist_sq = f64::INFINITY;
         for (hit, face) in candidates {
             if let Some(p) = hit {
                 let d_sq = origin.distance_sq(p);
-                if d_sq < best_dist_sq {
+                if best.is_none() || d_sq < best_dist_sq {
                     best_dist_sq = d_sq;
                     best = Some((p, face));
                 }
@@ -1353,7 +1375,7 @@ impl ReachUtils {
 #[derive(Debug, Clone)]
 pub struct RunningMode {
     max_size: usize,
-    queue: VecDeque<f64>,
+    queue: VecDeque<u64>,
     counts: HashMap<u64, usize>,
 }
 
@@ -1380,20 +1402,22 @@ impl RunningMode {
     }
 
     pub fn add(&mut self, value: f64) {
-        let bucket = Self::find_bucket(&self.counts, value).unwrap_or_else(|| value.to_bits());
+        if self.max_size == 0 {
+            return;
+        }
+        // Verbatim `RunningMode.add`: pop evicted canonical key BEFORE scanning `popularityMap`.
         if self.queue.len() >= self.max_size
-            && let Some(old) = self.queue.pop_front()
+            && let Some(old_key) = self.queue.pop_front()
+            && let Some(count) = self.counts.get_mut(&old_key)
         {
-            let old_key = Self::find_bucket(&self.counts, old).unwrap_or_else(|| old.to_bits());
-            if let Some(count) = self.counts.get_mut(&old_key) {
-                if *count <= 1 {
-                    self.counts.remove(&old_key);
-                } else {
-                    *count -= 1;
-                }
+            if *count <= 1 {
+                self.counts.remove(&old_key);
+            } else {
+                *count -= 1;
             }
         }
-        self.queue.push_back(value);
+        let bucket = Self::find_bucket(&self.counts, value).unwrap_or_else(|| value.to_bits());
+        self.queue.push_back(bucket);
         *self.counts.entry(bucket).or_insert(0) += 1;
     }
 

@@ -1,5 +1,7 @@
 //! ALL 9 elytra start-gliding checks ported verbatim from `checks/impl/elytra/*`.
 
+use pumpkin_util::version::JavaMinecraftVersion;
+
 use crate::collisions::effect_ids;
 use crate::config::GrimConfig;
 use crate::entities::CompensatedEntities;
@@ -86,6 +88,10 @@ impl ElytraChecks {
         no_setback: bool,
         no_mod: bool,
     ) -> bool {
+        let ver = ps.client_version;
+        if ver < JavaMinecraftVersion::V_1_9 {
+            return false;
+        }
         let mut cancel = false;
         let mut check_one = |st: &mut CheckState, cond: bool, verbose: &str| {
             if cond && st.flag(flags, verbose, disable, exp, false, no_setback) {
@@ -98,27 +104,46 @@ impl ElytraChecks {
             }
         };
 
-        check_one(&mut self.already_gliding, ps.is_gliding, "");
+        // `PacketEntityAction.java`: `ElytraAlreadyGliding` runs only when `!onGround && !lastOnGround`.
+        if !ps.on_ground && !ps.last_on_ground {
+            check_one(&mut self.already_gliding, ps.is_gliding, "");
+        }
         if !self.freq_exempt {
             check_one(&mut self.frequency, self.freq_this_tick || self.freq_last_tick, "");
             self.freq_this_tick = true;
         }
-        if jump_pressed {
-            check_one(&mut self.input, true, "no release");
-        } else {
-            self.input_pending_glide = true;
+        if ver >= JavaMinecraftVersion::V_1_21_2 {
+            if jump_pressed {
+                check_one(&mut self.input, true, "no release");
+            } else {
+                self.input_pending_glide = true;
+            }
         }
         check_one(&mut self.flying, ps.is_flying, "");
         check_one(&mut self.ground, ps.client_claims_last_on_ground, "");
-        check_one(&mut self.levitation, entities.self_entity.has_potion(effect_ids::LEVITATION), "");
+        if ver >= JavaMinecraftVersion::V_1_16 {
+            check_one(&mut self.levitation, entities.self_entity.has_potion(effect_ids::LEVITATION), "");
+        }
         check_one(&mut self.missing, !can_glide, "");
         check_one(&mut self.vehicle, entities.self_entity.riding.is_some(), "");
-        check_one(&mut self.water, ps.was_touching_water, "");
+        if ver >= JavaMinecraftVersion::V_1_15 {
+            check_one(&mut self.water, ps.was_touching_water, "");
+        }
         cancel
     }
 
-    pub fn on_update_input(&mut self, jump_pressed: bool, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool, no_setback: bool) {
-        if self.input_pending_glide && !jump_pressed
+    pub fn on_update_input(
+        &mut self,
+        jump_pressed: bool,
+        client_version: JavaMinecraftVersion,
+        flags: &mut Vec<FlagEvent>,
+        disable: bool,
+        exp: bool,
+        no_setback: bool,
+    ) {
+        if client_version >= JavaMinecraftVersion::V_1_21_2
+            && self.input_pending_glide
+            && !jump_pressed
             && self.input.flag(flags, "no jump", disable, exp, false, no_setback)
             && self.input.should_setback(no_setback)
         {
@@ -127,11 +152,21 @@ impl ElytraChecks {
         self.input_pending_glide = false;
     }
 
-    /// Mirrors `ElytraInput.java:49-56`: clear/flag stale `input_pending_glide` on flying/tick_end/pong.
-    pub fn on_non_input_tick(&mut self, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool, no_setback: bool) {
+    /// Mirrors `ElytraInput.java:46-52`: on update packet, flag `"no jump"` if `!knownInput.jump()`.
+    pub fn on_non_input_tick(
+        &mut self,
+        jump_pressed: bool,
+        client_version: JavaMinecraftVersion,
+        flags: &mut Vec<FlagEvent>,
+        disable: bool,
+        exp: bool,
+        no_setback: bool,
+    ) {
         if self.input_pending_glide {
             self.input_pending_glide = false;
-            if self.input.flag(flags, "no input", disable, exp, false, no_setback)
+            if client_version >= JavaMinecraftVersion::V_1_21_2
+                && !jump_pressed
+                && self.input.flag(flags, "no jump", disable, exp, false, no_setback)
                 && self.input.should_setback(no_setback)
             {
                 self.pending_setback = true;

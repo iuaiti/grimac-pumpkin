@@ -293,6 +293,7 @@ impl PhysicsState {
         if let Some(riding) = entities.riding_entity() {
             match riding.kind {
                 EntityKind::Boat => 0.0,
+                EntityKind::HappyGhast => (riding.attributes.step_height.get() as f32).max(1.0_f32),
                 _ => riding.attributes.step_height.get() as f32,
             }
         } else {
@@ -374,7 +375,9 @@ impl PhysicsState {
     #[must_use]
     pub fn is_ticking_reliably_for(&self, ticks: i32, camera_is_self: bool, in_vehicle: bool) -> bool {
         camera_is_self
-            && (in_vehicle || !self.uncertainty.last_point_three.has_occurred_since(ticks))
+            && (!self.can_skip_ticks()
+                || in_vehicle
+                || !self.uncertainty.last_point_three.has_occurred_since(ticks))
             && !self.uncertainty.last_vehicle_switch.has_occurred_since(1)
     }
 
@@ -556,19 +559,23 @@ impl UncertaintyHandler {
         self.tick_last_instances();
     }
 
-    /// Mirrors `UncertaintyHandler.checkForHardCollision` (boats, shulkers, happy ghasts).
-    pub fn check_for_hard_collision(&mut self, player_bb: Aabb, threshold: f64, entities: &CompensatedEntities) {
-        let search = player_bb.expand_uniform(threshold + 0.3);
+    /// Mirrors `UncertaintyHandler.checkForHardCollision` (boats, shulkers, happy ghasts, strider-on-strider).
+    pub fn check_for_hard_collision(&mut self, player_bb: Aabb, _threshold: f64, entities: &CompensatedEntities) {
+        let search = player_bb.expand_uniform(1.0);
         let riding_id = entities.self_entity.riding;
+        let riding_kind = entities.riding_entity().map(|r| r.kind);
+        let riding_boat = riding_kind == Some(EntityKind::Boat);
+        let riding_strider = riding_kind == Some(EntityKind::Strider);
         for (id, e) in &entities.entity_map {
-            if Some(*id) == riding_id {
+            if Some(*id) == riding_id || e.riding == riding_id && riding_id.is_some() {
                 continue;
             }
-            if matches!(
+            let hard = matches!(
                 e.kind,
                 EntityKind::Boat | EntityKind::Shulker | EntityKind::HappyGhast
-            ) && e.possible_collision_boxes().is_collided(search)
-            {
+            ) || (riding_strider && e.kind == EntityKind::Strider)
+                || (riding_boat && e.is_living);
+            if hard && e.possible_collision_boxes().is_collided(search) {
                 self.last_hard_colliding_lerping_entity.reset();
                 return;
             }
@@ -796,9 +803,11 @@ impl PointThreeEstimator {
     }
 
     #[must_use]
-    pub const fn is_certainly_stuck_vertically(&self, ps: &PhysicsState, data: &VectorData) -> bool {
-        self.stuck_vertically
-            || (ps.min_stuck_speed_multiplier_mask != 0 && data.stuck_speed_multiplier.y < 1.0)
+    pub fn is_certainly_stuck_vertically(&self, ps: &PhysicsState, data: &VectorData) -> bool {
+        (self.stuck_vertically
+            || (ps.min_stuck_speed_multiplier_mask != 0 && data.stuck_speed_multiplier.y < 1.0))
+            && !self.controls_vertical_movement(ps)
+            && self.can_predict_next_vertical_movement()
     }
 
     #[must_use]
@@ -974,6 +983,7 @@ impl PointThreeEstimator {
                 world,
                 entities,
                 wearing_boots,
+                config.force_stuck_speed,
             );
             for mult in &stuck_mults {
                 let movement = to_zero.mul_components(mult.x, mult.y, mult.z);
@@ -1148,8 +1158,8 @@ impl PointThreeEstimator {
             ps.x,
             ps.y - t,
             ps.z,
-            0.6 + 2.0 * t as f32,
-            1.8 + 2.0 * t as f32,
+            0.6_f32 * scale + 2.0 * t as f32,
+            1.8_f32 * scale + 2.0 * t as f32,
         );
         self.is_near_fluid = false;
         self.is_near_horiz_flow = false;
@@ -1217,12 +1227,13 @@ impl SneakingEstimator {
         if !checked {
             return;
         }
-        let true_friction = if ps.was_touching_lava {
-            0.5_f64
+        // Exact `SneakingEstimator.java:53-57`: `gliding > water > lava > friction`
+        let true_friction = if ps.is_gliding {
+            1.0_f64
         } else if ps.was_touching_water {
             0.96_f64
-        } else if ps.is_gliding {
-            1.0_f64
+        } else if ps.was_touching_lava {
+            0.5_f64
         } else {
             f64::from(ps.friction)
         };
@@ -1334,6 +1345,7 @@ impl ModernInputTransformer {
 
     /// ModernInputTransformer.transformInputsToVector (1.21.5+).
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     fn modern_transform(
         sideways: f32,
         _vertical: f32,
@@ -1752,14 +1764,16 @@ impl PlayerBaseTick {
         attr.recalculate();
     }
 
-    pub fn update_fluid_interaction(
+    pub fn update_fluid_interaction_ex(
         ps: &mut PhysicsState,
         world: &CompensatedWorld,
         entities: &CompensatedEntities,
+        rotate_was_eye_in_water: bool,
     ) {
         let aabb = ps.bounding_box.expand_uniform(-0.001);
-        // 26.3+ `EntityFluidInteraction` compares fluid top against un-shrunk `bounding_box.min_y`.
-        let base_min_y = if ps.client_version >= JavaMinecraftVersion::V_26_3 {
+        // Exact `EntityFluidInteraction.java:70`: `>= 26.1` compares fluid height against un-shrunk `bounding_box.min_y`.
+        let is_26_1_plus = ps.client_version >= JavaMinecraftVersion::V_26_1;
+        let height_base_min_y = if is_26_1_plus {
             ps.bounding_box.min_y
         } else {
             aabb.min_y
@@ -1773,6 +1787,8 @@ impl PlayerBaseTick {
 
         let mut water_h = 0.0_f64;
         let mut lava_h = 0.0_f64;
+        let mut touched_water = false;
+        let mut touched_lava = false;
         let mut water_flow = Vec3d::ZERO;
         let mut water_count = 0_usize;
         let mut lava_flow = Vec3d::ZERO;
@@ -1788,21 +1804,20 @@ impl PlayerBaseTick {
             !ps.is_flying
         };
 
-        let height_base_min_y = if ps.client_version >= JavaMinecraftVersion::V_26_3 {
-            base_min_y
+        let unloaded = if is_26_1_plus {
+            world.are_chunks_unloaded_at(min_x - 1, min_y, min_z - 1, max_x + 1, max_y, max_z + 1)
         } else {
-            aabb.min_y
+            world.are_chunks_unloaded_at(min_x, min_y, min_z, max_x, max_y, max_z)
         };
-        if !world.are_chunks_unloaded_at(min_x, min_y, min_z, max_x, max_y, max_z) {
+        if !unloaded {
             for x in min_x..=max_x {
                 for y in min_y..=max_y {
                     for z in min_z..=max_z {
                         let wh = world.get_water_fluid_level_at(x, y, z);
                         if wh > 0.0_f32 {
                             let top = f64::from(y) + f64::from(wh);
-                            // Verbatim `EntityFluidInteraction.java:84` (26.3+: unshrunk min_y)
-                            // & `PlayerBaseTick.java:530` (<=1.21.11: shrunk aabb.min_y).
                             if top >= aabb.min_y {
+                                touched_water = true;
                                 water_h = water_h.max(top - height_base_min_y);
                                 if is_pushed_by_fluid {
                                     let mut flow = world.get_fluid_flow_versioned(x, y, z, ps.client_version);
@@ -1818,6 +1833,7 @@ impl PlayerBaseTick {
                         if lh > 0.0_f32 {
                             let top = f64::from(y) + f64::from(lh);
                             if top >= aabb.min_y {
+                                touched_lava = true;
                                 lava_h = lava_h.max(top - height_base_min_y);
                                 if is_pushed_by_fluid {
                                     let mut flow = world.get_fluid_flow_versioned(x, y, z, ps.client_version);
@@ -1836,14 +1852,20 @@ impl PlayerBaseTick {
 
         ps.fluid_height_water = water_h;
         ps.fluid_height_lava = lava_h;
-        ps.was_touching_water = water_h > 0.0 && !is_boat;
-        ps.was_touching_lava = lava_h > 0.0;
+        ps.was_touching_water = if is_26_1_plus {
+            touched_water
+        } else {
+            touched_water && !is_boat
+        };
+        ps.was_touching_lava = touched_lava;
         if ps.was_touching_water && ps.client_version < JavaMinecraftVersion::V_26_4 {
             ps.fall_distance = 0.0;
         }
 
-        // Eye fluid check: keep `was_eye_in_water` 1 tick behind current `eye_in_water_current` (`PlayerBaseTick.java:63,118`).
-        ps.was_eye_in_water = ps.eye_in_water_current;
+        // Rotate `was_eye_in_water` ONLY during `do_base_tick` (NOT on mid-move fluid update!).
+        if rotate_was_eye_in_water {
+            ps.was_eye_in_water = ps.eye_in_water_current;
+        }
         let eye_y = ps.last_y + ps.current_eye_height(entities);
         let ex = GrimMath::floor(ps.last_x);
         let ey = GrimMath::floor(eye_y);
@@ -1855,7 +1877,8 @@ impl PlayerBaseTick {
             if wl <= 0.0_f32 {
                 return f64::NEG_INFINITY;
             }
-            if ps.client_version >= JavaMinecraftVersion::V_26_1
+            if ps.client_version >= JavaMinecraftVersion::V_26_3
+                && world.is_water_source_block(x, y, z)
                 && world.get_block_state(x, y + 1, z).is_side_solid(BlockDirection::Down)
             {
                 f64::from(y) + 1.0
@@ -1865,7 +1888,7 @@ impl PlayerBaseTick {
         };
         let eye_water_top = water_top_for_eye(ex, ey, ez);
         ps.eye_in_water_current = ef.id == Fluid::WATER.id
-            && if ps.client_version >= JavaMinecraftVersion::V_26_3 {
+            && if is_26_1_plus {
                 eye_y <= eye_water_top
             } else {
                 eye_y < eye_water_top
@@ -1880,19 +1903,21 @@ impl PlayerBaseTick {
         };
 
         if ps.client_version < JavaMinecraftVersion::V_26_4 {
-            // `<= 26.3` (`PlayerBaseTick.java:436-464` & `EntityFluidInteraction.java:267`):
-            // apply water and lava pushing separately, recording `base_tick_water_pushing` BEFORE `0.0045` bump!
-            let min_len_sq = if ps.client_version >= JavaMinecraftVersion::V_26_3 {
-                f64::from(1.0E-5_f32)
-            } else {
-                0.0
-            };
+            // `<= 26.3` (`PlayerBaseTick.java:436-464` & `EntityFluidInteraction.java:256-267`):
             let apply_single = |ps: &mut PhysicsState, flow: Vec3d, count: usize, mult: f64| {
-                if count > 0 && flow.length_sq() > min_len_sq {
-                    let mut v = flow * (1.0 / count as f64);
-                    if in_vehicle {
-                        v = v.normalize_vanilla_versioned(ps.client_version);
-                    }
+                let len_ok = if is_26_1_plus {
+                    flow.length_sq() >= f64::from(1.0E-5_f32)
+                } else {
+                    flow.length_sq() > 0.0
+                };
+                if count > 0 && len_ok {
+                    let mut v = if in_vehicle && is_26_1_plus {
+                        flow.normalize_vanilla_versioned(ps.client_version)
+                    } else if in_vehicle {
+                        (flow * (1.0 / count as f64)).normalize_vanilla_versioned(ps.client_version)
+                    } else {
+                        flow * (1.0 / count as f64)
+                    };
                     v *= mult;
                     ps.base_tick_water_pushing += v;
                     if ps.client_velocity.x.abs() < 0.003
@@ -1943,6 +1968,14 @@ impl PlayerBaseTick {
                 ps.base_tick_applied += total_impulse;
             }
         }
+    }
+
+    pub fn update_fluid_interaction(
+        ps: &mut PhysicsState,
+        world: &CompensatedWorld,
+        entities: &CompensatedEntities,
+    ) {
+        Self::update_fluid_interaction_ex(ps, world, entities, true);
     }
 
     /// `PlayerBaseTick.updateInWaterStateAndDoWaterCurrentPushing` called mid-move on
@@ -2286,13 +2319,12 @@ impl MovementCheckRunner {
             }
         }
 
-        // 4. Tick pistons / shulkers / hard-colliding entities / entity interpolations
+        // 4. Tick pistons / shulkers / entity interpolations
         let (px, py, pz, bounces) = world.tick_pistons_and_shulkers(ps.bounding_box);
         ps.uncertainty.tick_start_of_tick();
         ps.uncertainty.push_piston(px, py, pz);
         ps.uncertainty.slime_piston_bounces = bounces;
         let threshold = ps.movement_threshold();
-        ps.uncertainty.check_for_hard_collision(ps.bounding_box, threshold, entities);
         let reliable = ps.is_ticking_reliably_for(3, true, in_vehicle);
         entities.tick_interpolations(reliable, last_tx_received);
 
@@ -2355,9 +2387,8 @@ impl MovementCheckRunner {
             return outcome;
         }
 
-        // 7. Speed & gravity
+        // 7. Speed & gravity (powder snow runs AFTER movement per `MovementCheckRunner.java:564`)
         if !in_vehicle {
-            PlayerBaseTick::update_powder_snow(ps, world, entities);
             ps.speed = entities.self_entity.attributes.movement_speed.get();
             if ps.has_gravity != ps.player_entity_has_gravity {
                 ps.point_three.gravity_changed = true;
@@ -2442,9 +2473,15 @@ impl MovementCheckRunner {
                         .get_block_collision_shapes_at(&above_pos)
                         .map(|s| s.max.y)
                         .fold(0.0_f64, f64::max);
-                    if (f64::from(bp.0.y) + 1.0 - ps.last_y).abs() <= threshold
-                        || (above_h > 0.0 && (f64::from(bp.0.y) + 1.0 + above_h - ps.last_y).abs() <= threshold)
-                    {
+                    // Exact `MovementCheckRunner.java:436-440`: full block above slime does NOT trigger slime!
+                    let eff_h = if above_h > 0.0 && above_h < 1.0 {
+                        1.0 + above_h
+                    } else if above_h >= 1.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    if eff_h > 0.0 && (f64::from(bp.0.y) + eff_h - ps.last_y).abs() <= threshold {
                         ps.uncertainty.is_stepping_on_slime = true;
                         ps.uncertainty.is_stepping_on_bouncy_block = true;
                     }
@@ -2481,9 +2518,16 @@ impl MovementCheckRunner {
                 "ice" | "packed_ice" | "blue_ice" | "frosted_ice" | "brittle_ice" => {
                     ps.uncertainty.is_stepping_on_ice = true;
                 }
+                "packed_ice_bricks" | "chiseled_packed_ice"
+                    if ps.client_version < JavaMinecraftVersion::V_26_4 =>
+                {
+                    ps.uncertainty.is_stepping_on_ice = true;
+                }
                 _ => {}
             }
         }
+        // Check hard collisions AFTER vehicle switch updated `ps.bounding_box` (`MovementCheckRunner.java:483`)
+        ps.uncertainty.check_for_hard_collision(ps.bounding_box, threshold, entities);
         ps.uncertainty.this_tick_slime_block_uncertainty = ps.uncertainty.next_tick_slime_block_uncertainty;
         ps.uncertainty.next_tick_slime_block_uncertainty = 0.0;
 
@@ -2535,10 +2579,9 @@ impl MovementCheckRunner {
             ps.sneaking_speed_multiplier = entities.self_entity.attributes.sneaking_speed.get() as f32;
             ps.vertical_collision = false;
 
-            // Ground riptide pre-push
+            // Ground riptide pre-push (`MovementCheckRunner.java:540-546, 738-747`)
             if ps.last_on_ground && packet_state.trying_to_riptide {
                 let rip_level = inv.held_item().riptide_level.max(inv.off_hand().riptide_level);
-                let rip_vec = riptide_velocity(rip_level, ps.yaw, ps.pitch, ps.vertical_collision, &ps.trig);
                 let mut dummy_step = false;
                 let (push, _) = Collisions::collide_ex(
                     world,
@@ -2560,7 +2603,8 @@ impl MovementCheckRunner {
                     |_, _, _| false,
                 );
                 ps.vertical_collision = push.y != (1.199_999_9_f32 as f64);
-                let base_y = ps.client_velocity.y + rip_vec.y;
+                let rip_vec = riptide_velocity(rip_level, ps.yaw, ps.pitch, ps.vertical_collision, &ps.trig);
+                let base_y = rip_vec.y;
                 if (ps.actual_movement.y - base_y - push.y).abs() < (ps.actual_movement.y - base_y).abs() {
                     let unc = rip_vec.y.abs() + ps.client_velocity.y.max(0.0);
                     ps.uncertainty.this_tick_slime_block_uncertainty = unc;
@@ -2596,38 +2640,55 @@ impl MovementCheckRunner {
                 on_exp_analysis,
                 on_noslow_analysis,
             );
+            PlayerBaseTick::update_powder_snow(ps, world, entities);
             PlayerBaseTick::update_player_pose(ps, world, entities, inv);
         } else {
-            was_checked = true;
-            ps.depth_strider_level = 0.0;
-            PlayerBaseTick::do_base_tick(ps, world, entities, inv, packet_state);
-            ticker::MovementTicker::run_vehicle_tick(
-                ps,
-                world,
-                entities,
-                packet_state,
-                vehicle_data,
-                fireworks,
-                inv,
-                config,
-                likely_kb,
-                first_bread_kb,
-                likely_exp,
-                first_bread_exp,
-                kb_offset_to_flag,
-                exp_offset_to_flag,
-                has_required_setback_tick1,
-                on_kb_analysis,
-                on_exp_analysis,
-                on_noslow_analysis,
-            );
+            // `MovementCheckRunner.java:566-596`: only check supported controllable vehicles;
+            // Minecarts / Llamas / unknown entities are exempt (`was_checked = false`).
+            let supported_vehicle = entities.riding_entity().is_some_and(|r| {
+                matches!(
+                    r.kind,
+                    EntityKind::Boat
+                        | EntityKind::Nautilus
+                        | EntityKind::Camel
+                        | EntityKind::HappyGhast
+                        | EntityKind::Horse
+                        | EntityKind::Pig
+                        | EntityKind::Strider
+                )
+            });
+            if supported_vehicle {
+                was_checked = true;
+                ps.depth_strider_level = 0.0;
+                PlayerBaseTick::do_base_tick(ps, world, entities, inv, packet_state);
+                ticker::MovementTicker::run_vehicle_tick(
+                    ps,
+                    world,
+                    entities,
+                    packet_state,
+                    vehicle_data,
+                    fireworks,
+                    inv,
+                    config,
+                    likely_kb,
+                    first_bread_kb,
+                    likely_exp,
+                    first_bread_exp,
+                    kb_offset_to_flag,
+                    exp_offset_to_flag,
+                    has_required_setback_tick1,
+                    on_kb_analysis,
+                    on_exp_analysis,
+                    on_noslow_analysis,
+                );
+            }
         }
 
         // 26. Offset & post-check (BEFORE end-of-tick state rotation!)
         let raw_offset = ps.predicted_velocity.vector.distance(ps.actual_movement);
         let boost_active = entities
             .riding_entity()
-            .is_some_and(|r| r.current_boost_time < r.boost_time_max + 20 && r.boost_time_max > 0);
+            .is_some_and(|r| r.current_boost_time < r.boost_time_max + 20);
         let offset = ps.uncertainty.reduce_offset(raw_offset, in_vehicle, boost_active);
 
         if packet_state.trying_to_riptide != client_claims_riptide {
@@ -2738,6 +2799,25 @@ impl MovementCheckRunner {
             && outcome.stuck_prev_index != ps.predicted_velocity.stuck_speed_multiplier.index;
         ps.last_packet_was_ground_packet = ps.on_ground_uncertain;
         ps.on_ground_uncertain = false;
+        // Verbatim `PredictionEngineRideableUtils.applyPendingJumps` (`MovementCheckRunner.java:727`).
+        while let Some((jump_boost, vid)) = vehicle_data.pending_jumps.pop_front() {
+            if let Some(riding) = entities.entity_map.get_mut(&vid) {
+                let can_jump = match riding.kind {
+                    EntityKind::Horse => riding.has_saddle,
+                    EntityKind::Camel => riding.has_saddle && riding.dash_cooldown <= 0 && ps.on_ground,
+                    EntityKind::Nautilus => riding.has_saddle && riding.dash_cooldown <= 0,
+                    _ => false,
+                };
+                if can_jump {
+                    let jb = jump_boost.max(0);
+                    riding.jump_power = if jb >= 90 {
+                        1.0_f32
+                    } else {
+                        0.4_f32 + 0.4_f32 * jb as f32 / 90.0_f32
+                    };
+                }
+            }
+        }
         vehicle_data.vehicle_forward = vehicle_data.next_vehicle_forward.clamp(-0.98, 0.98);
         vehicle_data.vehicle_horizontal = vehicle_data.next_vehicle_horizontal.clamp(-0.98, 0.98);
         entities.tick_dashables();

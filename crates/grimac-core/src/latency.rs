@@ -216,8 +216,6 @@ pub struct SentPing {
     pub channel: PingChannel,
 }
 
-const MAX_SENT_PING_QUEUE: usize = 512;
-
 /// Transaction ID counter, smoothed ping/jitter measurement, and `TransactionOrder` validation.
 pub struct TransactionTracker {
     pub join_time_ms: u64,
@@ -323,9 +321,6 @@ impl TransactionTracker {
         }
         let now_ns = now_nanos();
         if let Ok(mut q) = self.sent_queue.lock() {
-            while q.len() >= MAX_SENT_PING_QUEUE {
-                let _ = q.pop_front();
-            }
             q.push_back(SentPing {
                 id: short_id,
                 sent_ns: now_ns,

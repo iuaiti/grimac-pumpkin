@@ -78,6 +78,7 @@ impl CrashChecks {
         has_pos: bool,
         has_rot: bool,
         last_was_tp: bool,
+        is_vehicle_move: bool,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
         exp: bool,
@@ -94,14 +95,15 @@ impl CrashChecks {
                 true,
                 no_setback,
             );
-            return (true, true);
+            return (true, !no_setback);
         }
-        if !last_was_tp
+        if !is_vehicle_move
+            && !last_was_tp
             && has_pos
             && (x.abs() > HARD_CODED_BORDER || z.abs() > HARD_CODED_BORDER || y.abs() > f64::from(i32::MAX))
         {
             let _ = self.a.flag(flags, "", disable, exp, true, no_setback);
-            return (true, true);
+            return (true, !no_setback);
         }
         (false, false)
     }
@@ -163,16 +165,17 @@ impl CrashChecks {
         exp: bool,
         no_mod: bool,
     ) -> bool {
+        // Verbatim `CrashH.java`: Java `String.length()` counts UTF-16 code units!
         let max_len = if can_use_gm_blocks { 32_500 } else { 256 };
-        let len = text.len();
+        let len = text.encode_utf16().count();
         if len > max_len {
             let cancel = self.h.should_modify_packets(disable, no_mod);
             let _ = self.h.flag(flags, format!("length={len}"), disable, exp, false, true);
             return cancel;
         }
         if len > 64 {
-            let space = text.find(' ');
-            if space.is_none() || space.is_some_and(|idx| idx >= 64) {
+            let space_utf16 = text.find(' ').map(|byte_idx| text[..byte_idx].encode_utf16().count());
+            if space_utf16.is_none() || space_utf16.is_some_and(|idx| idx >= 64) {
                 let cancel = self.h.should_modify_packets(disable, no_mod);
                 let _ = self.h.flag(flags, format!("invalid length={len}"), disable, exp, false, true);
                 return cancel;

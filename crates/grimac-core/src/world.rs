@@ -295,10 +295,16 @@ impl CompensatedWorldBorder {
         self.extent = BorderExtent::Static { size: diameter };
     }
 
-    pub fn set_lerp_ticks(&mut self, old_diameter: f64, new_diameter: f64, speed_ticks: i64) {
+    pub fn set_lerp_for_version(
+        &mut self,
+        old_diameter: f64,
+        new_diameter: f64,
+        speed_ticks: i64,
+        client_version: JavaMinecraftVersion,
+    ) {
         if speed_ticks <= 0 || old_diameter == new_diameter {
             self.set_size(new_diameter);
-        } else {
+        } else if client_version >= JavaMinecraftVersion::V_1_21_11 {
             self.extent = BorderExtent::TickBasedMoving {
                 from: old_diameter,
                 to: new_diameter,
@@ -307,7 +313,25 @@ impl CompensatedWorldBorder {
                 size: old_diameter,
                 previous_size: old_diameter,
             };
+        } else {
+            let now = now_millis();
+            let duration_ms = (speed_ticks as u64).saturating_mul(50);
+            self.extent = BorderExtent::RealTimeMoving {
+                from: old_diameter,
+                to: new_diameter,
+                start_ms: now,
+                end_ms: now.saturating_add(duration_ms),
+            };
         }
+    }
+
+    pub fn set_lerp_ticks(&mut self, old_diameter: f64, new_diameter: f64, speed_ticks: i64) {
+        self.set_lerp_for_version(
+            old_diameter,
+            new_diameter,
+            speed_ticks,
+            JavaMinecraftVersion::V_26_4_1,
+        );
     }
 
     pub fn tick(&mut self) {
@@ -657,18 +681,27 @@ impl CompensatedWorld {
         (fluid.id, h)
     }
 
-    /// Mirrors `Materials.isSolidBlockingBlacklist` for 1.16+ (`true` = does NOT block fluid flow).
+    /// Mirrors `Materials.isSolidBlockingBlacklist` (`true` = does NOT block fluid flow).
     #[must_use]
-    pub fn is_solid_blocking_blacklist(block: &'static Block, state: &'static BlockState) -> bool {
+    pub fn is_solid_blocking_blacklist_versioned(
+        block: &'static Block,
+        state: &'static BlockState,
+        client_version: JavaMinecraftVersion,
+    ) -> bool {
         if state.is_air() || state.is_liquid() {
             return true;
         }
         let name = block.name;
-        if name.ends_with("_sign")
-            || name.ends_with("_banner")
-            || name.ends_with("_carpet")
+        if name.ends_with("_banner") {
+            return client_version >= JavaMinecraftVersion::V_1_13
+                && client_version < JavaMinecraftVersion::V_1_16;
+        }
+        // Signs and pressure plates block fluid flow in vanilla (`Materials.java:315-335`).
+        if name.ends_with("_sign") || name.ends_with("_pressure_plate") {
+            return false;
+        }
+        if name.ends_with("_carpet")
             || name.ends_with("_button")
-            || name.ends_with("_pressure_plate")
             || name.ends_with("rail")
             || name.ends_with("_sapling")
             || name.ends_with("torch")
@@ -678,6 +711,12 @@ impl CompensatedWorld {
             return true;
         }
         !state.is_solid()
+    }
+
+    /// Mirrors `Materials.isSolidBlockingBlacklist` for 1.16+ (`true` = does NOT block fluid flow).
+    #[must_use]
+    pub fn is_solid_blocking_blacklist(block: &'static Block, state: &'static BlockState) -> bool {
+        Self::is_solid_blocking_blacklist_versioned(block, state, JavaMinecraftVersion::V_26_4_1)
     }
 
     /// Check whether `(x + dir.x, y, z + dir.z)` presents a solid face to falling fluid (`FluidTypeFlowing.isSolidFace`).
@@ -798,7 +837,8 @@ impl CompensatedWorld {
             return door_dir.opposite() == dir;
         }
         if name.ends_with("_stairs") {
-            return sid.to_state().is_side_solid(dir.opposite());
+            // Exact `FluidTypeFlowing.java:207-208` + `DynamicStair.isSideFull`: passes `dir`, NOT `dir.opposite()`.
+            return sid.to_state().is_side_solid(dir);
         }
         sid.to_state().is_full_cube()
     }
@@ -850,7 +890,7 @@ impl CompensatedWorld {
             let mut flow = 0.0_f32;
             if adj == 0.0 {
                 let nst = self.get_block_state(nx, y, nz);
-                if Self::is_solid_blocking_blacklist(nst.id.to_block(), nst)
+                if Self::is_solid_blocking_blacklist_versioned(nst.id.to_block(), nst, client_version)
                     && affects_flow(nx, y - 1, nz)
                 {
                     let adj_below = own_same(nx, y - 1, nz);
@@ -870,6 +910,7 @@ impl CompensatedWorld {
         let mut vec = Vec3d::new(vx, 0.0, vz);
         let block_name = id.to_block().name;
         if (block_name == "water" || block_name == "lava") && state.falling {
+            let above_fluid_id = Fluid::of_block_state(self.get_block_state_id(x, y + 1, z)).id;
             let solid_side = [
                 BlockDirection::North,
                 BlockDirection::East,
@@ -879,7 +920,7 @@ impl CompensatedWorld {
             .into_iter()
             .any(|dir| {
                 self.is_fluid_solid_face(x, y, z, fluid.id, dir, client_version)
-                    || self.is_fluid_solid_face(x, y + 1, z, fluid.id, dir, client_version)
+                    || self.is_fluid_solid_face(x, y + 1, z, above_fluid_id, dir, client_version)
             });
             if solid_side {
                 vec = vec.normalize_vanilla_versioned(client_version).add_xyz(0.0, -6.0, 0.0);
@@ -1079,7 +1120,9 @@ impl CompensatedWorld {
                 mod_x = mod_x.max(dx);
                 mod_y = mod_y.max(dy);
                 mod_z = mod_z.max(dz);
-                player_box = player_box.expand_min(-dx, -dy, -dz).expand_max(dx, dy, dz);
+                player_box = player_box
+                    .expand_min(-mod_x, -mod_y, -mod_z)
+                    .expand_max(mod_x, mod_y, mod_z);
                 if piston.has_slime_block {
                     bounces.push(piston.direction);
                 }
@@ -1088,10 +1131,46 @@ impl CompensatedWorld {
 
         for shulker in &self.open_shulker_boxes {
             if let Some(pos) = shulker.block_pos {
-                let b = Aabb::unit_at(pos.0.x, pos.0.y, pos.0.z);
+                let sid = self.get_block_state_id(pos.0.x, pos.0.y, pos.0.z);
+                let blk = sid.to_block();
+                let facing = match blk.get_property(sid, PropertyKey::Facing) {
+                    Some(Property::Facing(f)) => f,
+                    _ => Facing::Up,
+                };
+                let mut b = Aabb::unit_at(pos.0.x, pos.0.y, pos.0.z);
+                let (sx, sy, sz) = match facing {
+                    Facing::Down => {
+                        b.min_y -= 1.0;
+                        (0.0, 0.51, 0.0)
+                    }
+                    Facing::Up => {
+                        b.max_y += 1.0;
+                        (0.0, 0.51, 0.0)
+                    }
+                    Facing::North => {
+                        b.min_z -= 1.0;
+                        (0.0, 0.0, 0.51)
+                    }
+                    Facing::South => {
+                        b.max_z += 1.0;
+                        (0.0, 0.0, 0.51)
+                    }
+                    Facing::West => {
+                        b.min_x -= 1.0;
+                        (0.51, 0.0, 0.0)
+                    }
+                    Facing::East => {
+                        b.max_x += 1.0;
+                        (0.51, 0.0, 0.0)
+                    }
+                };
                 if b.is_collided(player_box) {
-                    mod_y = mod_y.max(0.51);
-                    player_box = player_box.expand_max(0.0, 0.51, 0.0);
+                    mod_x = mod_x.max(sx);
+                    mod_y = mod_y.max(sy);
+                    mod_z = mod_z.max(sz);
+                    player_box = player_box
+                        .expand_min(-mod_x, -mod_y, -mod_z)
+                        .expand_max(mod_x, mod_y, mod_z);
                 }
             }
         }

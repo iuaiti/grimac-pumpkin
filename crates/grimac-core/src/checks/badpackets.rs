@@ -4,9 +4,12 @@
 
 use std::collections::VecDeque;
 
+use pumpkin_util::version::JavaMinecraftVersion;
+
 use crate::config::GrimConfig;
 use crate::data::DiggingAction;
 use crate::latency::now_millis;
+use crate::math::GrimMath;
 use crate::punishment::PunishmentManager;
 
 use super::{CheckMeta, CheckState, FlagEvent};
@@ -51,7 +54,8 @@ pub struct BadPacketsChecks {
     pub s: CheckState, // window confirmation not accepted
     pub t: CheckState, // spectate entity not spectator
     pub u: CheckState, // legacy 1.8 use item
-    pub v: CheckState, // slow move (canSkipTicks-only)
+    pub v: CheckState, // slow move (`!canSkipTicks()`)
+    v_no_reminder_ticks: i32,
     pub w: CheckState, // invalid flying flags byte
     pub x: CheckState, // extra input actions
     x_sprint: bool,
@@ -121,6 +125,7 @@ impl BadPacketsChecks {
             t: bp_meta("BadPacketsT", "grim.badpackets.spectate_interact_not_spectator", "Tried to spectate an entity while not in spectator mode", false),
             u: bp_meta("BadPacketsU", "grim.badpackets.invalid_block_placement", "Sent impossible use item packet", false),
             v: bp_meta("BadPacketsV", "grim.badpackets.slow_move", "Did not move far enough", true),
+            v_no_reminder_ticks: 0,
             w: bp_meta("BadPacketsW", "grim.badpackets.invalid_flying_flags", "Sent invalid flag byte in flying packet", false),
             x: bp_meta("BadPacketsX", "grim.badpackets.extra_input_actions", "Sent duplicate sneak or sprint input actions before the next movement packet", true),
             x_sprint: false,
@@ -147,18 +152,18 @@ impl BadPacketsChecks {
 
     pub fn on_respawn(&mut self) {
         self.e_no_reminder_ticks = 0;
+        self.v_no_reminder_ticks = 0;
         self.m_menu = false;
         self.f_exempt_next = true;
     }
 
-    pub fn on_teleport_reset(&mut self) {
-        self.e_no_reminder_ticks = 0;
-        self.f_exempt_next = true;
-    }
+    /// Teleports do NOT wipe `BadPacketsE.noReminderTicks` or `BadPacketsF.exempt` (`BadPacketsE.java`, `BadPacketsF.java`).
+    pub fn on_teleport_reset(&mut self) {}
 
     pub fn on_world_change(&mut self) {
         self.h_last_sequence = 0;
         self.e_no_reminder_ticks = 0;
+        self.v_no_reminder_ticks = 0;
         self.f_exempt_next = true;
     }
 
@@ -210,48 +215,95 @@ impl BadPacketsChecks {
         false
     }
 
-    /// `BadPacketsW` (26.4.1 allowed bits: `0b11`). Returns sanitized flag byte if rewritten.
+    /// `BadPacketsW` (`BadPacketsW.java`: `< 1.21.2` allows `0b01`, `>= 1.21.2` allows `0b11`).
+    /// Returns sanitized flag byte if rewritten.
     pub fn on_flying_flags(
         &mut self,
         raw_flags: u8,
+        client_version: JavaMinecraftVersion,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
         exp: bool,
         no_mod: bool,
     ) -> Option<u8> {
-        const ALLOWED: u8 = 0b0000_0011;
-        if (raw_flags & !ALLOWED) != 0
+        let on_ground_only = client_version < JavaMinecraftVersion::V_1_21_2;
+        let allowed: u8 = if on_ground_only { 0b0000_0001 } else { 0b0000_0011 };
+        if (raw_flags & !allowed) != 0
             && self.w.flag(flags, format!("flags={raw_flags}"), disable, exp, false, true)
             && self.w.should_modify_packets(disable, no_mod)
         {
-            Some(raw_flags & ALLOWED)
+            if on_ground_only {
+                Some(u8::from(raw_flags != 0))
+            } else {
+                Some(raw_flags & allowed)
+            }
         } else {
             None
         }
     }
 
-    /// `BadPacketsE` & `BadPacketsR` position counters.
+    /// `BadPacketsE` & `BadPacketsR` position counters (`BadPacketsE.java`: `<= 1.8` max 20, `>= 1.9` max 19).
+    #[allow(clippy::too_many_arguments)]
     pub fn on_flying(
         &mut self,
         has_pos: bool,
         last_was_tp: bool,
         in_vehicle: bool,
+        client_version: JavaMinecraftVersion,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
         exp: bool,
     ) {
-        if has_pos || last_was_tp || in_vehicle {
+        if has_pos {
             self.e_no_reminder_ticks = 0;
-            if has_pos && !in_vehicle {
-                self.r_positions += 1;
-            } else if in_vehicle {
-                self.r_positions += 1;
-            }
-        } else {
+            self.r_positions += 1;
+        } else if in_vehicle {
+            self.e_no_reminder_ticks = 0;
+            self.r_positions += 1;
+        } else if !last_was_tp {
             self.e_no_reminder_ticks += 1;
-            if self.e_no_reminder_ticks > 21 {
+            let max_no_reminder = if client_version <= JavaMinecraftVersion::V_1_8 { 20 } else { 19 };
+            if self.e_no_reminder_ticks > max_no_reminder {
                 let _ = self.e.flag(flags, format!("ticks={}", self.e_no_reminder_ticks), disable, exp, false, true);
             }
+        }
+    }
+
+    /// `BadPacketsV` (`BadPacketsV.java`: active when `!canSkipTicks()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_flying_v(
+        &mut self,
+        has_pos: bool,
+        can_skip_ticks: bool,
+        last_teleport_since_1: bool,
+        last_x: f64,
+        last_y: f64,
+        last_z: f64,
+        pos_x: f64,
+        pos_y: f64,
+        pos_z: f64,
+        movement_threshold: f64,
+        client_version: JavaMinecraftVersion,
+        flags: &mut Vec<FlagEvent>,
+        disable: bool,
+        exp: bool,
+    ) {
+        if can_skip_ticks {
+            return;
+        }
+        if has_pos {
+            let max_no_reminder = if client_version <= JavaMinecraftVersion::V_1_8 { 20 } else { 19 };
+            if self.v_no_reminder_ticks < max_no_reminder && !last_teleport_since_1 {
+                let delta_sq = GrimMath::square(last_x - pos_x)
+                    + GrimMath::square(last_y - pos_y)
+                    + GrimMath::square(last_z - pos_z);
+                if delta_sq <= movement_threshold * movement_threshold {
+                    let _ = self.v.flag(flags, format!("delta={:.6}", delta_sq.sqrt()), disable, exp, false, true);
+                }
+            }
+            self.v_no_reminder_ticks = 0;
+        } else {
+            self.v_no_reminder_ticks += 1;
         }
     }
 
@@ -306,14 +358,20 @@ impl BadPacketsChecks {
         boost: i32,
         in_bed: bool,
         in_vehicle: bool,
+        camera_is_self: bool,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
         exp: bool,
+        no_setback: bool,
         no_mod: bool,
     ) -> bool {
         let mut cancel = false;
         if action_name == "leave_bed" && !in_bed {
             let _ = self.c.flag(flags, "", disable, exp, false, true);
+        }
+        if !camera_is_self {
+            self.x_sprint = false;
+            self.x_sneak = false;
         }
         if action_name == "start_sprinting" {
             if self.f_last_sprinting {
@@ -327,9 +385,9 @@ impl BadPacketsChecks {
             } else {
                 self.f_last_sprinting = true;
             }
-            if !in_vehicle {
+            if camera_is_self && !in_vehicle {
                 if self.x_sprint {
-                    let _ = self.x.flag(flags, "", disable, exp, true, true);
+                    let _ = self.x.flag(flags, "", disable, exp, true, no_setback);
                     self.x_flags += 1;
                 }
                 self.x_sprint = true;
@@ -346,13 +404,19 @@ impl BadPacketsChecks {
             } else {
                 self.f_last_sprinting = false;
             }
-            if !in_vehicle {
+            if camera_is_self && !in_vehicle {
                 if self.x_sprint {
-                    let _ = self.x.flag(flags, "", disable, exp, true, true);
+                    let _ = self.x.flag(flags, "", disable, exp, true, no_setback);
                     self.x_flags += 1;
                 }
                 self.x_sprint = true;
             }
+        } else if matches!(action_name, "start_sneaking" | "stop_sneaking") && camera_is_self {
+            if self.x_sneak {
+                let _ = self.x.flag(flags, "", disable, exp, true, no_setback);
+                self.x_flags += 1;
+            }
+            self.x_sneak = true;
         }
         if boost < -100 || boost > 100 || entity_id != self_id || (action_name != "start_horse_jump" && boost != 0) {
             if self.q.flag(
@@ -379,20 +443,25 @@ impl BadPacketsChecks {
         self.x_flags = 0;
     }
 
-    /// `BadPacketsH` sequence check.
+    /// `BadPacketsH` sequence check (`BadPacketsH.java`: extends `BlockPlaceCheck`, cancels at `cancel_vl`).
     pub fn check_sequence(
         &mut self,
         sequence: i32,
+        client_version: JavaMinecraftVersion,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
         exp: bool,
         no_mod: bool,
     ) -> bool {
+        if client_version < JavaMinecraftVersion::V_1_19 {
+            return false;
+        }
         let expected = self.h_last_sequence + 1;
         self.h_last_sequence = sequence;
         sequence != expected
             && self.h.flag(flags, format!("expected={expected}, id={sequence}"), disable, exp, false, true)
             && self.h.should_modify_packets(disable, no_mod)
+            && self.h.should_cancel_place()
     }
 
     /// `BadPacketsI` (abilities flying spoof).
@@ -411,19 +480,30 @@ impl BadPacketsChecks {
             && self.i.should_modify_packets(disable, no_mod)
     }
 
-    /// `BadPacketsJ` (`USE_ITEM` rotation mismatch).
+    /// `BadPacketsJ` (`USE_ITEM` rotation mismatch, `>= 1.21`, `BadPacketsJ.java:25-65`).
+    #[allow(clippy::too_many_arguments)]
     pub fn on_use_item_rot(
         &mut self,
         yaw: f32,
         pitch: f32,
         player_yaw: f32,
         player_pitch: f32,
+        camera_is_self: bool,
+        can_skip_ticks: bool,
+        client_version: JavaMinecraftVersion,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
         exp: bool,
     ) {
+        if client_version < JavaMinecraftVersion::V_1_21 {
+            return;
+        }
+        if !camera_is_self {
+            self.j_rotations = 0;
+            return;
+        }
         if self.j_rotations > 0 && (self.j_yaw != yaw || self.j_pitch != pitch) {
-            if self.j_yaw != player_yaw || self.j_pitch != player_pitch {
+            if !can_skip_ticks || self.j_yaw != player_yaw || self.j_pitch != player_pitch {
                 for _ in 0..self.j_rotations {
                     let _ = self.j.flag(flags, "", disable, exp, false, true);
                 }
@@ -437,18 +517,35 @@ impl BadPacketsChecks {
         self.j_pitch = pitch;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_tick_check_j(
         &mut self,
         player_yaw: f32,
         player_pitch: f32,
+        last_yaw: f32,
+        last_pitch: f32,
+        has_rot: bool,
+        camera_is_self: bool,
+        can_skip_ticks: bool,
+        client_version: JavaMinecraftVersion,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
         exp: bool,
     ) {
+        if client_version < JavaMinecraftVersion::V_1_21 {
+            return;
+        }
+        if !camera_is_self {
+            self.j_rotations = 0;
+            return;
+        }
         if self.j_rotations > 0 {
             if self.j_yaw != player_yaw || self.j_pitch != player_pitch {
-                for _ in 0..self.j_rotations {
-                    let _ = self.j.flag(flags, "", disable, exp, false, true);
+                let allow_last = can_skip_ticks && has_rot;
+                if !allow_last || self.j_yaw != last_yaw || self.j_pitch != last_pitch {
+                    for _ in 0..self.j_rotations {
+                        let _ = self.j.flag(flags, "", disable, exp, false, true);
+                    }
                 }
             }
             self.j_rotations = 0;

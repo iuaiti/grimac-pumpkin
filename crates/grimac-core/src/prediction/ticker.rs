@@ -22,7 +22,7 @@ impl MovementTicker {
     pub fn run_player_tick(
         ps: &mut PhysicsState,
         world: &mut CompensatedWorld,
-        entities: &CompensatedEntities,
+        entities: &mut CompensatedEntities,
         packet_state: &mut PacketStateData,
         vehicle_data: &mut VehicleData,
         fireworks: &CompensatedFireworks,
@@ -90,7 +90,7 @@ impl MovementTicker {
     pub fn run_vehicle_tick(
         ps: &mut PhysicsState,
         world: &mut CompensatedWorld,
-        entities: &CompensatedEntities,
+        entities: &mut CompensatedEntities,
         packet_state: &mut PacketStateData,
         vehicle_data: &mut VehicleData,
         fireworks: &CompensatedFireworks,
@@ -107,10 +107,9 @@ impl MovementTicker {
         on_exp_analysis: &mut impl FnMut(f64, bool),
         on_noslow_analysis: &mut impl FnMut(f64),
     ) {
-        let Some(riding) = entities.riding_entity() else {
+        let Some(kind) = entities.riding_entity().map(|r| r.kind) else {
             return;
         };
-        let kind = riding.kind;
         if kind == EntityKind::Boat {
             Self::boat_init_status(ps, world, vehicle_data);
             let (before, stepped) = PredictionEngine::guess_best_movement(
@@ -145,25 +144,47 @@ impl MovementTicker {
             return;
         }
 
+        let normalize_double_input = |raw: Vec3d| -> Vec3d {
+            let len_sq = raw.length_sq();
+            if len_sq > 1.0 {
+                let d0 = if ps.client_version < JavaMinecraftVersion::V_1_17 {
+                    f64::from((len_sq.sqrt()) as f32)
+                } else {
+                    len_sq.sqrt()
+                };
+                Vec3d::new(raw.x / d0, raw.y / d0, raw.z / d0)
+            } else {
+                raw
+            }
+        };
+
         let input = match kind {
             EntityKind::Horse => {
+                let Some(riding) = entities.riding_entity() else {
+                    return;
+                };
                 let h = vehicle_data.vehicle_horizontal * 0.5_f32;
                 let f = if vehicle_data.vehicle_forward <= 0.0 {
                     vehicle_data.vehicle_forward * 0.25_f32
                 } else {
                     vehicle_data.vehicle_forward
                 };
-                ps.speed = riding.attributes.movement_speed.get();
-                Vec3d::new(f64::from(h), 0.0, f64::from(f))
+                ps.speed = f64::from(riding.attributes.movement_speed.get() as f32);
+                normalize_double_input(Vec3d::new(f64::from(h), 0.0, f64::from(f)))
             }
             EntityKind::Camel => {
+                let Some(riding) = entities.riding_entity() else {
+                    return;
+                };
                 let h = vehicle_data.vehicle_horizontal * 0.5_f32;
                 let f = if vehicle_data.vehicle_forward <= 0.0 {
                     vehicle_data.vehicle_forward * 0.25_f32
                 } else {
                     vehicle_data.vehicle_forward
                 };
-                let extra = if vehicle_data.camel_sprinting_state != crate::data::SprintingState::Stopped
+                let wants_to_jump = riding.jump_power > 0.0 && !riding.is_jumping && ps.last_on_ground;
+                let extra = if !wants_to_jump
+                    && vehicle_data.camel_sprinting_state != crate::data::SprintingState::Stopped
                     && riding.dash_cooldown <= 0
                     && !riding.is_dashing
                 {
@@ -171,28 +192,69 @@ impl MovementTicker {
                 } else {
                     0.0
                 };
-                ps.speed = riding.attributes.movement_speed.get() + extra;
-                Vec3d::new(f64::from(h), 0.0, f64::from(f))
+                ps.speed = if wants_to_jump {
+                    0.0
+                } else {
+                    f64::from((riding.attributes.movement_speed.get() + extra) as f32)
+                };
+                normalize_double_input(Vec3d::new(f64::from(h), 0.0, f64::from(f)))
             }
             EntityKind::Pig => {
-                let mut f = riding.attributes.movement_speed.get() as f32 * 0.225_f32;
-                if riding.boost_time_max > 0 && riding.current_boost_time < riding.boost_time_max {
-                    f += f * 1.15_f32 * ps.trig.sin(riding.current_boost_time as f32 / riding.boost_time_max as f32 * std::f32::consts::PI);
+                let mut f = entities
+                    .riding_entity()
+                    .map_or(0.0_f32, |r| r.attributes.movement_speed.get() as f32 * 0.225_f32);
+                let vid = entities.self_entity.riding;
+                if let Some(id) = vid
+                    && let Some(r_mut) = entities.entity_map.get_mut(&id)
+                {
+                    let prev = r_mut.current_boost_time;
+                    r_mut.current_boost_time += 1;
+                    if prev < r_mut.boost_time_max && r_mut.boost_time_max > 0 {
+                        f += f
+                            * 1.15_f32
+                            * ps.trig.sin(
+                                r_mut.current_boost_time as f32
+                                    / r_mut.boost_time_max as f32
+                                    * std::f32::consts::PI,
+                            );
+                    }
                 }
                 ps.speed = f64::from(f);
                 Vec3d::new(0.0, 0.0, 1.0)
             }
             EntityKind::Strider => {
-                let cold = 0.35_f32;
-                let mut f = riding.attributes.movement_speed.get() as f32
-                    * if riding.is_shaking { cold } else { 0.55_f32 };
-                if riding.boost_time_max > 0 && riding.current_boost_time < riding.boost_time_max {
-                    f += f * 1.15_f32 * ps.trig.sin(riding.current_boost_time as f32 / riding.boost_time_max as f32 * std::f32::consts::PI);
+                let cold = if ps.client_version >= JavaMinecraftVersion::V_1_20 {
+                    0.35_f32
+                } else {
+                    0.23_f32
+                };
+                let mut f = entities.riding_entity().map_or(0.0_f32, |r| {
+                    r.attributes.movement_speed.get() as f32
+                        * if r.is_shaking { cold } else { 0.55_f32 }
+                });
+                let vid = entities.self_entity.riding;
+                if let Some(id) = vid
+                    && let Some(r_mut) = entities.entity_map.get_mut(&id)
+                {
+                    let prev = r_mut.current_boost_time;
+                    r_mut.current_boost_time += 1;
+                    if prev < r_mut.boost_time_max && r_mut.boost_time_max > 0 {
+                        f += f
+                            * 1.15_f32
+                            * ps.trig.sin(
+                                r_mut.current_boost_time as f32
+                                    / r_mut.boost_time_max as f32
+                                    * std::f32::consts::PI,
+                            );
+                    }
                 }
                 ps.speed = f64::from(f);
                 Vec3d::new(0.0, 0.0, 1.0)
             }
             EntityKind::HappyGhast => {
+                let Some(riding) = entities.riding_entity() else {
+                    return;
+                };
                 // Verbatim `MovementTickerHappyGhast.java:18-45`:
                 // use `ps.trig`, ADD `+0.5` for `last_jumping` AFTER pitch calc, and normalize via `DoubleInput`!
                 ps.speed = riding.attributes.flying_speed.get() * 5.0 / 3.0;
@@ -214,38 +276,34 @@ impl MovementTicker {
                     up += 0.5_f32;
                 }
                 let mult = f64::from(3.9_f32) * riding.attributes.flying_speed.get();
-                let raw = Vec3d::new(
+                normalize_double_input(Vec3d::new(
                     f64::from(sideways) * mult,
                     f64::from(up) * mult,
                     f64::from(fwd) * mult,
-                );
-                let len_sq = raw.length_sq();
-                if len_sq > 1.0 {
-                    let len = len_sq.sqrt();
-                    Vec3d::new(raw.x / len, raw.y / len, raw.z / len)
-                } else {
-                    raw
-                }
+                ))
             }
             EntityKind::Nautilus => {
+                let Some(riding) = entities.riding_entity() else {
+                    return;
+                };
                 ps.speed = (if ps.was_touching_water { 0.0325 } else { 0.02 })
                     * riding.attributes.movement_speed.get();
                 let mut fwd = 0.0_f32;
                 let mut up = 0.0_f32;
                 if vehicle_data.vehicle_forward != 0.0 {
                     let xr = GrimMath::radians(ps.pitch * 2.0);
-                    fwd = xr.cos();
-                    up = -xr.sin();
+                    fwd = ps.trig.cos(xr);
+                    up = -ps.trig.sin(xr);
                     if vehicle_data.vehicle_forward < 0.0 {
                         fwd *= -0.5;
                         up *= -0.5;
                     }
                 }
-                Vec3d::new(
+                normalize_double_input(Vec3d::new(
                     f64::from(vehicle_data.vehicle_horizontal),
                     f64::from(up),
                     f64::from(fwd),
-                )
+                ))
             }
             _ => Vec3d::ZERO,
         };
@@ -403,7 +461,7 @@ impl MovementTicker {
                             .is_intersected(probe)
                     });
                     if hits {
-                        friction_sum += BlockProperties::material_friction(blk);
+                        friction_sum += BlockProperties::material_friction_versioned(blk, ps.client_version);
                         block_count += 1;
                     }
                 }
@@ -453,7 +511,7 @@ impl MovementTicker {
     fn living_entity_travel(
         ps: &mut PhysicsState,
         world: &mut CompensatedWorld,
-        entities: &CompensatedEntities,
+        entities: &mut CompensatedEntities,
         packet_state: &mut PacketStateData,
         vehicle_data: &mut VehicleData,
         fireworks: &CompensatedFireworks,
@@ -479,7 +537,12 @@ impl MovementTicker {
         let has_dolphins = ctrl.has_potion(effect_ids::DOLPHINS_GRACE);
         let air_drag_mod = ctrl.attributes.air_drag_modifier.get() as f32;
         let friction_mod = ctrl.attributes.friction_modifier.get() as f32;
-        let g = BlockProperties::effective_gravity(if is_falling { 0.0 } else { 1.0 }, base_g, has_slow_falling);
+        let g = BlockProperties::effective_gravity_versioned(
+            if is_falling { 0.0 } else { 1.0 },
+            base_g,
+            has_slow_falling,
+            ps.client_version,
+        );
         if is_falling && has_slow_falling {
             ps.fall_distance = 0.0;
         }
@@ -500,28 +563,45 @@ impl MovementTicker {
 
         // Branch A: Water
         if ps.was_touching_water && !ps.is_flying {
-            let mut swim_friction = if ps.is_sprinting { 0.9_f32 } else { 0.8_f32 };
+            let mut swim_friction = if ps.is_sprinting && ps.client_version >= JavaMinecraftVersion::V_1_13 {
+                0.9_f32
+            } else {
+                0.8_f32
+            };
             let mut swim_speed = 0.02_f32;
             let mut ds = ps.depth_strider_level;
+            if ps.client_version < JavaMinecraftVersion::V_1_21 && ds > 3.0_f32 {
+                ds = 3.0_f32;
+            }
             if !ps.last_on_ground {
                 ds *= 0.5_f32;
             }
             if ds > 0.0_f32 {
-                swim_friction += (0.546_000_06_f32 - swim_friction) * ds;
-                swim_speed += (ps.speed as f32 - swim_speed) * ds;
+                let divisor = if ps.client_version >= JavaMinecraftVersion::V_1_21 {
+                    1.0_f32
+                } else {
+                    3.0_f32
+                };
+                swim_friction += (0.546_000_06_f32 - swim_friction) * ds / divisor;
+                swim_speed += (ps.speed as f32 - swim_speed) * ds / divisor;
             }
             if has_dolphins {
                 swim_friction = 0.96_f32;
             }
             ps.friction = swim_friction;
             let is_happy_ghast = matches!(vehicle, Some((EntityKind::HappyGhast, _)));
+            let is_nautilus = matches!(vehicle, Some((EntityKind::Nautilus, _)));
             let engine = match vehicle {
                 Some((EntityKind::HappyGhast, inp)) => EngineKind::HappyGhast { input: inp, drag: 0.8 },
                 Some((EntityKind::Nautilus, inp)) => EngineKind::NautilusWater { input: inp, drag: 0.9 },
                 Some((_, inp)) => EngineKind::RideableWater { input: inp, swim_friction },
                 None => EngineKind::Water { swim_friction },
             };
-            let eff_speed = if is_happy_ghast { ps.speed as f32 } else { swim_speed };
+            let eff_speed = if is_happy_ghast || is_nautilus {
+                ps.speed as f32
+            } else {
+                swim_speed
+            };
             let (before, stepped) = PredictionEngine::guess_best_movement(
                 engine,
                 eff_speed,
@@ -547,8 +627,12 @@ impl MovementTicker {
             Self::move_entity(ps, world, entities, vehicle_data, inv, before, ps.predicted_velocity.vector, stepped);
             ps.last_was_climbing = 0.0;
             ps.can_swim_hop = PredictionEngine::can_swim_hop(ps, world, entities, inv);
+            ps.can_float_while_ridden = false;
             if is_happy_ghast {
                 ps.client_velocity *= f64::from(0.8_f32);
+            } else if is_nautilus {
+                // Exact `PredictionEngineNautilusWater.endOfTick` (`0.9` uniform drag, no gravity/falling adj).
+                ps.client_velocity *= 0.9;
             } else {
                 ps.client_velocity = ps.client_velocity.mul_components(
                     f64::from(swim_friction),
@@ -556,9 +640,21 @@ impl MovementTicker {
                     f64::from(swim_friction),
                 );
                 ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
+                // `MovementTicker.floatInLiquidWhileRidden` (`>= 1.21.11` for horses & camels in water > 0.4)
+                if ps.client_version >= JavaMinecraftVersion::V_1_21_11
+                    && matches!(vehicle, Some((EntityKind::Horse | EntityKind::Camel, _)))
+                    && ps.fluid_height_water > 0.4
+                {
+                    ps.can_float_while_ridden = true;
+                    ps.client_velocity.y += 0.039_999_999_105_930_33;
+                }
             }
             ps.is_climbing = Collisions::on_climbable_versioned(world, ps.x, ps.y, ps.z, ps.is_gliding, ps.client_version);
-            if !is_happy_ghast && (ps.is_climbing || ps.point_three.is_near_climbable) {
+            if !is_happy_ghast
+                && !is_nautilus
+                && ps.client_version >= JavaMinecraftVersion::V_1_14
+                && ps.is_climbing
+            {
                 ps.last_was_climbing = fluid_falling_adjusted_movement(
                     g,
                     is_falling,
@@ -608,7 +704,7 @@ impl MovementTicker {
             if is_happy_ghast {
                 ps.client_velocity *= 0.5;
             } else {
-                if ps.fluid_height_lava <= 0.4 {
+                if ps.client_version >= JavaMinecraftVersion::V_1_16 && ps.fluid_height_lava <= 0.4 {
                     ps.client_velocity = ps.client_velocity.mul_components(0.5, 0.800_000_011_920_929, 0.5);
                     ps.client_velocity = fluid_falling_adjusted_movement(g, is_falling, ps.client_velocity, ps.has_gravity, ps.is_sprinting);
                 } else {
@@ -617,26 +713,45 @@ impl MovementTicker {
                 if ps.has_gravity {
                     ps.client_velocity.y += -g / 4.0;
                 }
+                if ps.client_version >= JavaMinecraftVersion::V_26_3
+                    && matches!(vehicle, Some((EntityKind::Horse | EntityKind::Camel, _)))
+                    && ps.fluid_height_water.max(ps.fluid_height_lava) > 0.4
+                {
+                    ps.can_float_while_ridden = true;
+                    ps.client_velocity.y += 0.039_999_999_105_930_33;
+                }
             }
         }
         // Branch C: Elytra gliding
         else if ps.is_gliding {
             ps.can_float_while_ridden = false;
-            if Collisions::on_climbable_versioned(world, ps.last_x, ps.last_y, ps.last_z, ps.is_gliding, ps.client_version) {
+            if ps.client_version >= JavaMinecraftVersion::V_1_21_5
+                && Collisions::on_climbable_versioned(world, ps.last_x, ps.last_y, ps.last_z, ps.is_gliding, ps.client_version)
+            {
                 let on_pos = BlockProperties::get_on_pos(
                     Vec3d::new(ps.last_x, ps.last_y, ps.last_z),
                     ps.main_supporting_block,
                     world,
                     0.500_001_f32,
                 );
-                let bf = BlockProperties::material_friction(world.get_block_pos(on_pos));
-                let air_drag = BlockProperties::modified_air_drag(0.91_f32, air_drag_mod);
+                let bf = BlockProperties::material_friction_versioned(world.get_block_pos(on_pos), ps.client_version);
+                let air_drag = BlockProperties::modified_air_drag_versioned(0.91_f32, air_drag_mod, ps.client_version);
                 ps.friction = if ps.last_on_ground {
-                    BlockProperties::modified_friction(bf, friction_mod) * air_drag
+                    BlockProperties::modified_friction_versioned(bf, friction_mod, ps.client_version) * air_drag
                 } else {
                     air_drag
                 };
-                let speed = BlockProperties::friction_influenced_speed(bf, ps.speed, ps.last_on_ground, false, false, ps.fly_speed, ps.is_sprinting, friction_mod);
+                let speed = BlockProperties::friction_influenced_speed_versioned(
+                    bf,
+                    ps.speed,
+                    ps.last_on_ground,
+                    false,
+                    false,
+                    ps.fly_speed,
+                    ps.is_sprinting,
+                    friction_mod,
+                    ps.client_version,
+                );
                 let (before, stepped) = PredictionEngine::guess_best_movement(
                     EngineKind::Normal, speed, ps, world, entities, packet_state, vehicle_data, fireworks, inv, config,
                     likely_kb, first_bread_kb, likely_exp, first_bread_exp, kb_offset_to_flag, exp_offset_to_flag, disallow_stepping,
@@ -681,10 +796,10 @@ impl MovementTicker {
                 world,
                 0.500_001_f32,
             );
-            let bf = BlockProperties::material_friction(world.get_block_pos(on_pos));
-            let air_drag = BlockProperties::modified_air_drag(0.91_f32, air_drag_mod);
+            let bf = BlockProperties::material_friction_versioned(world.get_block_pos(on_pos), ps.client_version);
+            let air_drag = BlockProperties::modified_air_drag_versioned(0.91_f32, air_drag_mod, ps.client_version);
             ps.friction = if ps.last_on_ground {
-                BlockProperties::modified_friction(bf, friction_mod) * air_drag
+                BlockProperties::modified_friction_versioned(bf, friction_mod, ps.client_version) * air_drag
             } else {
                 air_drag
             };
@@ -692,7 +807,17 @@ impl MovementTicker {
             let speed = if is_happy_ghast {
                 ps.speed as f32
             } else {
-                BlockProperties::friction_influenced_speed(bf, ps.speed, ps.last_on_ground, in_vehicle, ps.is_flying, ps.fly_speed, ps.is_sprinting, friction_mod)
+                BlockProperties::friction_influenced_speed_versioned(
+                    bf,
+                    ps.speed,
+                    ps.last_on_ground,
+                    in_vehicle,
+                    ps.is_flying,
+                    ps.fly_speed,
+                    ps.is_sprinting,
+                    friction_mod,
+                    ps.client_version,
+                )
             };
             let engine = match vehicle {
                 Some((EntityKind::HappyGhast, inp)) => EngineKind::HappyGhast { input: inp, drag: 0.91 },
@@ -793,7 +918,8 @@ impl MovementTicker {
             if ps.client_version <= JavaMinecraftVersion::V_1_21_11 {
                 super::PlayerBaseTick::update_water_only_mid_move(ps, world, entities);
             } else {
-                super::PlayerBaseTick::update_fluid_interaction(ps, world, entities);
+                // Mid-move update on `26.1..=26.3` must NOT overwrite `was_eye_in_water` a second time!
+                super::PlayerBaseTick::update_fluid_interaction_ex(ps, world, entities, false);
             }
         }
         if ps.on_ground {
@@ -851,17 +977,19 @@ impl MovementTicker {
             };
 
             if rest > 0.0_f32 {
-                let mut cur_y = ps.client_velocity.y;
-                if let Some(ref pre) = ps.predicted_velocity.pre_uncertainty
-                    && pre.vector.y < cur_y
-                {
-                    cur_y = pre.vector.y;
-                }
-                if cur_y < 0.0 {
-                    let eff_g = BlockProperties::effective_gravity(
+                // Exact `MovementTicker.java:225-232`: check `client_velocity.y < 0.0` BEFORE `pre_uncertainty`.
+                if ps.client_velocity.y < 0.0 {
+                    let mut cur_y = ps.client_velocity.y;
+                    if let Some(ref pre) = ps.predicted_velocity.pre_uncertainty
+                        && pre.vector.y < cur_y
+                    {
+                        cur_y = pre.vector.y;
+                    }
+                    let eff_g = BlockProperties::effective_gravity_versioned(
                         cur_y,
                         ctrl.attributes.gravity.get(),
                         ctrl.has_potion(effect_ids::SLOW_FALLING),
+                        ps.client_version,
                     );
                     let air_mod = ctrl.attributes.air_drag_modifier.get() as f32;
                     ps.client_velocity.y = BlockProperties::velocity_after_vertical_collision_versioned(
@@ -872,10 +1000,6 @@ impl MovementTicker {
                         air_mod,
                         ps.client_version,
                     );
-                } else if ps.client_version >= JavaMinecraftVersion::V_26_2 && effective_entity_bounce > 0.0_f32 {
-                    ps.client_velocity.y = -cur_y * f64::from(effective_entity_bounce);
-                } else if ps.client_version >= JavaMinecraftVersion::V_26_2 {
-                    ps.client_velocity.y = 0.0;
                 }
             } else {
                 ps.client_velocity.y = 0.0;
@@ -934,6 +1058,9 @@ impl MovementTicker {
         world: &CompensatedWorld,
         entities: &CompensatedEntities,
     ) {
+        if ps.stuck_speed_multiplier.x < 0.99 {
+            ps.uncertainty.last_stuck_speed_multiplier_ticks.reset();
+        }
         ps.reset_stuck_speed();
         ps.final_movements_this_tick.clear();
         ps.final_movements_this_tick.extend_from_slice(&ps.movement_this_tick);

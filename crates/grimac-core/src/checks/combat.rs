@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use pumpkin_util::version::JavaMinecraftVersion;
+
 use crate::config::GrimConfig;
 use crate::entities::{CompensatedEntities, EntityKind};
 use crate::math::{Aabb, Ray, ReachUtils, TrigHandler, Vec3d};
@@ -17,6 +19,7 @@ pub struct InteractionData {
     pub item_max_reach: f64,
     pub item_hitbox_margin: f64,
     pub attack_range_movement: Option<Vec3d>,
+    pub give_movement_threshold: bool,
 }
 
 #[derive(Debug)]
@@ -183,9 +186,10 @@ impl CombatChecks {
         &mut self,
         entity_id: i32,
         target_cursor: Option<Vec3d>,
-        sneaking: bool,
+        sneaking: Option<bool>,
         self_id: i32,
         camera_is_self: bool,
+        client_version: JavaMinecraftVersion,
         entities: &CompensatedEntities,
         flags: &mut Vec<FlagEvent>,
         disable_grim: bool,
@@ -210,8 +214,9 @@ impl CombatChecks {
             cancel = true;
         }
 
+        let eff_sneak = sneaking.unwrap_or(self.last_interact_sneaking);
         if self.has_interacted_this_tick
-            && (entity_id != self.last_interact_entity || sneaking != self.last_interact_sneaking)
+            && (entity_id != self.last_interact_entity || eff_sneak != self.last_interact_sneaking)
             && self.multi_interact_target.flag(
                 flags,
                 format!("lastEntity={}, entity={entity_id}", self.last_interact_entity),
@@ -225,7 +230,7 @@ impl CombatChecks {
             cancel = true;
         }
         self.last_interact_entity = entity_id;
-        self.last_interact_sneaking = sneaking;
+        self.last_interact_sneaking = eff_sneak;
         self.has_interacted_this_tick = true;
 
         if let Some(pos) = target_cursor {
@@ -245,32 +250,39 @@ impl CombatChecks {
             }
             self.last_interact_cursor = Some(pos);
 
-            if !pos.is_finite() {
-                let _ = self.invalid_interact_cursor.flag(flags, "non-finite", disable_grim, exp_enabled, false, true);
-            } else if let Some(ent) = entities.get_entity(entity_id)
-                && ent.kind == EntityKind::Player
-            {
-                let scale = ent.attributes.scale.get() as f32 as f64;
-                let ok = pos.y > -0.0001 * scale
-                    && pos.y < 1.8001 * scale
-                    && pos.x.abs() < 0.3001 * scale
-                    && pos.z.abs() < 0.3001 * scale;
-                if !ok {
-                    let _ = self.invalid_interact_cursor.flag(
-                        flags,
-                        format!("{:.5}/{:.5}/{:.5}", pos.x, pos.y, pos.z),
-                        disable_grim,
-                        exp_enabled,
-                        false,
-                        true,
-                    );
+            if client_version >= JavaMinecraftVersion::V_1_8 {
+                if !pos.is_finite() {
+                    let _ = self.invalid_interact_cursor.flag(flags, "non-finite", disable_grim, exp_enabled, false, true);
+                } else if let Some(ent) = entities.get_entity(entity_id)
+                    && ent.kind == EntityKind::Player
+                {
+                    let expansion = if client_version < JavaMinecraftVersion::V_1_9 {
+                        f64::from(0.1_f32)
+                    } else {
+                        0.0
+                    };
+                    let scale = ent.attributes.scale.get() as f32 as f64;
+                    let ok = pos.y > (-0.0001 - expansion) * scale
+                        && pos.y < (1.8001 + expansion) * scale
+                        && pos.x.abs() < (0.3001 + expansion) * scale
+                        && pos.z.abs() < (0.3001 + expansion) * scale;
+                    if !ok {
+                        let _ = self.invalid_interact_cursor.flag(
+                            flags,
+                            format!("{:.5}/{:.5}/{:.5}", pos.x, pos.y, pos.z),
+                            disable_grim,
+                            exp_enabled,
+                            false,
+                            true,
+                        );
+                    }
                 }
             }
         }
         cancel
     }
 
-    /// Queue attack for angle/interpolation reach verification (`Reach.onInteract`).
+    /// Queue attack or entity interact for angle/interpolation reach verification (`Reach.onInteract`).
     #[allow(clippy::too_many_arguments)]
     pub fn queue_attack(
         &mut self,
@@ -280,6 +292,10 @@ impl CombatChecks {
         attack_range: Option<(i32, i32)>,
         is_creative_or_spec: bool,
         in_vehicle: bool,
+        client_version: JavaMinecraftVersion,
+        movement_threshold: f64,
+        give_movement_threshold_now: bool,
+        give_movement_threshold_tick: bool,
         entities: &CompensatedEntities,
         disable_grim: bool,
         global_no_modify: bool,
@@ -304,6 +320,8 @@ impl CombatChecks {
             has_range = true;
             max_reach = f64::from(mr) / 1000.0;
             margin += f64::from(hm) / 1000.0;
+        } else if client_version < JavaMinecraftVersion::V_1_9 {
+            margin += f64::from(0.1_f32);
         }
         if !too_many {
             self.attack_queue.insert(
@@ -314,19 +332,30 @@ impl CombatChecks {
                     item_max_reach: max_reach,
                     item_hitbox_margin: margin,
                     attack_range_movement: None,
+                    give_movement_threshold: give_movement_threshold_tick,
                 },
             );
         }
-        let known_invalid = if !ent.is_living && ent.kind != EntityKind::EndCrystal {
+        // Verbatim `Reach.isKnownInvalid` (`Reach.java:186-214`): exempt Boat/Shulker, cancel immediately
+        // when impossible reach (NOT gated on `cancel_buffer >= 1.0`).
+        let known_invalid = if matches!(ent.kind, EntityKind::Boat | EntityKind::Shulker)
+            || (!ent.is_living && ent.kind != EntityKind::EndCrystal)
+        {
             false
         } else {
-            let target = ent.possible_collision_boxes().expand_uniform(margin + 0.0002);
+            let expand = margin + if give_movement_threshold_now { movement_threshold } else { 0.0 };
+            let target = if ent.kind == EntityKind::EndCrystal {
+                let p = ent.possible_location_boxes().center();
+                Aabb::new(p.x - 1.0, p.y, p.z - 1.0, p.x + 1.0, p.y + 2.0, p.z + 1.0)
+                    .expand_uniform(expand)
+            } else {
+                ent.possible_collision_boxes().expand_uniform(expand)
+            };
             ReachUtils::min_reach_to_box(player_pos.x, player_pos.y, player_pos.z, eye_heights, target) > max_reach
         };
         (self.reach.should_modify_packets(disable_grim, global_no_modify)
             && self.block_impossible_hits
-            && known_invalid
-            && self.cancel_buffer >= 1.0)
+            && known_invalid)
             || too_many
     }
 
@@ -339,6 +368,8 @@ impl CombatChecks {
         last_yaw: f32,
         last_pitch: f32,
         eye_heights: &[f64],
+        client_version: JavaMinecraftVersion,
+        movement_threshold: f64,
         entities: &CompensatedEntities,
         trig: &TrigHandler,
         flags: &mut Vec<FlagEvent>,
@@ -346,12 +377,15 @@ impl CombatChecks {
         exp_enabled: bool,
     ) {
         let queue: Vec<(i32, InteractionData)> = self.attack_queue.drain().collect();
-        let look_dirs = [
-            (yaw, pitch),
-            (last_yaw, pitch),
-            (yaw, last_pitch),
-            (last_yaw, last_pitch),
-        ];
+        // Verbatim `Reach.java:272-286`: NEVER include `(yaw, last_pitch)`!
+        let mut look_dirs = Vec::with_capacity(3);
+        look_dirs.push((yaw, pitch));
+        if client_version >= JavaMinecraftVersion::V_1_8 {
+            look_dirs.push((last_yaw, pitch));
+            if client_version >= JavaMinecraftVersion::V_1_9 {
+                look_dirs.push((last_yaw, last_pitch));
+            }
+        }
         for (eid, data) in queue {
             let Some(ent) = entities.entity_map.get(&eid) else {
                 continue;
@@ -372,7 +406,13 @@ impl CombatChecks {
                 + data
                     .attack_range_movement
                     .map_or(0.0, |m| m.dot(ReachUtils::get_look(yaw, pitch, trig)).max(0.0));
-            target_box = target_box.expand_uniform(data.item_hitbox_margin + 0.0002);
+            let expand = data.item_hitbox_margin
+                + if data.give_movement_threshold {
+                    movement_threshold
+                } else {
+                    0.0
+                };
+            target_box = target_box.expand_uniform(expand);
             let ray_len = max_reach + 3.0;
             let mut min_dist = f64::MAX;
             'outer: for &(ly, lp) in &look_dirs {
@@ -396,8 +436,6 @@ impl CombatChecks {
                 let _ = self.reach.flag(flags, format!("{min_dist:.5} blocks, type={:?}", ent.kind), disable_grim, exp_enabled, false, true);
             } else {
                 self.cancel_buffer = (self.cancel_buffer - 0.25).max(0.0);
-                self.reach.reward();
-                self.hitboxes.reward();
             }
         }
     }

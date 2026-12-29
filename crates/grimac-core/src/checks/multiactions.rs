@@ -1,7 +1,9 @@
 //! ALL 7 MultiActions checks (A–G) ported verbatim from `checks/impl/multiactions/*`.
 
+use pumpkin_util::version::JavaMinecraftVersion;
+
 use crate::config::GrimConfig;
-use crate::data::{Hand, PacketStateData};
+use crate::data::{DiggingAction, Hand, PacketStateData};
 use crate::entities::{CompensatedEntities, EntityKind};
 use crate::prediction::PhysicsState;
 use crate::punishment::PunishmentManager;
@@ -71,8 +73,12 @@ impl MultiActionsChecks {
     #[must_use]
     pub fn moving_state(ps: &PhysicsState, packet_state: &PacketStateData) -> (bool, bool, bool) {
         let sprinting = ps.is_sprinting && (!ps.is_swimming || !ps.client_claims_last_on_ground);
-        let sneaking = ps.is_sneaking;
-        let input = packet_state.known_input.moving();
+        // Verbatim `MultiActionsC.java:25-33`
+        let sneaking = ps.is_sneaking
+            && (ps.client_version < JavaMinecraftVersion::V_1_15
+                || ps.client_version >= JavaMinecraftVersion::V_1_21_9);
+        let input = ps.client_version >= JavaMinecraftVersion::V_1_21_2
+            && packet_state.known_input.moving();
         (sprinting, sneaking, input)
     }
 
@@ -120,7 +126,16 @@ impl MultiActionsChecks {
             && self.e.should_modify_packets(disable, no_mod)
     }
 
-    pub fn on_block_break(&mut self, packet_state: &PacketStateData, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool, no_mod: bool) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_block_break(
+        &mut self,
+        action: DiggingAction,
+        packet_state: &PacketStateData,
+        flags: &mut Vec<FlagEvent>,
+        disable: bool,
+        exp: bool,
+        no_mod: bool,
+    ) -> bool {
         let mut cancel = false;
         if Self::using_matching_hand(packet_state)
             && self.b.flag(flags, "", disable, exp, false, true)
@@ -128,14 +143,34 @@ impl MultiActionsChecks {
         {
             cancel = true;
         }
-        self.f_block = true;
-        if self.f_entity
-            && self.f.flag(flags, "action=dig", disable, exp, false, true)
-            && self.f.should_modify_packets(disable, no_mod)
-        {
-            cancel = true;
+        // Verbatim `MultiActionsF`: ignore `CancelledDigging`.
+        if action != DiggingAction::CancelledDigging {
+            self.f_block = true;
+            if self.f_entity
+                && self.f.flag(flags, "action=dig", disable, exp, false, true)
+                && self.f.should_modify_packets(disable, no_mod)
+            {
+                cancel = true;
+            }
         }
         cancel
+    }
+
+    /// `MultiActionsG` on `USE_ITEM` / non-attack `INTERACT_ENTITY` (`MultiActionsG.java:36-62`).
+    pub fn on_use_or_interact_while_rowing(
+        &mut self,
+        action_label: &'static str,
+        rowing: bool,
+        client_version: JavaMinecraftVersion,
+        flags: &mut Vec<FlagEvent>,
+        disable: bool,
+        exp: bool,
+        no_mod: bool,
+    ) -> bool {
+        client_version >= JavaMinecraftVersion::V_1_9
+            && rowing
+            && self.g.flag(flags, format!("action={action_label}"), disable, exp, false, true)
+            && self.g.should_modify_packets(disable, no_mod)
     }
 
     pub fn on_block_place(&mut self, rowing: bool, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool, no_mod: bool) -> bool {

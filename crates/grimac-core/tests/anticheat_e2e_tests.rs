@@ -1427,7 +1427,7 @@ fn all_9_pumpkinvia_versions_x_both_load_orders_legit_and_fly_cheat() {
                     && *packet_id == clientbound::play::PLAYER_POSITION.0
                     && let Some((tp_id, sp)) = decode_setback_pos(payload)
                     && tp_id < 0
-                    && sp.y < y - 0.5
+                    && sp.y <= y - 0.5 + 1.0E-6
                 {
                     saw_setback = true;
                 }

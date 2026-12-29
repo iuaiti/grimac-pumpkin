@@ -1,5 +1,7 @@
 //! ALL 6 vehicle checks (A–F) ported verbatim from `checks/impl/vehicle/*`.
 
+use pumpkin_util::version::JavaMinecraftVersion;
+
 use crate::config::GrimConfig;
 use crate::data::KnownInput;
 use crate::entities::{CompensatedEntities, EntityKind};
@@ -54,6 +56,41 @@ impl VehicleChecks {
         }
     }
 
+    /// `VehicleA` & `VehicleB` for legacy `< 1.21.2` `STEER_VEHICLE` packets (`VehicleA.java`, `VehicleB.java`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_steer_vehicle(
+        &mut self,
+        forward: f32,
+        sideways: f32,
+        in_vehicle: bool,
+        flags: &mut Vec<FlagEvent>,
+        disable: bool,
+        exp: bool,
+        no_mod: bool,
+    ) -> bool {
+        let mut cancel = false;
+        if (!forward.is_finite() || !sideways.is_finite() || forward.abs() > 0.98_f32 || sideways.abs() > 0.98_f32)
+            && self.a.flag(
+                flags,
+                format!("forwards={forward}, sideways={sideways}"),
+                disable,
+                exp,
+                false,
+                true,
+            )
+            && self.a.should_modify_packets(disable, no_mod)
+        {
+            cancel = true;
+        }
+        if !in_vehicle
+            && self.b.flag(flags, "", disable, exp, false, true)
+            && self.b.should_modify_packets(disable, no_mod)
+        {
+            cancel = true;
+        }
+        cancel
+    }
+
     pub fn on_vehicle_c(&mut self, has_control_item: bool, flags: &mut Vec<FlagEvent>, disable: bool, exp: bool) {
         if has_control_item {
             self.c.reward();
@@ -77,12 +114,18 @@ impl VehicleChecks {
         left: bool,
         right: bool,
         input: KnownInput,
+        next_vehicle_forward: f32,
+        next_vehicle_horizontal: f32,
+        client_version: JavaMinecraftVersion,
         entities: &CompensatedEntities,
         flags: &mut Vec<FlagEvent>,
         disable: bool,
         exp: bool,
         no_mod: bool,
     ) -> bool {
+        if client_version < JavaMinecraftVersion::V_1_9 {
+            return false;
+        }
         let riding_boat = entities.riding_entity().is_some_and(|r| r.kind == EntityKind::Boat);
         if !riding_boat {
             return self.e.flag(flags, "", disable, exp, false, true)
@@ -91,8 +134,20 @@ impl VehicleChecks {
         if self.last_tick_vehicle_id != entities.self_entity.riding {
             return false;
         }
-        let expected_left = input.forward || (!input.left && input.right);
-        let expected_right = input.forward || (input.left && !input.right);
+        let (expected_left, expected_right) = if client_version >= JavaMinecraftVersion::V_1_21_2 {
+            (
+                input.forward || (!input.left && input.right),
+                input.forward || (input.left && !input.right),
+            )
+        } else {
+            if next_vehicle_forward == 0.0 && left && right {
+                return false;
+            }
+            (
+                next_vehicle_forward > 0.0 || next_vehicle_horizontal < 0.0,
+                next_vehicle_forward > 0.0 || next_vehicle_horizontal > 0.0,
+            )
+        };
         if left != expected_left || right != expected_right {
             let _ = self.f.flag(
                 flags,
