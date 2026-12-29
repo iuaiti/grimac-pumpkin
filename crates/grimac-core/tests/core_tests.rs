@@ -178,7 +178,7 @@ fn vanilla_normalize_is_version_aware() {
 
     let v = Vec3d::new(1.0 + 1.0e-7, 0.0, 0.0);
     let legacy_d = f64::from((v.length_sq().sqrt()) as f32);
-    let legacy = v.normalize_vanilla_versioned(V::V_1_16_5);
+    let legacy = v.normalize_vanilla_versioned(V::V_1_16_4);
     assert_eq!(legacy.x, v.x / legacy_d);
     let modern_d = v.length_sq().sqrt();
     let modern = v.normalize_vanilla_versioned(V::V_1_17);
@@ -256,7 +256,7 @@ fn movement_result_from_input_matches_grim_java_math() {
     assert!((double_res.z - expected).abs() < 1e-15);
 
     // Pre-1.9 yaw rounds the PI multiply through f32 before dividing by 180.
-    let legacy_yaw = GrimMath::movement_input_yaw_radians(45.0, V::V_1_8_9);
+    let legacy_yaw = GrimMath::movement_input_yaw_radians(45.0, V::V_1_8);
     assert_eq!(legacy_yaw, 45.0_f32 * std::f32::consts::PI / 180.0_f32);
     let modern_yaw = GrimMath::movement_input_yaw_radians(45.0, V::V_1_9);
     assert_eq!(modern_yaw, 45.0_f32 * ((std::f64::consts::PI as f32) / 180.0_f32));

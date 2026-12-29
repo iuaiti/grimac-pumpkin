@@ -863,9 +863,6 @@ impl PredictionEngine {
                                     if loop_use == 1 {
                                         cand.add_vector_type(VectorType::FlipUseItem);
                                     }
-                                    if loop_slow == 1 {
-                                        cand.add_vector_type(VectorType::FlipSneaking);
-                                    }
                                     Self::expand_stuck_speed(&mut out, &cand, cand.vector, inp, ps, config, handle_climb, on_scaffolding);
                                 }
                             }
