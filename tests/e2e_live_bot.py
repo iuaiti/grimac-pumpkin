@@ -542,7 +542,7 @@ def run_e2e():
                 ("grim debug LegitOp", "Debug LegitOp:"),
                 ("grim perf", "Perf: version="),
                 ("grim dump", "Dump:"),
-                ("grim reload", "Reloaded"),
+                ("grim reload", "Config has been reloaded."),
             ]:
                 legit.chat_messages.clear()
                 legit.send_command(cmd)
