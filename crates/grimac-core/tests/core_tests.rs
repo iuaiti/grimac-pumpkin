@@ -166,3 +166,117 @@ fn lp_vector_round_trip() {
     assert!(rt.x.abs() < 1e-3);
     assert!(rt.z.abs() < 1e-3);
 }
+
+#[test]
+fn vanilla_normalize_is_version_aware() {
+    use pumpkin_util::version::JavaMinecraftVersion as V;
+
+    let small = Vec3d::new(5.0e-5, 0.0, 0.0);
+    assert_eq!(small.normalize_vanilla_versioned(V::V_1_21_4), Vec3d::ZERO);
+    assert_eq!(small.normalize_vanilla_versioned(V::V_1_21_2), Vec3d::new(1.0, 0.0, 0.0));
+    assert_eq!(small.normalize_vanilla_versioned(V::V_26_4_1), Vec3d::new(1.0, 0.0, 0.0));
+
+    let v = Vec3d::new(1.0 + 1.0e-7, 0.0, 0.0);
+    let legacy_d = f64::from((v.length_sq().sqrt()) as f32);
+    let legacy = v.normalize_vanilla_versioned(V::V_1_16_5);
+    assert_eq!(legacy.x, v.x / legacy_d);
+    let modern_d = v.length_sq().sqrt();
+    let modern = v.normalize_vanilla_versioned(V::V_1_17);
+    assert_eq!(modern.x, v.x / modern_d);
+    assert_ne!(legacy.x, modern.x);
+}
+
+#[test]
+fn input_transformers_match_grim_java_math() {
+    use grimac_core::prediction::ModernInputTransformer;
+    use pumpkin_util::version::JavaMinecraftVersion as V;
+
+    // 1.7 - 1.13.2 FloatInputTransformer: clamp, item 0.2, *0.98f32, no normalization.
+    let float_v = ModernInputTransformer::transform_inputs_to_vector_versioned(
+        2.0, 0.0, 2.0, false, 0.3, false, false, V::V_1_13_2, 0.2,
+    );
+    assert_eq!(float_v.x, f64::from(0.98_f32));
+    assert_eq!(float_v.z, f64::from(0.98_f32));
+
+    // 1.14 - 1.21.4 DoubleInputTransformer: float-rounded 0.98 then normalize lengthSq > 1.
+    let double_v = ModernInputTransformer::transform_inputs_to_vector_versioned(
+        2.0, 0.0, 2.0, false, 0.3, false, false, V::V_1_21_4, 0.2,
+    );
+    let comp = f64::from(0.98_f32);
+    let d0 = (comp * comp * 2.0_f64).sqrt();
+    assert!((double_v.x - comp / d0).abs() < 1e-15);
+    assert!((double_v.z - comp / d0).abs() < 1e-15);
+
+    // 1.21.5+ ModernInputTransformer: normalized move vector, scale 0.98, square movement.
+    let modern_v = ModernInputTransformer::transform_inputs_to_vector_versioned(
+        1.0, 0.0, 1.0, false, 0.3, false, false, V::V_26_4_1, 0.2,
+    );
+    let inv_sqrt2 = 1.0_f32 / (2.0_f32).sqrt();
+    let expected = 0.98_f32 * inv_sqrt2;
+    assert!((modern_v.x - f64::from(expected)).abs() < 1e-7);
+    assert!((modern_v.z - f64::from(expected)).abs() < 1e-7);
+
+    // UseEffects speed multiplier applies only when slowed by item and not in a vehicle.
+    let slow_02 = ModernInputTransformer::transform_inputs_to_vector_versioned(
+        1.0, 0.0, 0.0, false, 0.3, true, false, V::V_26_4_1, 0.2,
+    );
+    let slow_05 = ModernInputTransformer::transform_inputs_to_vector_versioned(
+        1.0, 0.0, 0.0, false, 0.3, true, false, V::V_26_4_1, 0.5,
+    );
+    let in_vehicle = ModernInputTransformer::transform_inputs_to_vector_versioned(
+        1.0, 0.0, 0.0, false, 0.3, true, true, V::V_26_4_1, 0.5,
+    );
+    assert!((slow_05.x - slow_02.x * 2.5).abs() < 1e-7);
+    assert!((in_vehicle.x - 0.98).abs() < 1e-7);
+}
+
+#[test]
+fn movement_result_from_input_matches_grim_java_math() {
+    use grimac_core::prediction::ModernInputTransformer;
+    use pumpkin_util::version::JavaMinecraftVersion as V;
+
+    let trig = TrigHandler::default();
+    let input = Vec3d::new(0.98, 0.0, 0.98);
+
+    // FloatInputTransformer normalizes the input length (minimum 1.0) before rotating.
+    let float_res = ModernInputTransformer::movement_result_from_input_versioned(
+        input, 0.1, 0.0, &trig, V::V_1_13_2,
+    );
+    let len = (0.98_f32 * 0.98_f32 + 0.98_f32 * 0.98_f32).sqrt();
+    let scaled = 0.98_f32 * (0.1_f32 / len);
+    assert!((float_res.x - f64::from(scaled)).abs() < 1e-7);
+    assert!((float_res.z - f64::from(scaled)).abs() < 1e-7);
+
+    // DoubleInputTransformer does not renormalize and multiplies doubles by the float speed.
+    let double_res = ModernInputTransformer::movement_result_from_input_versioned(
+        input, 0.1, 0.0, &trig, V::V_1_21_4,
+    );
+    let expected = input.x * f64::from(0.1_f32);
+    assert!((double_res.x - expected).abs() < 1e-15);
+    assert!((double_res.z - expected).abs() < 1e-15);
+
+    // Pre-1.9 yaw rounds the PI multiply through f32 before dividing by 180.
+    let legacy_yaw = GrimMath::movement_input_yaw_radians(45.0, V::V_1_8_9);
+    assert_eq!(legacy_yaw, 45.0_f32 * std::f32::consts::PI / 180.0_f32);
+    let modern_yaw = GrimMath::movement_input_yaw_radians(45.0, V::V_1_9);
+    assert_eq!(modern_yaw, 45.0_f32 * ((std::f64::consts::PI as f32) / 180.0_f32));
+}
+
+#[test]
+fn check_state_flag_and_setback_match_grim_check_java() {
+    let cfg = GrimConfig::default();
+    let pm = PunishmentManager::from_config(&cfg);
+    let mut suite = CheckSuite::new(&cfg, &pm);
+    let sim = &mut suite.prediction.simulation;
+    assert_eq!(sim.setback_vl, 25.0);
+    sim.violations = 25.0;
+    assert!(!sim.should_setback(false), "shouldSetback is strictly greater than setbackVL");
+    sim.violations = 25.000_001;
+    assert!(sim.should_setback(false));
+    assert!(!sim.should_setback(true));
+    // recordFlag does not consult isEnabled; isEnabled only gates packet modification.
+    sim.is_enabled = false;
+    let mut flags = Vec::new();
+    assert!(sim.flag(&mut flags, "verbose", false, false, false, false));
+    assert_eq!(flags.len(), 1);
+}

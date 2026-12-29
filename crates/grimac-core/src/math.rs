@@ -156,15 +156,32 @@ impl Vec3d {
         self.x == 0.0 && self.y == 0.0 && self.z == 0.0
     }
 
-    /// Vanilla 1.21.2+ `VectorUtils.normalize`.
+    /// Version-aware `VectorUtils.normalize` (1.21.2 threshold 1e-5, legacy 1e-4;
+    /// pre-1.17 length computed through float sqrt).
     #[must_use]
-    pub fn normalize_vanilla(self) -> Self {
-        let d = self.length();
-        if d < 1.0E-5_f32 as f64 {
+    pub fn normalize_vanilla_versioned(self, version: JavaMinecraftVersion) -> Self {
+        let length_squared = self.x * self.x + self.y * self.y + self.z * self.z;
+        let d = if version < JavaMinecraftVersion::V_1_17 {
+            f64::from((length_squared.sqrt()) as f32)
+        } else {
+            length_squared.sqrt()
+        };
+        let threshold = if version >= JavaMinecraftVersion::V_1_21_2 {
+            f64::from(1.0E-5_f32)
+        } else {
+            1.0E-4_f64
+        };
+        if d < threshold {
             Self::ZERO
         } else {
             Self::new(self.x / d, self.y / d, self.z / d)
         }
+    }
+
+    /// Vanilla 1.21.2+ `VectorUtils.normalize`.
+    #[must_use]
+    pub fn normalize_vanilla(self) -> Self {
+        self.normalize_vanilla_versioned(JavaMinecraftVersion::V_26_4_1)
     }
 
     /// GrimAC `VectorUtils.clampVector`.
