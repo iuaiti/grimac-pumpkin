@@ -166,6 +166,37 @@ fn mini_message_safe(input: &str) -> String {
     input.replace('<', "\\<")
 }
 
+/// Free form of PunishmentManager.replaceAlertPlaceholders so mutable group
+/// iteration does not conflict with reading manager-level format strings.
+#[allow(clippy::too_many_arguments)]
+fn replace_alert_placeholders(
+    alerts_format: &str,
+    alerts_format_proxy: &str,
+    prefix: &str,
+    experimental_symbol: &str,
+    original: &str,
+    player_name: &str,
+    display_name: &str,
+    description: &str,
+    stable_key: &str,
+    experimental: bool,
+    vl: usize,
+    verbose: &str,
+) -> String {
+    let exp_sym = if experimental { experimental_symbol } else { "" };
+    let replaced = original
+        .replace("[alert]", alerts_format)
+        .replace("[proxy]", alerts_format_proxy)
+        .replace("%check_name%", display_name)
+        .replace("%experimental%", exp_sym)
+        .replace("%vl%", &vl.to_string())
+        .replace("%description%", description)
+        .replace("%stable_key%", stable_key)
+        .replace("%prefix%", prefix)
+        .replace("%player%", player_name);
+    replaced.replace("%verbose%", &mini_message_safe(verbose))
+}
+
 /// Per-player punishment manager matching `PunishmentManager.java`.
 #[derive(Debug)]
 pub struct PunishmentManager {
@@ -199,36 +230,6 @@ impl PunishmentManager {
     }
 
     /// `PunishmentManager.replaceAlertPlaceholders` + `MessageUtil.replacePlaceholders`.
-    #[allow(clippy::too_many_arguments)]
-    fn replace_placeholders(
-        &self,
-        original: &str,
-        player_name: &str,
-        display_name: &str,
-        description: &str,
-        stable_key: &str,
-        experimental: bool,
-        vl: usize,
-        verbose: &str,
-    ) -> String {
-        let exp_sym = if experimental {
-            self.experimental_symbol.as_str()
-        } else {
-            ""
-        };
-        let replaced = original
-            .replace("[alert]", &self.alerts_format)
-            .replace("[proxy]", &self.alerts_format_proxy)
-            .replace("%check_name%", display_name)
-            .replace("%experimental%", exp_sym)
-            .replace("%vl%", &vl.to_string())
-            .replace("%description%", description)
-            .replace("%stable_key%", stable_key)
-            .replace("%prefix%", &self.prefix)
-            .replace("%player%", player_name);
-        replaced.replace("%verbose%", &mini_message_safe(verbose))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn handle_violation(
         &mut self,
@@ -268,6 +269,10 @@ impl PunishmentManager {
         verbose: &str,
     ) -> Vec<PunishmentAction> {
         let mut out = Vec::new();
+        let alerts_format = self.alerts_format.clone();
+        let alerts_format_proxy = self.alerts_format_proxy.clone();
+        let prefix = self.prefix.clone();
+        let experimental_symbol = self.experimental_symbol.clone();
         for group in &mut self.groups {
             if !group.matches(check_name, alt_name) {
                 continue;
@@ -287,7 +292,11 @@ impl PunishmentManager {
                     violation_count >= cmd.next_boundary
                 };
                 if should_run {
-                    let formatted = self.replace_placeholders(
+                    let formatted = replace_alert_placeholders(
+                        &alerts_format,
+                        &alerts_format_proxy,
+                        &prefix,
+                        &experimental_symbol,
                         &cmd.command,
                         player_name,
                         display_name,
@@ -304,7 +313,11 @@ impl PunishmentManager {
                     }
                     match cmd.command.as_str() {
                         "[alert]" => out.push(PunishmentAction::Alert {
-                            formatted: self.replace_placeholders(
+                            formatted: replace_alert_placeholders(
+                                &alerts_format,
+                                &alerts_format_proxy,
+                                &prefix,
+                                &experimental_symbol,
                                 "[alert]",
                                 player_name,
                                 display_name,
@@ -322,7 +335,11 @@ impl PunishmentManager {
                             verbose: verbose.to_owned(),
                         }),
                         "[proxy]" => out.push(PunishmentAction::Proxy {
-                            formatted: self.replace_placeholders(
+                            formatted: replace_alert_placeholders(
+                                &alerts_format,
+                                &alerts_format_proxy,
+                                &prefix,
+                                &experimental_symbol,
                                 "[proxy]",
                                 player_name,
                                 display_name,

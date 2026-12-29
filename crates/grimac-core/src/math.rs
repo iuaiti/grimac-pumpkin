@@ -259,7 +259,8 @@ impl Vec2f {
 
     #[must_use]
     pub fn length(self) -> f32 {
-        self.length_sq().sqrt()
+        // GrimMath.sqrt(float) = (float) Math.sqrt((double) value)
+        (f64::from(self.length_sq()).sqrt()) as f32
     }
 
     #[must_use]
@@ -349,6 +350,17 @@ impl GrimMath {
     #[must_use]
     pub fn radians(deg: f32) -> f32 {
         deg * DEGREES_TO_RADIANS
+    }
+
+    /// `GrimMath.movementInputYawRadians`: before 1.9 the multiply by PI is rounded
+    /// to float before dividing by 180.
+    #[must_use]
+    pub fn movement_input_yaw_radians(yaw: f32, version: JavaMinecraftVersion) -> f32 {
+        if version < JavaMinecraftVersion::V_1_9 {
+            yaw * std::f32::consts::PI / 180.0_f32
+        } else {
+            Self::radians(yaw)
+        }
     }
 
     #[must_use]
@@ -443,7 +455,16 @@ static LEGACY_SIN: LazyLock<[f32; 65_536]> = LazyLock::new(|| {
     table
 });
 
-/// Vanilla `1.21.11+` / `26.4` `SIN[65536]` table with exact cardinal overrides.
+/// Vanilla `1.21.11..=26.3` `SIN[65536]` table (`V1_21_11VanillaMath.java`), no overrides.
+static V1_21_11_SIN: LazyLock<[f32; 65_536]> = LazyLock::new(|| {
+    let mut table = [0.0_f32; 65_536];
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = (i as f64 / TRIG_SCALE_MODERN).sin() as f32;
+    }
+    table
+});
+
+/// Vanilla `26.4+` `SIN[65536]` table with exact cardinal overrides.
 static V26_4_SIN: LazyLock<[f32; 65_536]> = LazyLock::new(|| {
     let mut table = [0.0_f32; 65_536];
     for (i, slot) in table.iter_mut().enumerate() {
@@ -453,6 +474,20 @@ static V26_4_SIN: LazyLock<[f32; 65_536]> = LazyLock::new(|| {
     table[16_384] = 1.0;
     table[32_768] = 0.0;
     table[49_152] = -1.0;
+    table
+});
+
+/// OptiFine pre-1.8 `SIN[4096]` table (`LegacyFastMath.java`).
+static LEGACY_FAST_SIN: LazyLock<[f32; 4_096]> = LazyLock::new(|| {
+    let mut table = [0.0_f32; 4_096];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let angle = ((i as f32) + 0.5_f32) / 4096.0_f32 * (std::f32::consts::PI * 2.0_f32);
+        *slot = f64::from(angle).sin() as f32;
+    }
+    for i in (0..360).step_by(90) {
+        let idx = ((i as f32) * 11.377_778_f32) as i32 as usize & 4095;
+        table[idx] = f64::from(GrimMath::radians(i as f32)).sin() as f32;
+    }
     table
 });
 
@@ -496,8 +531,10 @@ impl TrigHandler {
             } else {
                 Self::vanilla_sin_legacy(angle)
             }
-        } else {
+        } else if self.client_version >= JavaMinecraftVersion::V_1_8 {
             OPTIFINE_SIN[((angle * 651.8986_f32) as i32 as usize) & 4095]
+        } else {
+            LEGACY_FAST_SIN[((angle * 651.8986_f32) as i32 as usize) & 4095]
         }
     }
 
@@ -511,8 +548,11 @@ impl TrigHandler {
             } else {
                 Self::vanilla_cos_legacy(angle)
             }
-        } else {
+        } else if self.client_version >= JavaMinecraftVersion::V_1_8 {
             OPTIFINE_SIN[((angle * 651.8986_f32 + 1024.0_f32) as i32 as usize) & 4095]
+        } else {
+            let shifted = angle + (std::f32::consts::PI / 2.0_f32);
+            LEGACY_FAST_SIN[((shifted * 651.8986_f32) as i32 as usize) & 4095]
         }
     }
 
@@ -530,14 +570,14 @@ impl TrigHandler {
     #[must_use]
     pub fn vanilla_sin_1_21_11(v: f64) -> f32 {
         let idx = ((v * TRIG_SCALE_MODERN) as i64 & 65_535) as usize;
-        V26_4_SIN[idx]
+        V1_21_11_SIN[idx]
     }
 
     /// Mirrors `V1_21_11VanillaMath.cos` (1.21.11 ..= 26.3).
     #[must_use]
     pub fn vanilla_cos_1_21_11(v: f64) -> f32 {
         let idx = ((v * TRIG_SCALE_MODERN + 16_384.0) as i64 & 65_535) as usize;
-        V26_4_SIN[idx]
+        V1_21_11_SIN[idx]
     }
 
     #[must_use]
@@ -562,6 +602,43 @@ impl TrigHandler {
         self.is_vanilla_math = !self.is_vanilla_math;
     }
 
+    /// `TrigHandler.getVanillaMathMovement` / `getShitMathMovement` movement output.
+    fn movement_from_angles(wanted_x: f64, wanted_z: f64, sin: f32, cos: f32, f: f32) -> (f64, f64) {
+        let denom = sin * sin + cos * cos;
+        let x = ((f64::from(sin) * wanted_z + f64::from(cos) * wanted_x) as f32) / denom / f;
+        let z = ((-f64::from(sin) * wanted_x + f64::from(cos) * wanted_z) as f32) / denom / f;
+        (f64::from(x), f64::from(z))
+    }
+
+    fn vanilla_movement(&self, wanted_x: f64, wanted_z: f64, yaw: f32) -> (f64, f64) {
+        let rad = GrimMath::movement_input_yaw_radians(yaw, self.client_version);
+        let (sin, cos) = if self.client_version >= JavaMinecraftVersion::V_26_4 {
+            (Self::vanilla_sin_26_4(f64::from(rad)), Self::vanilla_cos_26_4(f64::from(rad)))
+        } else if self.client_version >= JavaMinecraftVersion::V_1_21_11 {
+            (Self::vanilla_sin_1_21_11(f64::from(rad)), Self::vanilla_cos_1_21_11(f64::from(rad)))
+        } else {
+            (Self::vanilla_sin_legacy(rad), Self::vanilla_cos_legacy(rad))
+        };
+        Self::movement_from_angles(wanted_x, wanted_z, sin, cos, 0.1_f32)
+    }
+
+    fn fast_movement(&self, wanted_x: f64, wanted_z: f64, yaw: f32) -> (f64, f64) {
+        let rad = GrimMath::movement_input_yaw_radians(yaw, self.client_version);
+        let (sin, cos) = if self.client_version >= JavaMinecraftVersion::V_1_8 {
+            (
+                OPTIFINE_SIN[((rad * 651.8986_f32) as i32 as usize) & 4095],
+                OPTIFINE_SIN[((rad * 651.8986_f32 + 1024.0_f32) as i32 as usize) & 4095],
+            )
+        } else {
+            let shifted = rad + (std::f32::consts::PI / 2.0_f32);
+            (
+                LEGACY_FAST_SIN[((rad * 651.8986_f32) as i32 as usize) & 4095],
+                LEGACY_FAST_SIN[((shifted * 651.8986_f32) as i32 as usize) & 4095],
+            )
+        };
+        Self::movement_from_angles(wanted_x, wanted_z, sin, cos, 0.1_f32)
+    }
+
     /// Mirrors `TrigHandler.setOffset`.
     pub fn set_offset(&mut self, offset: f64, actual_movement: Vec3d, start_vel: Vec3d, yaw: f32) {
         if offset == 0.0 || offset > 1.0E-3 {
@@ -569,38 +646,18 @@ impl TrigHandler {
         }
         if offset > 1.0E-5 {
             let true_move = actual_movement - start_vel;
-            let rad = GrimMath::radians(yaw);
-            let eval = |sin: f32, cos: f32| -> f64 {
-                let denom = f64::from(sin * sin + cos * cos);
-                if denom == 0.0 {
-                    return f64::MAX;
-                }
-                let x = (f64::from(sin) * true_move.z + f64::from(cos) * true_move.x) / denom / 0.1;
-                let z = (f64::from(-sin) * true_move.x + f64::from(cos) * true_move.z) / denom / 0.1;
-                x.abs().min(z.abs()).min((x.abs() - z.abs()).abs())
-            };
-            let (vs, vc) = if self.client_version >= JavaMinecraftVersion::V_26_4 {
-                (
-                    Self::vanilla_sin_26_4(f64::from(rad)),
-                    Self::vanilla_cos_26_4(f64::from(rad)),
-                )
-            } else if self.client_version >= JavaMinecraftVersion::V_1_21_11 {
-                (
-                    Self::vanilla_sin_1_21_11(f64::from(rad)),
-                    Self::vanilla_cos_1_21_11(f64::from(rad)),
-                )
-            } else {
-                (Self::vanilla_sin_legacy(rad), Self::vanilla_cos_legacy(rad))
-            };
-            let v_err = eval(vs, vc);
-            let f_err = eval(
-                OPTIFINE_SIN[((rad * 651.8986_f32) as i32 as usize) & 4095],
-                OPTIFINE_SIN[((rad * 651.8986_f32 + 1024.0_f32) as i32 as usize) & 4095],
-            );
-            if v_err == f_err {
+            let (cx, cz) = self.vanilla_movement(true_move.x, true_move.z, yaw);
+            let (fx, fz) = self.fast_movement(true_move.x, true_move.z, yaw);
+            let cx = cx.abs();
+            let cz = cz.abs();
+            let fx = fx.abs();
+            let fz = fz.abs();
+            let min_correct = cx.min(cz).min((cx - cz).abs());
+            let min_fast = fx.min(fz).min((fx - fz).abs());
+            if min_correct == min_fast {
                 return;
             }
-            let prefer_vanilla = v_err < f_err;
+            let prefer_vanilla = min_correct < min_fast;
             if prefer_vanilla != self.is_vanilla_math {
                 self.buffer += 1.0;
             } else {

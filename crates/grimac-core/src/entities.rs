@@ -691,7 +691,7 @@ impl CompensatedCameraEntity {
 }
 
 /// Simple lag-compensated item stack snapshot for inventory checks.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrackedItem {
     pub item_id: u16,
     pub count: u8,
@@ -711,6 +711,8 @@ pub struct TrackedItem {
     pub min_attack_charge: Option<i32>,  // scaled * 1000
     pub is_consumable: bool,
     pub is_always_usable: bool,
+    /// minecraft:use_effects component speed_multiplier (1.21.11+).
+    pub use_effects_speed_multiplier: Option<f32>,
 }
 
 impl TrackedItem {
@@ -732,6 +734,7 @@ impl TrackedItem {
         min_attack_charge: None,
         is_consumable: false,
         is_always_usable: false,
+        use_effects_speed_multiplier: None,
     };
 
     #[must_use]

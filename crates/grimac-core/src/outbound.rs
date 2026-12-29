@@ -4,7 +4,7 @@
 use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::{
     AttackRangeImpl, ConsumableImpl, EnchantmentsImpl, EquipmentSlot, EquippableImpl, GliderImpl,
-    MaxDamageImpl, MinimumAttackChargeImpl,
+    MaxDamageImpl, MinimumAttackChargeImpl, UseEffectsImpl,
 };
 use pumpkin_data::dimension::Dimension;
 use pumpkin_data::enchantment::Enchantment;
@@ -1343,6 +1343,9 @@ pub fn tracked_from_item_stack(inner: &pumpkin_data::item_stack::ItemStack) -> T
         .get_data_component::<MinimumAttackChargeImpl>()
         .map(|c| (c.charge * 1000.0) as i32);
     let is_consumable = inner.get_data_component::<ConsumableImpl>().is_some();
+    let use_effects_speed_multiplier = inner
+        .get_data_component::<UseEffectsImpl>()
+        .map(|u| u.speed_multiplier);
 
     let mut riptide_level = 0_i32;
     let mut knockback_level = 0_i32;
@@ -1385,6 +1388,7 @@ pub fn tracked_from_item_stack(inner: &pumpkin_data::item_stack::ItemStack) -> T
         min_attack_charge,
         is_consumable,
         is_always_usable: false,
+        use_effects_speed_multiplier,
     }
 }
 
@@ -1624,6 +1628,11 @@ pub fn decode_item_stack_versioned(
             DataComponent::MinimumAttackCharge => {
                 let charge = buf.get_f32_be().ok()?;
                 tracked.min_attack_charge = Some((charge * 1000.0) as i32);
+            }
+            DataComponent::UseEffects => {
+                let _can_sprint = buf.get_bool().ok()?;
+                let _interact_vibrations = buf.get_bool().ok()?;
+                tracked.use_effects_speed_multiplier = Some(buf.get_f32_be().ok()?);
             }
             DataComponent::Consumable => {
                 tracked.is_consumable = true;
@@ -1914,6 +1923,7 @@ pub fn decode_item_stack_versioned(
             match comp {
                 DataComponent::Glider => tracked.has_glider = false,
                 DataComponent::Consumable => tracked.is_consumable = false,
+                DataComponent::UseEffects => tracked.use_effects_speed_multiplier = None,
                 DataComponent::MaxDamage => tracked.max_damage = 0,
                 DataComponent::AttackRange => tracked.attack_range = None,
                 DataComponent::MinimumAttackCharge => tracked.min_attack_charge = None,

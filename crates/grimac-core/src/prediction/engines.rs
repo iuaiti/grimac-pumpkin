@@ -9,7 +9,7 @@ use crate::collisions::{
 };
 use crate::config::GrimConfig;
 use crate::data::{
-    PacketStateData, StuckSpeed, VectorData, VectorType, VehicleData, VelocityData,
+    Hand, PacketStateData, StuckSpeed, VectorData, VectorType, VehicleData, VelocityData,
 };
 use crate::entities::{CompensatedEntities, CompensatedFireworks, CompensatedInventory, EntityKind};
 use crate::math::{Aabb, COLLISION_EPSILON, GrimMath, ReachUtils, TrigHandler, Vec3d};
@@ -116,6 +116,7 @@ impl PredictionEngine {
             ps,
             world,
             entities,
+            inv,
             packet_state,
             vehicle_data,
             config,
@@ -693,6 +694,7 @@ impl PredictionEngine {
         ps: &mut PhysicsState,
         world: &CompensatedWorld,
         entities: &CompensatedEntities,
+        inv: &CompensatedInventory,
         packet_state: &mut PacketStateData,
         vd: &VehicleData,
         config: &GrimConfig,
@@ -784,7 +786,9 @@ impl PredictionEngine {
             | EngineKind::RideableWater { input, .. }
             | EngineKind::RideableLava { input } => {
                 let handle_climb = matches!(kind, EngineKind::RideableNormal { .. });
-                let delta = ModernInputTransformer::movement_result_from_input(input, speed, ps.yaw, &ps.trig);
+                let delta = ModernInputTransformer::movement_result_from_input_versioned(
+                    input, speed, ps.yaw, &ps.trig, ps.client_version,
+                );
                 for v in start_vectors {
                     Self::expand_stuck_speed(&mut out, v, v.vector + delta, input, ps, config, handle_climb, on_scaffolding);
                     // Horse rearing lenience: also allow zero-input branch.
@@ -793,73 +797,77 @@ impl PredictionEngine {
             }
             EngineKind::Normal | EngineKind::Water { .. } | EngineKind::Lava => {
                 let handle_climb = matches!(kind, EngineKind::Normal);
-                let ki = packet_state.known_input;
-                let primary_fwd = if ki.forward == ki.backward {
-                    if ps.is_sprinting && !ps.is_swimming && !ki.backward {
-                        1.0_f32
-                    } else {
-                        0.0_f32
+                let mut forward_min: i32 = if ps.is_sprinting && !ps.is_swimming { 1 } else { -1 };
+                let mut forward_max: i32 = 1;
+                let mut strafe_min: i32 = -1;
+                let mut strafe_max: i32 = 1;
+                if ps.client_version >= JavaMinecraftVersion::V_1_21_2 {
+                    forward_min = 0;
+                    forward_max = 0;
+                    strafe_min = 0;
+                    strafe_max = 0;
+                    let known_input = packet_state.known_input;
+                    if known_input.forward || (ps.is_sprinting && !ps.is_swimming) {
+                        forward_max += 1;
+                        forward_min += 1;
                     }
-                } else if ki.forward {
-                    1.0_f32
-                } else {
-                    -1.0_f32
-                };
-                let primary_strafe = if ki.left == ki.right {
-                    0.0_f32
-                } else if ki.left {
-                    1.0_f32
-                } else {
-                    -1.0_f32
-                };
-                // Try the reported `known_input` first for O(1) early exit, then legal vanilla WASD
-                // directions so 1-tick `SPlayerInput` desync across 1.21.4-26.4.1 / high ping never false-flags.
-                let mut dirs: Vec<(f32, f32)> = Vec::with_capacity(9);
-                dirs.push((primary_fwd, primary_strafe));
-                let fwd_choices: &[f32] = if ps.is_sprinting && !ps.is_swimming {
-                    &[1.0_f32, 0.0_f32]
-                } else {
-                    &[1.0_f32, 0.0_f32, -1.0_f32]
-                };
-                for &f in fwd_choices {
-                    for &s in &[0.0_f32, 1.0_f32, -1.0_f32] {
-                        if !dirs.contains(&(f, s)) {
-                            dirs.push((f, s));
-                        }
+                    if known_input.backward && (!ps.is_sprinting || ps.is_swimming) {
+                        forward_max -= 1;
+                        forward_min -= 1;
+                    }
+                    if known_input.left {
+                        strafe_max += 1;
+                        strafe_min += 1;
+                    }
+                    if known_input.right {
+                        strafe_max -= 1;
+                        strafe_min -= 1;
                     }
                 }
                 let in_vehicle = entities.self_entity.riding.is_some();
+                let item_use_speed_multiplier = if ps.client_version >= JavaMinecraftVersion::V_1_21_11 {
+                    let item = match packet_state.item_in_use_hand {
+                        Hand::MainHand => inv.held_item(),
+                        Hand::OffHand => inv.off_hand(),
+                    };
+                    item.use_effects_speed_multiplier.unwrap_or(0.2_f32)
+                } else {
+                    0.2_f32
+                };
                 let mut slow_flag = ps.is_slow_movement;
                 for loop_slow in 0..2 {
                     let mut use_flag = packet_state.is_slowed_by_using_item();
                     for loop_use in 0..2 {
-                        for &(fwd, strafe) in &dirs {
-                            for v in start_vectors {
-                                if loop_slow == 1 && !v.is_zero_point_zero_three && config.force_slow_movement {
-                                    continue;
+                        for v in start_vectors {
+                            if loop_slow == 1 && !v.is_zero_point_zero_three && config.force_slow_movement {
+                                continue;
+                            }
+                            for strafe in strafe_min..=strafe_max {
+                                for forward in forward_min..=forward_max {
+                                    let inp = ModernInputTransformer::transform_inputs_to_vector_versioned(
+                                        strafe as f32,
+                                        0.0_f32,
+                                        forward as f32,
+                                        slow_flag,
+                                        ps.sneaking_speed_multiplier,
+                                        use_flag,
+                                        in_vehicle,
+                                        ps.client_version,
+                                        item_use_speed_multiplier,
+                                    );
+                                    let move_vec = ModernInputTransformer::movement_result_from_input_versioned(
+                                        inp, speed, ps.yaw, &ps.trig, ps.client_version,
+                                    );
+                                    let mut cand = v.return_new_modified(v.vector + move_vec, VectorType::InputResult);
+                                    cand.input = Some(inp);
+                                    if loop_use == 1 {
+                                        cand.add_vector_type(VectorType::FlipUseItem);
+                                    }
+                                    if loop_slow == 1 {
+                                        cand.add_vector_type(VectorType::FlipSneaking);
+                                    }
+                                    Self::expand_stuck_speed(&mut out, &cand, cand.vector, inp, ps, config, handle_climb, on_scaffolding);
                                 }
-                                let inp = ModernInputTransformer::transform_inputs_to_vector_versioned(
-                                    strafe,
-                                    0.0,
-                                    fwd,
-                                    slow_flag,
-                                    ps.sneaking_speed_multiplier,
-                                    use_flag,
-                                    in_vehicle,
-                                    ps.client_version,
-                                );
-                                let move_vec = ModernInputTransformer::movement_result_from_input(
-                                    inp, speed, ps.yaw, &ps.trig,
-                                );
-                                let mut cand = v.return_new_modified(v.vector + move_vec, VectorType::InputResult);
-                                cand.input = Some(inp);
-                                if loop_use == 1 {
-                                    cand.add_vector_type(VectorType::FlipUseItem);
-                                }
-                                if loop_slow == 1 {
-                                    cand.add_vector_type(VectorType::FlipSneaking);
-                                }
-                                Self::expand_stuck_speed(&mut out, &cand, cand.vector, inp, ps, config, handle_climb, on_scaffolding);
                             }
                         }
                         use_flag = !use_flag;
@@ -1028,6 +1036,7 @@ impl PredictionEngine {
             ps,
             world,
             entities,
+            inv,
             packet_state,
             vd,
             config,

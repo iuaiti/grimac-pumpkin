@@ -1269,10 +1269,127 @@ impl SneakingEstimator {
     }
 }
 
-/// `ModernInputTransformer` (`1.21.4` vs `1.21.5+ / 26.4.1`).
+/// Input transformer dispatch matching InputTransformer.getTransformer:
+/// 1.7..=1.13.2 -> FloatInputTransformer, 1.14..=1.21.4 -> DoubleInputTransformer,
+/// 1.21.5+ -> ModernInputTransformer.
 pub struct ModernInputTransformer;
 
 impl ModernInputTransformer {
+    /// GrimMath.sqrt(float) = (float) Math.sqrt((double) value).
+    #[must_use]
+    fn grim_sqrt(value: f32) -> f32 {
+        (f64::from(value).sqrt()) as f32
+    }
+
+    /// ModernInputTransformer.transformInputsToVector (1.21.5+).
+    #[must_use]
+    fn modern_transform(
+        sideways: f32,
+        vertical: f32,
+        forward: f32,
+        is_slow_movement: bool,
+        sneaking_speed_multiplier: f32,
+        is_slowed_by_item: bool,
+        in_vehicle: bool,
+        item_use_speed_multiplier: f32,
+    ) -> Vec3d {
+        let move_vector = Vec2f::new(sideways, forward).normalized();
+        let mut v = move_vector;
+        if v.length_sq() != 0.0_f32 {
+            v = v.scale(0.98_f32);
+            if is_slowed_by_item && !in_vehicle {
+                v = v.scale(item_use_speed_multiplier);
+            }
+            if is_slow_movement {
+                v = v.scale(sneaking_speed_multiplier);
+            }
+            // modifyInputSpeedForSquareMovement
+            let length = v.length();
+            if length > 0.0_f32 {
+                let multiplied = v.scale(1.0_f32 / length);
+                let x = multiplied.x.abs();
+                let z = multiplied.y.abs();
+                let additional = if z > x { x / z } else { z / x };
+                let distance = Self::grim_sqrt(1.0_f32 + additional * additional);
+                let min = (length * distance).min(1.0_f32);
+                v = multiplied.scale(min);
+            }
+        }
+        Vec3d::new(f64::from(v.x), f64::from(vertical), f64::from(v.y))
+    }
+
+    /// DoubleInputTransformer.transformInputsToVector (1.14 - 1.21.4).
+    #[must_use]
+    fn double_transform(
+        sideways: f32,
+        vertical: f32,
+        forward: f32,
+        is_slow_movement: bool,
+        sneaking_speed_multiplier: f32,
+        is_slowed_by_item: bool,
+        client_version: JavaMinecraftVersion,
+    ) -> Vec3d {
+        let mut best_x = if is_slow_movement {
+            sideways * sneaking_speed_multiplier
+        } else {
+            sideways.clamp(-1.0_f32, 1.0_f32)
+        };
+        let mut best_z = if is_slow_movement {
+            forward * sneaking_speed_multiplier
+        } else {
+            forward.clamp(-1.0_f32, 1.0_f32)
+        };
+        if is_slowed_by_item {
+            best_x *= 0.2_f32;
+            best_z *= 0.2_f32;
+        }
+        let mut x = f64::from(best_x) * f64::from(0.98_f32);
+        let mut z = f64::from(best_z) * f64::from(0.98_f32);
+        // Simulate float rounding imprecision
+        x = f64::from(x as f32);
+        z = f64::from(z as f32);
+        let length_squared = x * x + z * z;
+        if length_squared > 1.0 {
+            let d0 = if client_version < JavaMinecraftVersion::V_1_17 {
+                f64::from((length_squared.sqrt()) as f32)
+            } else {
+                length_squared.sqrt()
+            };
+            x /= d0;
+            z /= d0;
+        }
+        Vec3d::new(x, f64::from(vertical), z)
+    }
+
+    /// FloatInputTransformer.transformInputsToVector (1.7 - 1.13.2).
+    #[must_use]
+    fn float_transform(
+        sideways: f32,
+        vertical: f32,
+        forward: f32,
+        is_slow_movement: bool,
+        sneaking_speed_multiplier: f32,
+        is_slowed_by_item: bool,
+    ) -> Vec3d {
+        let mut best_x = if is_slow_movement {
+            sideways * sneaking_speed_multiplier
+        } else {
+            sideways.clamp(-1.0_f32, 1.0_f32)
+        };
+        let mut best_z = if is_slow_movement {
+            forward * sneaking_speed_multiplier
+        } else {
+            forward.clamp(-1.0_f32, 1.0_f32)
+        };
+        if is_slowed_by_item {
+            best_x *= 0.2_f32;
+            best_z *= 0.2_f32;
+        }
+        best_x *= 0.98_f32;
+        best_z *= 0.98_f32;
+        Vec3d::new(f64::from(best_x), f64::from(vertical), f64::from(best_z))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn transform_inputs_to_vector_versioned(
@@ -1284,48 +1401,42 @@ impl ModernInputTransformer {
         is_slowed_by_item: bool,
         in_vehicle: bool,
         client_version: JavaMinecraftVersion,
+        item_use_speed_multiplier: f32,
     ) -> Vec3d {
-        if client_version <= JavaMinecraftVersion::V_1_21_4 {
-            // Pre-1.21.5 does NOT apply `modifyInputSpeedForSquareMovement`!
-            let mut sx = sideways * 0.98_f32;
-            let mut fz = forward * 0.98_f32;
-            if is_slow_movement {
-                sx *= sneaking_speed_multiplier;
-                fz *= sneaking_speed_multiplier;
-            }
-            if is_slowed_by_item && !in_vehicle {
-                sx *= 0.2_f32;
-                fz *= 0.2_f32;
-            }
-            return Vec3d::new(f64::from(sx), f64::from(vertical), f64::from(fz));
+        if client_version <= JavaMinecraftVersion::V_1_13_2 {
+            Self::float_transform(
+                sideways,
+                vertical,
+                forward,
+                is_slow_movement,
+                sneaking_speed_multiplier,
+                is_slowed_by_item,
+            )
+        } else if client_version <= JavaMinecraftVersion::V_1_21_4 {
+            Self::double_transform(
+                sideways,
+                vertical,
+                forward,
+                is_slow_movement,
+                sneaking_speed_multiplier,
+                is_slowed_by_item,
+                client_version,
+            )
+        } else {
+            Self::modern_transform(
+                sideways,
+                vertical,
+                forward,
+                is_slow_movement,
+                sneaking_speed_multiplier,
+                is_slowed_by_item,
+                in_vehicle,
+                item_use_speed_multiplier,
+            )
         }
-        let mut v = Vec2f::new(sideways, forward).normalized();
-        if v.length_sq() != 0.0_f32 {
-            v = v.scale(0.98_f32);
-            if is_slowed_by_item && !in_vehicle {
-                v = v.scale(0.2_f32);
-            }
-            if is_slow_movement {
-                v = v.scale(sneaking_speed_multiplier);
-            }
-            // modifyInputSpeedForSquareMovement (1.21.5+)
-            let len = v.length();
-            if len > 0.0_f32 {
-                let ux = v.x / len;
-                let uz = v.y / len;
-                let min_a = ux.abs().min(uz.abs());
-                let max_a = ux.abs().max(uz.abs());
-                if max_a > 0.0_f32 {
-                    let ratio = min_a / max_a;
-                    let d = (1.0_f32 + ratio * ratio).sqrt();
-                    let clamped = (len * d).min(1.0_f32);
-                    v = Vec2f::new(ux * clamped, uz * clamped);
-                }
-            }
-        }
-        Vec3d::new(f64::from(v.x), f64::from(vertical), f64::from(v.y))
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn transform_inputs_to_vector(
         sideways: f32,
@@ -1345,7 +1456,51 @@ impl ModernInputTransformer {
             is_slowed_by_item,
             in_vehicle,
             JavaMinecraftVersion::V_26_4_1,
+            0.2_f32,
         )
+    }
+
+    #[must_use]
+    pub fn movement_result_from_input_versioned(
+        input: Vec3d,
+        speed: f32,
+        yaw: f32,
+        trig: &TrigHandler,
+        client_version: JavaMinecraftVersion,
+    ) -> Vec3d {
+        if client_version <= JavaMinecraftVersion::V_1_13_2 {
+            let mut sideways = input.x as f32;
+            let mut vertical = input.y as f32;
+            let mut forward = input.z as f32;
+            let mut length_squared = sideways * sideways + vertical * vertical + forward * forward;
+            if length_squared >= 1.0E-4_f32 {
+                length_squared = Self::grim_sqrt(length_squared);
+                if length_squared < 1.0_f32 {
+                    length_squared = 1.0_f32;
+                }
+                length_squared = speed / length_squared;
+                sideways *= length_squared;
+                vertical *= length_squared;
+                forward *= length_squared;
+                let yaw_radians = GrimMath::movement_input_yaw_radians(yaw, client_version);
+                let sin = trig.sin(yaw_radians);
+                let cos = trig.cos(yaw_radians);
+                Vec3d::new(
+                    f64::from(sideways * cos - forward * sin),
+                    f64::from(vertical),
+                    f64::from(forward * cos + sideways * sin),
+                )
+            } else {
+                Vec3d::ZERO
+            }
+        } else {
+            let yaw_rad = GrimMath::radians(yaw);
+            let sin = f64::from(trig.sin(yaw_rad));
+            let cos = f64::from(trig.cos(yaw_rad));
+            let s = input.x * f64::from(speed);
+            let f = input.z * f64::from(speed);
+            Vec3d::new(s * cos - f * sin, input.y * f64::from(speed), f * cos + s * sin)
+        }
     }
 
     #[must_use]
@@ -1355,12 +1510,13 @@ impl ModernInputTransformer {
         yaw: f32,
         trig: &TrigHandler,
     ) -> Vec3d {
-        let yaw_rad = GrimMath::radians(yaw);
-        let sin = f64::from(trig.sin(yaw_rad));
-        let cos = f64::from(trig.cos(yaw_rad));
-        let s = input.x * f64::from(speed);
-        let f = input.z * f64::from(speed);
-        Vec3d::new(s * cos - f * sin, input.y * f64::from(speed), f * cos + s * sin)
+        Self::movement_result_from_input_versioned(
+            input,
+            speed,
+            yaw,
+            trig,
+            JavaMinecraftVersion::V_26_4_1,
+        )
     }
 }
 
