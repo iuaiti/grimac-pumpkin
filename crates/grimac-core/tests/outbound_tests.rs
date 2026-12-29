@@ -118,7 +118,8 @@ fn chunk_column_single_indirect_and_direct_sections() {
 fn section_blocks_update_round_trip() {
     let pos = BlockPos::new(18, -5, -31);
     let state = Block::STONE.default_state.id;
-    let pkt = CMultiBlockUpdate::new(&[(pos, state)]);
+    let updates = [(pos, state)];
+    let pkt = CMultiBlockUpdate::new(&updates);
     let bytes = encode(&pkt);
     let mut slice = bytes.as_slice();
     let decoded = decode_section_blocks_update(&mut slice);
