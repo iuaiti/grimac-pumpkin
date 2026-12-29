@@ -61,8 +61,8 @@ impl ScaffoldingChecks {
     pub fn new(cfg: &GrimConfig) -> Self {
         let cv = &cfg.place_cancel_vl;
         Self {
-            air_liquid_place: sc_meta("AirLiquidPlace", "grim.scaffolding.air_liquid_place", "Placed block against invalid support", false, cv.air_liquid_place),
-            duplicate_rot_place: sc_meta("DuplicateRotPlace", "grim.scaffolding.duplicate_rot_place", "Repeated same rotation delta while placing", true, cv.default_cancel_vl),
+            air_liquid_place: sc_meta("AirLiquidPlace", "grim.scaffolding.air_liquid_place", "Placed a block against an invalid support", false, cv.air_liquid_place),
+            duplicate_rot_place: sc_meta("DuplicateRotPlace", "grim.scaffolding.duplicate_rot_place", "Repeated the same rotation delta while placing blocks", true, cv.default_cancel_vl),
             dr_delta_x: 0.0,
             dr_delta_y: 0.0,
             dr_delta_dots_x: 0.0,
@@ -77,8 +77,8 @@ impl ScaffoldingChecks {
             mp_last_face: None,
             mp_last_cursor: Vec3d::ZERO,
             mp_last_pos: None,
-            position_place: sc_meta("PositionPlace", "grim.scaffolding.position_place", "Placed block against hidden face", false, cv.position_place),
-            rotation_place: sc_meta("RotationPlace", "grim.scaffolding.rotation_place", "Placed block while not looking at it", false, cv.rotation_place),
+            position_place: sc_meta("PositionPlace", "grim.scaffolding.position_place", "Placed a block against a hidden face", false, cv.position_place),
+            rotation_place: sc_meta("RotationPlace", "grim.scaffolding.rotation_place", "Placed a block while not looking at it", false, cv.rotation_place),
             rp_buffer: 0.0,
             rp_ignore_post: false,
         }

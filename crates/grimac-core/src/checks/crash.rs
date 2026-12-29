@@ -43,17 +43,17 @@ impl CrashChecks {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            a: cr_meta("CrashA", "grim.crash.large_position", "Position outside valid world bounds"),
-            b: cr_meta("CrashB", "grim.crash.creative_while_not_creative", "Creative slot packet while not creative"),
-            c: cr_meta("CrashC", "grim.crash.nan_position", "Non-finite position or rotation"),
+            a: cr_meta("CrashA", "grim.crash.large_position", "Sent a position outside the valid world bounds"),
+            b: cr_meta("CrashB", "grim.crash.creative_while_not_creative", "Sent creative mode inventory click packets while not in creative mode"),
+            c: cr_meta("CrashC", "grim.crash.nan_position", "Sent non-finite position or rotation"),
             d: cr_meta("CrashD", "grim.crash.lectern", "Clicking slots in lectern window"),
             d_lectern_id: -1,
             d_is_lectern: false,
-            e: cr_meta("CrashE", "grim.crash.low_view_distance", "Client view distance below 2"),
-            f: cr_meta("CrashF", "grim.crash.button_crash", "Inventory click with invalid button or slot"),
-            g: cr_meta("CrashG", "grim.crash.negative_sequence", "Negative sequence id"),
-            h: cr_meta("CrashH", "grim.crash.invalid_tab_complete", "Invalid or excessive tab complete"),
-            i: cr_meta("CrashI", "grim.crash.invalid_bundle_slot", "Invalid negative bundle slot index"),
+            e: cr_meta("CrashE", "grim.crash.low_view_distance", "Sent a client view distance below the minimum allowed value"),
+            f: cr_meta("CrashF", "grim.crash.button_crash", "Sent an inventory click with an invalid button or slot value"),
+            g: cr_meta("CrashG", "grim.crash.negative_sequence", "Sent negative sequence id"),
+            h: cr_meta("CrashH", "grim.crash.invalid_tab_complete", "Sent a tab complete request with invalid or excessive length"),
+            i: cr_meta("CrashI", "grim.crash.invalid_bundle_slot", "Sent a bundle item selection with an invalid negative slot index"),
         }
     }
 

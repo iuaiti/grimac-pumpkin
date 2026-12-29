@@ -226,6 +226,7 @@ pub struct PunishmentGroupConfig {
 pub struct MessagesConfig {
     pub prefix: String,
     pub alerts_format: String,
+    pub alerts_format_proxy: String,
     pub alerts_enabled: String,
     pub alerts_disabled: String,
     pub verbose_enabled: String,
@@ -308,6 +309,7 @@ impl Default for ClientBrandSettings {
                 "^vanilla$".to_owned(),
                 "^fabric$".to_owned(),
                 "^quilt$".to_owned(),
+                "^lunarclient:v\\d+\\.\\d+\\.\\d+-\\d{4},(?:fabric|forge)$".to_owned(),
                 "^Feather Fabric$".to_owned(),
                 "^labymod$".to_owned(),
             ],
@@ -320,7 +322,7 @@ impl Default for SpectatorSettings {
     fn default() -> Self {
         Self {
             hide_regardless: false,
-            allowed_worlds: Vec::new(),
+            allowed_worlds: vec![String::new()],
         }
     }
 }
@@ -328,12 +330,12 @@ impl Default for SpectatorSettings {
 impl Default for SimulationSettings {
     fn default() -> Self {
         Self {
-            setback_decay_multiplier: 0.995,
-            threshold: 0.005,
-            immediate_setback_threshold: 0.15,
+            setback_decay_multiplier: 0.999,
+            threshold: 0.001,
+            immediate_setback_threshold: 0.1,
             max_advantage: 1.0,
             max_ceiling: 4.0,
-            setback_violation_threshold: 3.0,
+            setback_violation_threshold: 1.0,
         }
     }
 }
@@ -381,8 +383,8 @@ impl Default for ExplosionSettings {
 impl Default for TimerSettings {
     fn default() -> Self {
         Self {
-            setback_vl: 8.0,
-            drift_ms: 150.0,
+            setback_vl: 10.0,
+            drift_ms: 120.0,
         }
     }
 }
@@ -390,9 +392,9 @@ impl Default for TimerSettings {
 impl Default for TimerLimitSettings {
     fn default() -> Self {
         Self {
-            ping_abuse_limit_threshold_ms: 1500,
-            drift_ms: 150.0,
-            setback_vl: 8.0,
+            ping_abuse_limit_threshold_ms: 1000,
+            drift_ms: 120.0,
+            setback_vl: 10.0,
         }
     }
 }
@@ -474,21 +476,21 @@ impl Default for PlaceCancelVlSettings {
 impl Default for MessagesConfig {
     fn default() -> Self {
         Self {
-            prefix: "[Grim]".to_owned(),
-            alerts_format: "%prefix% %player% failed %check_name%%experimental% (x%vl%) %verbose%"
-                .to_owned(),
-            alerts_enabled: "%prefix% Alerts enabled".to_owned(),
-            alerts_disabled: "%prefix% Alerts disabled".to_owned(),
-            verbose_enabled: "%prefix% Verbose enabled".to_owned(),
-            verbose_disabled: "%prefix% Verbose disabled".to_owned(),
-            brands_enabled: "%prefix% Brands enabled".to_owned(),
-            brands_disabled: "%prefix% Brands disabled".to_owned(),
-            client_brand_format: "%prefix% %player% joined using %brand%".to_owned(),
+            prefix: "&bGrim &8\u{00BB}".to_owned(),
+            alerts_format: "%prefix% &f%player% &bfailed <hover:show_text:\"&b%check_name%%experimental%\n&8Description: &f%description%\">&f%check_name%%experimental%</hover> &f(x&c%vl%&f) &7%verbose%".to_owned(),
+            alerts_format_proxy: "%prefix% &f[&cproxy&f] &f%player% &bfailed &f%check_name%%experimental% &f(x&c%vl%&f) &7%verbose%".to_owned(),
+            alerts_enabled: "%prefix% &fAlerts enabled".to_owned(),
+            alerts_disabled: "%prefix% &fAlerts disabled".to_owned(),
+            verbose_enabled: "%prefix% &fVerbose enabled".to_owned(),
+            verbose_disabled: "%prefix% &fVerbose disabled".to_owned(),
+            brands_enabled: "%prefix% &fBrands enabled".to_owned(),
+            brands_disabled: "%prefix% &fBrands disabled".to_owned(),
+            client_brand_format: "%prefix% &f%player% joined using %brand%".to_owned(),
             experimental_symbol: "*".to_owned(),
-            disconnect_timeout: "Timed out".to_owned(),
-            disconnect_closed: "Disconnected by anticheat".to_owned(),
-            disconnect_error: "An error occurred whilst processing packets.".to_owned(),
-            reloaded: "%prefix% Reloaded configuration.".to_owned(),
+            disconnect_timeout: "<lang:disconnect.timeout>".to_owned(),
+            disconnect_closed: "<lang:disconnect.closed>".to_owned(),
+            disconnect_error: "<red>An error occurred whilst processing packets. Please contact the administrators.".to_owned(),
+            reloaded: "%prefix% &fConfig has been reloaded.".to_owned(),
         }
     }
 }
@@ -580,22 +582,22 @@ pub fn default_punishments() -> Vec<PunishmentGroupConfig> {
         g(
             "Simulation",
             &["Simulation", "GroundSpoof", "Timer", "TimerLimit", "NoFall"],
-            &["1:5 [alert]", "1:1 [log]", "100:100 [webhook]", "100:100 [proxy]"],
+            &["100:40 [alert]", "1:1 [log]", "100:100 [webhook]", "100:100 [proxy]"],
         ),
         g(
             "Knockback",
             &["Knockback", "Explosion"],
-            &["1:3 [alert]", "1:1 [log]", "20:20 [webhook]", "20:20 [proxy]"],
+            &["5:5 [alert]", "1:1 [log]", "20:20 [webhook]", "20:20 [proxy]"],
         ),
         g(
             "Post",
             &["Post"],
-            &["5:5 [alert]", "1:1 [log]", "40:40 [webhook]", "40:40 [proxy]"],
+            &["20:20 [alert]", "1:1 [log]", "40:40 [webhook]", "40:40 [proxy]"],
         ),
         g(
             "BadPackets",
             &["BadPackets", "PacketOrder", "Crash"],
-            &["5:5 [alert]", "1:1 [log]", "40:40 [webhook]", "40:40 [proxy]"],
+            &["20:20 [alert]", "1:1 [log]", "40:40 [webhook]", "40:40 [proxy]"],
         ),
         g(
             "Reach",
@@ -605,7 +607,7 @@ pub fn default_punishments() -> Vec<PunishmentGroupConfig> {
         g(
             "Hitboxes",
             &["Hitboxes"],
-            &["1:3 [alert]", "1:1 [log]", "5:3 [webhook]", "5:3 [proxy]"],
+            &["5:3 [alert]", "1:1 [log]", "5:3 [webhook]", "5:3 [proxy]"],
         ),
         g(
             "Misc",
@@ -622,14 +624,14 @@ pub fn default_punishments() -> Vec<PunishmentGroupConfig> {
                 "Chat",
                 "Exploit",
             ],
-            &["3:3 [alert]", "1:1 [log]", "20:10 [webhook]", "20:10 [proxy]"],
+            &["10:5 [alert]", "1:1 [log]", "20:10 [webhook]", "20:10 [proxy]"],
         ),
         g(
             "Combat",
             &["Interact", "Aim", "FastStab"],
-            &["5:5 [alert]", "1:1 [log]"],
+            &["20:40 [alert]", "1:1 [log]"],
         ),
-        g("Autoclicker", &["Autoclicker"], &["5:10 [alert]", "1:1 [log]"]),
+        g("Autoclicker", &["Autoclicker"], &["20:40 [alert]", "1:1 [log]"]),
     ]
 }
 
@@ -663,10 +665,10 @@ impl GrimConfig {
         if !(2..=4).contains(&self.exploit.distance_to_check_for_ghostblocks) {
             self.exploit.distance_to_check_for_ghostblocks = 2;
         }
-        if self.simulation.immediate_setback_threshold < 0.0 {
+        if self.simulation.immediate_setback_threshold == -1.0 {
             self.simulation.immediate_setback_threshold = f64::MAX;
         }
-        if self.simulation.max_advantage < 0.0 {
+        if self.simulation.max_advantage == -1.0 {
             self.simulation.max_advantage = f64::MAX;
         }
         if self.knockback.immediate_setback_threshold < 0.0 {

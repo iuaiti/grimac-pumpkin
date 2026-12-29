@@ -39,10 +39,10 @@ impl VehicleChecks {
     pub fn new() -> Self {
         Self {
             a: vh_meta("VehicleA", "grim.vehicle.impossible_input", "Impossible input values", false),
-            b: vh_meta("VehicleB", "grim.vehicle.spoofed_vehicle", "Claimed to be in a vehicle while not in one", false),
-            c: vh_meta("VehicleC", "grim.vehicle.vehicle_control", "Moved vehicle without expected control item", false),
+            b: vh_meta("VehicleB", "grim.vehicle.spoofed_vehicle", "Claimed to be in a vehicle while not in a vehicle", false),
+            c: vh_meta("VehicleC", "grim.vehicle.vehicle_control", "Moved a vehicle in a way that did not match predicted vehicle control", false),
             d: vh_meta("VehicleD", "grim.vehicle.spoofed_jump", "Jumped in a vehicle that cannot jump", true),
-            e: vh_meta("VehicleE", "grim.vehicle.spoofed_boat", "Sent boat paddles while not in a boat", true),
+            e: vh_meta("VehicleE", "grim.vehicle.spoofed_boat", "Sent boat paddle states while not in a boat", true),
             f: vh_meta("VehicleF", "grim.vehicle.boat_input_mismatch", "Sent incorrect boat paddle states", true),
             last_tick_vehicle_id: None,
         }

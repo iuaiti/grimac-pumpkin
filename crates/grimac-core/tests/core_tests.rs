@@ -117,11 +117,45 @@ fn config_punishments_and_check_count() {
 
     let mut pm = PunishmentManager::from_config(&cfg);
     assert!(pm.is_check_enabled("Simulation", "UNKNOWN"));
-    let actions = pm.handle_violation("Steve", "Simulation", "UNKNOWN", "Simulation", false, "0.1");
-    assert!(actions.iter().any(|a| matches!(a, PunishmentAction::Log { .. })));
+    let actions = pm.handle_violation(
+        "Steve",
+        "Simulation",
+        "UNKNOWN",
+        "Simulation",
+        "Moved differently than predicted movement simulation",
+        "grim.prediction.simulation",
+        false,
+        "0.1",
+    );
+    assert!(actions.is_empty());
+    for _ in 0..99 {
+        let _ = pm.handle_violation(
+            "Steve",
+            "Simulation",
+            "UNKNOWN",
+            "Simulation",
+            "Moved differently than predicted movement simulation",
+            "grim.prediction.simulation",
+            false,
+            "0.1",
+        );
+    }
+    let actions = pm.handle_violation(
+        "Steve",
+        "Simulation",
+        "UNKNOWN",
+        "Simulation",
+        "Moved differently than predicted movement simulation",
+        "grim.prediction.simulation",
+        false,
+        "0.1",
+    );
+    assert!(actions.iter().any(|a| matches!(a, PunishmentAction::Alert { .. })));
+    assert!(actions.iter().any(|a| matches!(a, PunishmentAction::Webhook { .. })));
+    assert!(actions.iter().any(|a| matches!(a, PunishmentAction::Proxy { .. })));
 
     let suite = CheckSuite::new(&cfg, &pm);
-    assert_eq!(suite.total_check_count(), 131);
+    assert_eq!(suite.total_check_count(), 129);
 }
 
 #[test]

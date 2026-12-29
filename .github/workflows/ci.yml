@@ -14,6 +14,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "2"
   PUMPKIN_COMMIT: f4680c146ab2be96207d37e06a88217cc84174ab
+  GRIM_COMMIT: 509db8228f475b185881a7978fe093df2f1d7d9d
 
 jobs:
   core-tests:
@@ -33,6 +34,16 @@ jobs:
           git init -q
           git remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
           git fetch --depth 1 origin "${PUMPKIN_COMMIT}"
+          git checkout -q FETCH_HEAD
+          git rev-parse --short HEAD
+
+      - name: Checkout GrimAC reference (pinned commit)
+        run: |
+          mkdir -p Grim
+          cd Grim
+          git init -q
+          git remote add origin https://github.com/GrimAnticheat/Grim.git
+          git fetch --depth 1 origin "${GRIM_COMMIT}"
           git checkout -q FETCH_HEAD
           git rev-parse --short HEAD
 

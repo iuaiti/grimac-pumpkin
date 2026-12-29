@@ -48,10 +48,10 @@ impl MultiActionsChecks {
             d: ma_meta("MultiActionsD", "grim.multiactions.inventory_close_while_moving", "Closed inventory while moving", false, -1),
             e: ma_meta("MultiActionsE", "grim.multiactions.swing_while_using", "Swinging while using an item", true, -1),
             e_dropping: false,
-            f: ma_meta("MultiActionsF", "grim.multiactions.block_and_entity_interact", "Interacting with block and entity in same tick", true, 5),
+            f: ma_meta("MultiActionsF", "grim.multiactions.block_and_entity_interact", "Interacting with a block and an entity in the same tick", true, 5),
             f_block: false,
             f_entity: false,
-            g: ma_meta("MultiActionsG", "grim.multiactions.action_while_rowing", "Action while rowing a boat", true, 5),
+            g: ma_meta("MultiActionsG", "grim.multiactions.action_while_rowing", "Attacking or using items while rowing a boat", true, 5),
         }
     }
 

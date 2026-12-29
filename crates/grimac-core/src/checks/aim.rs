@@ -1,5 +1,5 @@
 //! Aim processor (`RunningMode` GCD sensitivity estimation) and checks:
-//! `AimDuplicateLook`, `AimModulo360`, and `Baritone`.
+//! `AimDuplicateLook` and `AimModulo360`.
 
 use crate::data::RotationUpdate;
 use crate::math::{GrimMath, MINIMUM_DIVISOR, RunningMode};
@@ -28,8 +28,6 @@ pub struct AimChecks {
     dup_exempt: bool,
     pub modulo_360: CheckState,
     mod_last_delta_yaw: f32,
-    pub baritone: CheckState,
-    baritone_verbose: i32,
 }
 
 impl AimChecks {
@@ -79,27 +77,12 @@ impl AimChecks {
                 -1,
             ),
             mod_last_delta_yaw: 0.0,
-            baritone: CheckState::new(
-                CheckMeta {
-                    name: "Baritone",
-                    config_name: "Baritone",
-                    alt_name: "UNKNOWN",
-                    stable_key: "grim.baritone.baritone",
-                    description: "Detected Baritone like behavior",
-                    default_decay: 0.05,
-                    default_setback_vl: 25.0,
-                    experimental: false,
-                },
-                -1,
-            ),
-            baritone_verbose: 0,
         }
     }
 
     pub fn reload(&mut self, cfg: &crate::config::GrimConfig, punishments: &PunishmentManager) {
         self.duplicate_look.reload(cfg, punishments);
         self.modulo_360.reload(cfg, punishments);
-        self.baritone.reload(cfg, punishments);
     }
 
     #[must_use]
@@ -176,24 +159,6 @@ impl AimChecks {
             self.mod_last_delta_yaw = delta_yaw;
         }
 
-        // Baritone (note GrimAC quirk: checks divisorPitch, logs convertToSensitivity(divisorYaw))
-        if delta_yaw == 0.0 && dp > 0.0 && dp < 1.0 && update.new_pitch.abs() != 90.0 {
-            if self.divisor_pitch < MINIMUM_DIVISOR {
-                self.baritone_verbose += 1;
-                if self.baritone_verbose > 8 {
-                    let _ = self.baritone.flag(
-                        flags,
-                        format!("divisor={}", Self::convert_to_sensitivity(self.divisor_yaw)),
-                        disable_grim,
-                        exp_enabled,
-                        false,
-                        true,
-                    );
-                }
-            } else {
-                self.baritone_verbose = 0;
-            }
-        }
     }
 }
 

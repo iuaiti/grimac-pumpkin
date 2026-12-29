@@ -28,12 +28,11 @@ impl ViolationHistory {
         }
     }
 
-    fn record(&mut self, check_name: &str, now_ns: i64) -> usize {
-        self.expire(now_ns);
+    fn record(&mut self, check_name: &str, now_ns: i64) {
         self.entries.push_back((now_ns, check_name.to_owned()));
         let count = self.counts.entry(check_name.to_owned()).or_insert(0);
         *count += 1;
-        *count
+        self.expire(now_ns);
     }
 
     fn expire(&mut self, now_ns: i64) {
@@ -52,6 +51,14 @@ impl ViolationHistory {
                 break;
             }
         }
+    }
+
+    fn count(&self, check_name: &str) -> usize {
+        self.counts.get(check_name).copied().unwrap_or(0)
+    }
+
+    fn size(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -77,6 +84,13 @@ impl ParsedCommand {
             execute_count: 0,
             next_boundary: threshold,
         })
+    }
+
+    /// `PunishmentManager.advanceBoundary`: `nextBoundary += ((violationCount - nextBoundary) / interval + 1) * interval`.
+    fn advance_boundary(&mut self, violation_count: usize) {
+        if self.interval > 0 && violation_count >= self.next_boundary {
+            self.next_boundary += ((violation_count - self.next_boundary) / self.interval + 1) * self.interval;
+        }
     }
 }
 
@@ -122,7 +136,7 @@ impl PunishmentGroup {
         let an = alt_name.to_ascii_lowercase();
         let mut matched = false;
         for (negated, token) in &self.match_tokens {
-            let hit = cn.contains(token) || (!an.is_empty() && an != "unknown" && an.contains(token));
+            let hit = cn.contains(token) || an.contains(token);
             if *negated && hit {
                 return false;
             }
@@ -138,15 +152,18 @@ impl PunishmentGroup {
 #[derive(Debug, Clone)]
 pub enum PunishmentAction {
     Alert { formatted: String },
-    Log { check_name: String, vl: usize, verbose: String },
     Webhook {
-        check_name: String,
+        display_name: String,
         vl: usize,
         verbose: String,
-        formatted: String,
     },
     Proxy { formatted: String },
     Command { command: String },
+}
+
+/// `MessageUtil.miniMessageSafe`: escape MiniMessage tags in user-controlled verbose text.
+fn mini_message_safe(input: &str) -> String {
+    input.replace('<', "\\<")
 }
 
 /// Per-player punishment manager matching `PunishmentManager.java`.
@@ -154,6 +171,7 @@ pub enum PunishmentAction {
 pub struct PunishmentManager {
     groups: Vec<PunishmentGroup>,
     alerts_format: String,
+    alerts_format_proxy: String,
     prefix: String,
     experimental_symbol: String,
 }
@@ -169,6 +187,7 @@ impl PunishmentManager {
         Self {
             groups,
             alerts_format: cfg.messages.alerts_format.clone(),
+            alerts_format_proxy: cfg.messages.alerts_format_proxy.clone(),
             prefix: cfg.messages.prefix.clone(),
             experimental_symbol: cfg.messages.experimental_symbol.clone(),
         }
@@ -179,74 +198,146 @@ impl PunishmentManager {
         self.groups.iter().any(|g| g.matches(check_name, alt_name))
     }
 
+    /// `PunishmentManager.replaceAlertPlaceholders` + `MessageUtil.replacePlaceholders`.
+    #[allow(clippy::too_many_arguments)]
+    fn replace_placeholders(
+        &self,
+        original: &str,
+        player_name: &str,
+        display_name: &str,
+        description: &str,
+        stable_key: &str,
+        experimental: bool,
+        vl: usize,
+        verbose: &str,
+    ) -> String {
+        let exp_sym = if experimental {
+            self.experimental_symbol.as_str()
+        } else {
+            ""
+        };
+        let replaced = original
+            .replace("[alert]", &self.alerts_format)
+            .replace("[proxy]", &self.alerts_format_proxy)
+            .replace("%check_name%", display_name)
+            .replace("%experimental%", exp_sym)
+            .replace("%vl%", &vl.to_string())
+            .replace("%description%", description)
+            .replace("%stable_key%", stable_key)
+            .replace("%prefix%", &self.prefix)
+            .replace("%player%", player_name);
+        replaced.replace("%verbose%", &mini_message_safe(verbose))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_violation(
         &mut self,
         player_name: &str,
         check_name: &str,
         alt_name: &str,
         display_name: &str,
+        description: &str,
+        stable_key: &str,
         experimental: bool,
         verbose: &str,
     ) -> Vec<PunishmentAction> {
-        let now_ns = now_nanos();
+        self.handle_violation_at(
+            now_nanos(),
+            player_name,
+            check_name,
+            alt_name,
+            display_name,
+            description,
+            stable_key,
+            experimental,
+            verbose,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_violation_at(
+        &mut self,
+        now_ns: i64,
+        player_name: &str,
+        check_name: &str,
+        alt_name: &str,
+        display_name: &str,
+        description: &str,
+        stable_key: &str,
+        experimental: bool,
+        verbose: &str,
+    ) -> Vec<PunishmentAction> {
         let mut out = Vec::new();
         for group in &mut self.groups {
             if !group.matches(check_name, alt_name) {
                 continue;
             }
-            let vl = group.history.record(check_name, now_ns);
-            let exp_sym = if experimental {
-                self.experimental_symbol.as_str()
-            } else {
-                ""
-            };
-            let format_msg = |template: &str| {
-                template
-                    .replace("%prefix%", &self.prefix)
-                    .replace("%player%", player_name)
-                    .replace("%check_name%", display_name)
-                    .replace("%experimental%", exp_sym)
-                    .replace("%vl%", &vl.to_string())
-                    .replace("%verbose%", verbose)
-            };
+            group.history.record(check_name, now_ns);
+            let vl = group.history.count(check_name);
+            let violation_count = group.history.size();
             for cmd in &mut group.commands {
-                if vl < cmd.threshold {
+                if violation_count < cmd.threshold {
+                    // Interval commands re-arm after the active rolling count cools below their threshold.
                     cmd.next_boundary = cmd.threshold;
                     continue;
                 }
-                let should_fire = if cmd.interval == 0 {
+                let should_run = if cmd.interval == 0 {
                     cmd.execute_count == 0
-                } else if vl >= cmd.next_boundary {
-                    cmd.next_boundary += ((vl - cmd.next_boundary) / cmd.interval + 1) * cmd.interval;
-                    true
                 } else {
-                    false
+                    violation_count >= cmd.next_boundary
                 };
-                if !should_fire {
-                    continue;
+                if should_run {
+                    let formatted = self.replace_placeholders(
+                        &cmd.command,
+                        player_name,
+                        display_name,
+                        description,
+                        stable_key,
+                        experimental,
+                        vl,
+                        verbose,
+                    );
+                    if cmd.interval == 0 {
+                        cmd.execute_count += 1;
+                    } else {
+                        cmd.advance_boundary(violation_count);
+                    }
+                    match cmd.command.as_str() {
+                        "[alert]" => out.push(PunishmentAction::Alert {
+                            formatted: self.replace_placeholders(
+                                "[alert]",
+                                player_name,
+                                display_name,
+                                description,
+                                stable_key,
+                                experimental,
+                                vl,
+                                verbose,
+                            ),
+                        }),
+                        "[log]" => {}
+                        "[webhook]" => out.push(PunishmentAction::Webhook {
+                            display_name: display_name.to_owned(),
+                            vl,
+                            verbose: verbose.to_owned(),
+                        }),
+                        "[proxy]" => out.push(PunishmentAction::Proxy {
+                            formatted: self.replace_placeholders(
+                                "[proxy]",
+                                player_name,
+                                display_name,
+                                description,
+                                stable_key,
+                                experimental,
+                                vl,
+                                verbose,
+                            ),
+                        }),
+                        _ => out.push(PunishmentAction::Command { command: formatted }),
+                    }
                 }
-                cmd.execute_count += 1;
-                match cmd.command.as_str() {
-                    "[alert]" => out.push(PunishmentAction::Alert {
-                        formatted: format_msg(&self.alerts_format),
-                    }),
-                    "[log]" => out.push(PunishmentAction::Log {
-                        check_name: check_name.to_owned(),
-                        vl,
-                        verbose: verbose.to_owned(),
-                    }),
-                    "[webhook]" => out.push(PunishmentAction::Webhook {
-                        check_name: check_name.to_owned(),
-                        vl,
-                        verbose: verbose.to_owned(),
-                        formatted: format_msg(&self.alerts_format),
-                    }),
-                    "[proxy]" => out.push(PunishmentAction::Proxy {
-                        formatted: format_msg(&self.alerts_format),
-                    }),
-                    other => out.push(PunishmentAction::Command {
-                        command: format_msg(other),
-                    }),
+                if cmd.interval > 0 {
+                    cmd.execute_count += 1;
                 }
             }
         }

@@ -1,4 +1,4 @@
-//! Prediction, ground-spoof, phase, NoFall, NoSlow, and FlightA checks.
+//! Prediction, ground-spoof, phase, NoFall, and NoSlow checks.
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -45,9 +45,6 @@ pub struct PredictionChecks {
     pub no_slow_threshold: f64,
     pub no_slow_best_offset: f64,
     pub no_slow_flagged_last_tick: bool,
-
-    // FlightA
-    pub flight_a: CheckState,
 
     // Debug
     pub debug_console: bool,
@@ -134,19 +131,6 @@ impl PredictionChecks {
             no_slow_threshold: cfg.no_slow.threshold,
             no_slow_best_offset: 1.0,
             no_slow_flagged_last_tick: false,
-            flight_a: CheckState::new(
-                CheckMeta {
-                    name: "FlightA",
-                    config_name: "FlightA",
-                    alt_name: "UNKNOWN",
-                    stable_key: "grim.flight.flight_a",
-                    description: "Sent flying packet without fly permission",
-                    default_decay: 0.05,
-                    default_setback_vl: 25.0,
-                    experimental: false,
-                },
-                -1,
-            ),
             debug_console: false,
         }
     }
@@ -168,7 +152,6 @@ impl PredictionChecks {
         self.no_slow_threshold = cfg.no_slow.threshold;
         self.no_slow.setback_vl = cfg.no_slow.setback_vl;
         self.no_slow.decay = cfg.no_slow.decay;
-        self.flight_a.reload(cfg, punishments);
     }
 
     #[must_use]
@@ -219,7 +202,6 @@ impl PredictionChecks {
                 if (self.advantage_gained >= self.sim_max_advantage || offset >= eff_immediate)
                     && !global_no_setback
                     && !self.simulation.no_setback_perm
-                    && self.simulation.setback_vl < f64::MAX
                     && self.simulation.violations >= self.sim_setback_vl_threshold
                 {
                     need_setback = true;
@@ -228,7 +210,6 @@ impl PredictionChecks {
             self.advantage_gained = self.advantage_gained.min(self.sim_max_ceiling);
         } else {
             self.advantage_gained *= self.sim_decay_multiplier;
-            self.simulation.reward();
         }
         // Verbatim GrimAC behavior: clears offset lenience at end of same call.
         ps.uncertainty.last_horizontal_offset = 0.0;

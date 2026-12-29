@@ -1324,7 +1324,6 @@ fn run_flying(
     gp.checks.badpackets.on_tick_reset(gp.camera.is_self());
 
     if !gp.physics.is_flying {
-        let _ = gp.checks.prediction.flight_a.flag(&mut gp.pending_flags, "", gp.disable_grim, gp.experimental_checks, false, gp.no_setback_perm);
     }
 
     let in_vehicle = gp.entities.self_entity.riding.is_some();
