@@ -80,8 +80,8 @@ pub(crate) const fn from_wit_java_version(version: WitJavaVersion) -> JavaMinecr
         WitJavaVersion::V261 => JavaMinecraftVersion::V_26_1,
         WitJavaVersion::V262 => JavaMinecraftVersion::V_26_2,
         WitJavaVersion::V263 => JavaMinecraftVersion::V_26_3,
-        WitJavaVersion::V264 => JavaMinecraftVersion::V_26_4,
-        WitJavaVersion::V2641 => JavaMinecraftVersion::V_26_4_1,
+        // Pumpkin WIT v0.2.1 maps both Java 26.4 and 26.4.1 to `WitJavaVersion::V264`.
+        WitJavaVersion::V264 => JavaMinecraftVersion::V_26_4_1,
         _ => JavaMinecraftVersion::V_26_4_1,
     }
 }
@@ -103,7 +103,6 @@ pub(crate) const fn remap_cb_packet_id(version: WitJavaVersion, host_id: i32) ->
             | WitJavaVersion::V262
             | WitJavaVersion::V263
             | WitJavaVersion::V264
-            | WitJavaVersion::V2641
     );
     if !supported {
         return None;
