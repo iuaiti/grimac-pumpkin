@@ -323,7 +323,7 @@ impl PredictionEngine {
                         && v.vector.z.abs() < 0.003
                         && wp.length() < 0.004_500_000_000_000_000_5
                     {
-                        v.vector += wp.normalize_vanilla() * 0.004_500_000_000_000_000_5;
+                        v.vector += wp.normalize_vanilla_versioned(ps.client_version) * 0.004_500_000_000_000_000_5;
                     } else {
                         v.vector += wp;
                     }
@@ -556,7 +556,7 @@ impl PredictionEngine {
                             }
                             EntityKind::Camel => {
                                 if ps.last_on_ground && riding.dash_cooldown <= 0 {
-                                    let look = ReachUtils::get_look(ps.yaw, ps.pitch, &ps.trig).with_y(0.0).normalize_vanilla();
+                                    let look = ReachUtils::get_look(ps.yaw, ps.pitch, &ps.trig).with_y(0.0).normalize_vanilla_versioned(ps.client_version);
                                     let spd = riding.attributes.movement_speed.get();
                                     jv += look * (f64::from(22.2222_f32 * jp) * spd);
                                     jv.y += f64::from(1.4285_f32 * jp * js);

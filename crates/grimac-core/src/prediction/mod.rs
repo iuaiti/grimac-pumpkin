@@ -1853,7 +1853,7 @@ impl PlayerBaseTick {
                 if count > 0 && flow.length_sq() > min_len_sq {
                     let mut v = flow * (1.0 / count as f64);
                     if in_vehicle {
-                        v = v.normalize_vanilla();
+                        v = v.normalize_vanilla_versioned(ps.client_version);
                     }
                     v *= mult;
                     ps.base_tick_water_pushing += v;
@@ -1861,7 +1861,7 @@ impl PlayerBaseTick {
                         && ps.client_velocity.z.abs() < 0.003
                         && v.length() < 0.004_500_000_000_000_000_5
                     {
-                        v = v.normalize_vanilla() * 0.004_500_000_000_000_000_5;
+                        v = v.normalize_vanilla_versioned(ps.client_version) * 0.004_500_000_000_000_000_5;
                     }
                     ps.client_velocity += v;
                     ps.base_tick_applied += v;
@@ -1875,7 +1875,7 @@ impl PlayerBaseTick {
             let mut total_impulse = Vec3d::ZERO;
             if water_count > 0 && water_flow.length_sq() >= f64::from(1.0E-5_f32) {
                 let dir = if in_vehicle {
-                    water_flow.normalize_vanilla()
+                    water_flow.normalize_vanilla_versioned(ps.client_version)
                 } else {
                     water_flow * (1.0 / water_count as f64)
                 };
@@ -1883,7 +1883,7 @@ impl PlayerBaseTick {
             }
             if lava_count > 0 && lava_flow.length_sq() >= f64::from(1.0E-5_f32) {
                 let dir = if in_vehicle {
-                    lava_flow.normalize_vanilla()
+                    lava_flow.normalize_vanilla_versioned(ps.client_version)
                 } else {
                     lava_flow * (1.0 / lava_count as f64)
                 };
@@ -1899,7 +1899,7 @@ impl PlayerBaseTick {
                     && len < 0.004_500_000_000_000_000_5
                 {
                     total_impulse =
-                        total_impulse.normalize_vanilla() * 0.004_500_000_000_000_000_5;
+                        total_impulse.normalize_vanilla_versioned(ps.client_version) * 0.004_500_000_000_000_000_5;
                 }
                 ps.client_velocity += total_impulse;
                 ps.base_tick_applied += total_impulse;
@@ -1970,7 +1970,7 @@ impl PlayerBaseTick {
         if water_count > 0 && water_flow.length_sq() > 0.0 {
             let mut v = water_flow * (1.0 / water_count as f64);
             if in_vehicle {
-                v = v.normalize_vanilla();
+                v = v.normalize_vanilla_versioned(ps.client_version);
             }
             v *= 0.014;
             ps.base_tick_water_pushing += v;
@@ -1978,7 +1978,7 @@ impl PlayerBaseTick {
                 && ps.client_velocity.z.abs() < 0.003
                 && v.length() < 0.004_500_000_000_000_000_5
             {
-                v = v.normalize_vanilla() * 0.004_500_000_000_000_000_5;
+                v = v.normalize_vanilla_versioned(ps.client_version) * 0.004_500_000_000_000_000_5;
             }
             ps.client_velocity += v;
             ps.base_tick_applied += v;

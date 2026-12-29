@@ -882,10 +882,10 @@ impl CompensatedWorld {
                     || self.is_fluid_solid_face(x, y + 1, z, fluid.id, dir, client_version)
             });
             if solid_side {
-                vec = vec.normalize_vanilla().add_xyz(0.0, -6.0, 0.0);
+                vec = vec.normalize_vanilla_versioned(client_version).add_xyz(0.0, -6.0, 0.0);
             }
         }
-        vec.normalize_vanilla()
+        vec.normalize_vanilla_versioned(client_version)
     }
 
     /// `26.4.1` wrapper for `get_fluid_flow_versioned`.

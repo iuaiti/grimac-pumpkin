@@ -583,7 +583,7 @@ fn config_defaults_match_grim_en_yml() -> TestResult {
     check_i64(
         &root,
         "update-permission-ticks",
-        cfg.update_permission_ticks,
+        i64::from(cfg.update_permission_ticks),
     )?;
     Ok(())
 }
