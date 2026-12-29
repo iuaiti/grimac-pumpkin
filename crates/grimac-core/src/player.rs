@@ -184,6 +184,7 @@ pub struct GrimPlayer {
     pub block_history: PlayerBlockHistory,
     pub pending_rotations: VecDeque<RotationData>,
     pub queued_breaks: VecDeque<BlockBreakContext>,
+    pub queued_places: VecDeque<BlockPlaceContext>,
     pub setback: SetbackTeleportUtil,
     pub checks: CheckSuite,
     pub punishments: PunishmentManager,
@@ -243,6 +244,7 @@ impl GrimPlayer {
             block_history: PlayerBlockHistory::default(),
             pending_rotations: VecDeque::new(),
             queued_breaks: VecDeque::new(),
+            queued_places: VecDeque::new(),
             setback: SetbackTeleportUtil::default(),
             checks,
             punishments,
@@ -1450,18 +1452,28 @@ impl GrimPlayer {
         let is_creative = self.gamemode == GameMode::Creative;
         let in_vehicle = self.entities.self_entity.riding.is_some();
         let cam_self = self.camera.is_self();
+        let give_movement_threshold =
+            !self.packet_state.did_last_movement_include_position || self.physics.can_skip_ticks();
+        let wearing_boots = self.inventory.boots().item_id == pumpkin_data::item::Item::LEATHER_BOOTS.id;
         self.checks.scaffolding.on_block_place(
             &mut c,
             &self.world,
             &self.block_history,
             self.current_tick,
             Vec3d::new(self.physics.x, self.physics.y, self.physics.z),
+            self.physics.last_y,
             self.physics.yaw,
             self.physics.pitch,
             self.physics.last_yaw,
             self.physics.last_pitch,
             &eyes,
             reach,
+            self.physics.movement_threshold(),
+            give_movement_threshold,
+            self.physics.is_sneaking,
+            wearing_boots,
+            self.physics.fall_distance,
+            self.client_version,
             is_creative,
             in_vehicle,
             cam_self,
@@ -1482,6 +1494,7 @@ impl GrimPlayer {
             cancel = true;
         }
         if !cancel {
+            self.queued_places.push_back(c.clone());
             let can_gm = is_creative && self.entities.self_entity.op_level >= 2;
             let _ = crate::block_place::apply_predicted_placement_checked(
                 &mut self.world,

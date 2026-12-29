@@ -370,6 +370,7 @@ pub fn handle_inbound_for_version(
                         true,
                         true,
                         false,
+                        false,
                         &mut gp.pending_flags,
                         gp.disable_grim,
                         gp.experimental_checks,
@@ -830,7 +831,17 @@ pub fn handle_inbound_for_version(
                 let cursor = pkt.target_position.map(Vec3d::from_pumpkin);
                 let is_attack = pkt.r#type.0 == 1;
                 if read_ver < JavaMinecraftVersion::V_26_1 && pkt.r#type.0 == 0 {
-                    // Pre-26.1 clients send both Interact (0) and InteractAt (2); ignore duplicate 0.
+                    // Pre-26.1 clients send both Interact (0) and InteractAt (2); ignore duplicate 0,
+                    // except `PacketPlayerAttack.java:54-58`: interacting with a horse in <=1.13
+                    // forces client-side rotation sync to the horse.
+                    if gp.client_version <= JavaMinecraftVersion::V_1_13
+                        && gp
+                            .entities
+                            .get_entity(pkt.entity_id.0)
+                            .is_some_and(|e| e.kind == crate::entities::EntityKind::Horse)
+                    {
+                        gp.packet_state.horse_interact_caused_forced_rotation = true;
+                    }
                 } else if is_attack {
                     handle_attack(gp, cfg, flag_cfg, pkt.entity_id.0, &mut cancel);
                 } else {
@@ -1262,7 +1273,10 @@ pub fn handle_inbound_for_version(
             if let Ok(pkt) = SCustomPayload::read(&mut slice, &read_ver)
                 && pkt.channel == "minecraft:brand"
             {
-                let broadcast = gp.checks.misc.on_brand_payload(pkt.data, &cfg.ignored_clients);
+                let broadcast = gp
+                    .checks
+                    .misc
+                    .on_brand_payload(pkt.data, &cfg.client_brand.ignored_clients);
                 gp.brand.clone_from(&gp.checks.misc.brand);
                 if let Some(brand) = broadcast {
                     let msg = cfg
@@ -1549,6 +1563,7 @@ fn run_flying(
             false,
             gp.entities.self_entity.riding.is_some(),
             gp.vehicle_data.was_vehicle_switch,
+            gp.packet_state.horse_interact_caused_forced_rotation,
             &mut gp.pending_flags,
             gp.disable_grim,
             gp.experimental_checks,
@@ -1722,6 +1737,7 @@ fn run_flying(
     gp.packet_state.did_last_movement_include_position = has_pos;
     gp.packet_state.did_send_movement_before_tick_end = !is_teleport;
     gp.packet_state.last_packet_was_teleport = false;
+    gp.packet_state.horse_interact_caused_forced_rotation = false;
     gp.checks.vehicle.last_tick_vehicle_id = gp.entities.self_entity.riding;
 }
 

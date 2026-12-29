@@ -98,7 +98,6 @@ pub struct BlockProperties;
 
 impl BlockProperties {
     #[must_use]
-    #[must_use]
     pub fn modified_friction_versioned(
         base: f32,
         friction_modifier: f32,

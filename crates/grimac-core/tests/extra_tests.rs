@@ -385,8 +385,13 @@ fn discord_webhook_and_proxy_payload_framing() {
         "https://discord.com/api/webhooks/123/abc",
         false
     ));
+    assert!(DiscordWebhook::is_valid_webhook_url(
+        "https://canary.discord.com/api/v10/webhooks/123/abc_1-2?thread_id=456",
+        false
+    ));
     assert!(!DiscordWebhook::is_valid_webhook_url("https://example.com/hook", false));
-    assert!(DiscordWebhook::is_valid_webhook_url("http://127.0.0.1:8080/hook", true));
+    assert!(!DiscordWebhook::is_valid_webhook_url("http://127.0.0.1:8080/hook", true));
+    assert!(DiscordWebhook::is_valid_webhook_url("https://example.com/hook", true));
     assert_eq!(DiscordWebhook::parse_hex_color("#00FFFF"), 0x0000_FFFF);
     assert_eq!(DiscordWebhook::parse_hex_color("FF00AA"), 0x00FF_00AA);
 

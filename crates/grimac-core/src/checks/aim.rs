@@ -99,6 +99,7 @@ impl AimChecks {
         last_was_dup: bool,
         in_vehicle: bool,
         was_vehicle_switch: bool,
+        horse_interact_caused_forced_rotation: bool,
         flags: &mut Vec<FlagEvent>,
         disable_grim: bool,
         exp_enabled: bool,
@@ -142,9 +143,9 @@ impl AimChecks {
             let _ = self.duplicate_look.flag(flags, "", disable_grim, exp_enabled, false, true);
         }
 
-        // AimModulo360
+        // AimModulo360 (`AimModulo360.java:25-26`)
         let delta_yaw = update.delta_yaw();
-        if last_was_teleport || was_vehicle_switch {
+        if last_was_teleport || was_vehicle_switch || horse_interact_caused_forced_rotation {
             self.mod_last_delta_yaw = delta_yaw;
         } else {
             if player_yaw < 360.0

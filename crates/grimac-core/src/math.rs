@@ -156,16 +156,22 @@ impl Vec3d {
         self.x == 0.0 && self.y == 0.0 && self.z == 0.0
     }
 
+    /// Version-aware `VectorUtils.getVanillaLength` (pre-1.17 casts sqrt to `f32`).
+    #[must_use]
+    pub fn vanilla_length(self, version: JavaMinecraftVersion) -> f64 {
+        let length_squared = self.x * self.x + self.y * self.y + self.z * self.z;
+        if version < JavaMinecraftVersion::V_1_17 {
+            f64::from((length_squared.sqrt()) as f32)
+        } else {
+            length_squared.sqrt()
+        }
+    }
+
     /// Version-aware `VectorUtils.normalize` (1.21.2 threshold 1e-5, legacy 1e-4;
     /// pre-1.17 length computed through float sqrt).
     #[must_use]
     pub fn normalize_vanilla_versioned(self, version: JavaMinecraftVersion) -> Self {
-        let length_squared = self.x * self.x + self.y * self.y + self.z * self.z;
-        let d = if version < JavaMinecraftVersion::V_1_17 {
-            f64::from((length_squared.sqrt()) as f32)
-        } else {
-            length_squared.sqrt()
-        };
+        let d = self.vanilla_length(version);
         let threshold = if version >= JavaMinecraftVersion::V_1_21_2 {
             f64::from(1.0E-5_f32)
         } else {
@@ -708,6 +714,16 @@ impl Default for Aabb {
 }
 
 impl Aabb {
+    pub const ZERO: Self = Self {
+        min_x: 0.0,
+        min_y: 0.0,
+        min_z: 0.0,
+        max_x: 0.0,
+        max_y: 0.0,
+        max_z: 0.0,
+        is_full_block: false,
+    };
+
     #[must_use]
     pub fn new(min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> Self {
         let is_full_block = min_x == 0.0

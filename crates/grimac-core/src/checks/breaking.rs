@@ -146,7 +146,7 @@ impl BreakingChecks {
         let Some(ref target) = self.fb_target else {
             return;
         };
-        let block = BlockStateId::from_raw(target.state_id).to_block();
+        let block = BlockStateId::new_or_air(target.state_id).to_block();
         let haste_or_conduit = match (
             entities.self_entity.potion_amplifier(effect_ids::HASTE),
             entities.self_entity.potion_amplifier(effect_ids::CONDUIT_POWER),

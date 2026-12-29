@@ -28,18 +28,66 @@ impl DiscordWebhook {
         }
     }
 
+    /// Matches `DiscordManager.java` `WEBHOOK_REGEX` and `HTTPS_URL_REGEX`.
     #[must_use]
     pub fn is_valid_webhook_url(url: &str, disable_validation: bool) -> bool {
         if url.is_empty() {
             return false;
         }
         if disable_validation {
-            return url.starts_with("https://") || url.starts_with("http://");
+            // `^https://[^/\s]+/\S+$`
+            let Some(rest) = url.strip_prefix("https://") else {
+                return false;
+            };
+            let Some((host, path)) = rest.split_once('/') else {
+                return false;
+            };
+            return !host.is_empty()
+                && !path.is_empty()
+                && !host.chars().any(char::is_whitespace)
+                && !path.chars().any(char::is_whitespace);
         }
-        url.starts_with("https://discord.com/api/webhooks/")
-            || url.starts_with("https://discordapp.com/api/webhooks/")
-            || url.starts_with("https://canary.discord.com/api/webhooks/")
-            || url.starts_with("https://ptb.discord.com/api/webhooks/")
+        // `^https://(?:canary\.)?discord\.com/api(?:/v\d+)?/webhooks/\d+/[\w-]+(\?thread_id=\d+)?$`
+        let rest = url
+            .strip_prefix("https://discord.com/api/")
+            .or_else(|| url.strip_prefix("https://canary.discord.com/api/"));
+        let Some(mut rest) = rest else {
+            return false;
+        };
+        if let Some(after_v) = rest.strip_prefix('v')
+            && let Some((ver_digits, after_slash)) = after_v.split_once('/')
+            && !ver_digits.is_empty()
+            && ver_digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            rest = after_slash;
+        }
+        let Some(rest) = rest.strip_prefix("webhooks/") else {
+            return false;
+        };
+        let Some((id_part, token_and_query)) = rest.split_once('/') else {
+            return false;
+        };
+        if id_part.is_empty() || !id_part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let (token, query) = match token_and_query.split_once('?') {
+            Some((t, q)) => (t, Some(q)),
+            None => (token_and_query, None),
+        };
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return false;
+        }
+        if let Some(q) = query {
+            let Some(tid) = q.strip_prefix("thread_id=") else {
+                return false;
+            };
+            return !tid.is_empty() && tid.bytes().all(|b| b.is_ascii_digit());
+        }
+        true
     }
 
     #[must_use]
