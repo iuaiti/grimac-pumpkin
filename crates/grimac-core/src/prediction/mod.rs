@@ -1372,7 +1372,7 @@ impl ModernInputTransformer {
     #[must_use]
     fn double_transform(
         sideways: f32,
-        vertical: f32,
+        _vertical: f32,
         forward: f32,
         is_slow_movement: bool,
         sneaking_speed_multiplier: f32,
@@ -1408,14 +1408,14 @@ impl ModernInputTransformer {
             x /= d0;
             z /= d0;
         }
-        Vec3d::new(x, f64::from(vertical), z)
+        Vec3d::new(x, 0.0, z)
     }
 
     /// FloatInputTransformer.transformInputsToVector (1.7 - 1.13.2).
     #[must_use]
     fn float_transform(
         sideways: f32,
-        vertical: f32,
+        _vertical: f32,
         forward: f32,
         is_slow_movement: bool,
         sneaking_speed_multiplier: f32,
@@ -1437,7 +1437,7 @@ impl ModernInputTransformer {
         }
         best_x *= 0.98_f32;
         best_z *= 0.98_f32;
-        Vec3d::new(f64::from(best_x), f64::from(vertical), f64::from(best_z))
+        Vec3d::new(f64::from(best_x), 0.0, f64::from(best_z))
     }
 
     #[allow(clippy::too_many_arguments)]

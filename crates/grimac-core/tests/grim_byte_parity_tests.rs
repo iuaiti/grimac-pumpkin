@@ -429,7 +429,7 @@ fn input_transformers_and_movement_result_bit_exact() {
         ),
         (
             0x3f00_0000, 0x0000_0000, 0x3f4c_cccd, true, 0x3ee6_6666, true, 0x3eb3_3333,
-            (0x3fa6_9446_6000_0000, 0x0000_0000_0000_0000, 0x3fb2_1038_8000_0000),
+            (0x3fa6_9446_6000_0000, 0x0000_0000_0000_0000, 0x3fb2_1038_6000_0000),
             (0x3fa6_9446_6000_0000, 0x0000_0000_0000_0000, 0x3fb2_1038_6000_0000),
             (0x3fb8_b22d_0000_0000, 0x0000_0000_0000_0000, 0x3fc3_c1bd_a000_0000),
         ),
@@ -539,8 +539,8 @@ fn physics_primitives_bit_for_bit_match_grim_java() {
     let jump_cases: [(u32, (u64, u64, u64), (u64, u64, u64)); 3] = [
         (
             0x0000_0000,
-            (0x8000_0000_0000_0000, 0x3fe3_d70a_3800_0000, 0x3fc9_9999_a000_0000),
-            (0x8000_0000_0000_0000, 0x3fe3_d70a_4000_0000, 0x3fc9_9999_9999_999a),
+            (0x0000_0000_0000_0000, 0x3fe3_d70a_3800_0000, 0x3fc9_9999_a000_0000),
+            (0x0000_0000_0000_0000, 0x3fe3_d70a_4000_0000, 0x3fc9_9999_9999_999a),
         ),
         (
             0x4216_0000,
@@ -784,16 +784,16 @@ fn checks_behavioral_parity_matches_grim_java() {
     assert!(
         !flags.iter().any(|f| matches!(
             f.check_name,
-            "ElytraWater" | "ElytraLevitation" | "ElytraInput" | "ElytraAlreadyGliding"
+            "WaterElytra" | "LevitationElytra" | "ElytraInput" | "ElytraAlreadyGliding"
         )),
-        "1.14 must exempt ElytraWater/Levitation/Input, and on_ground exempts AlreadyGliding: {flags:?}"
+        "1.14 must exempt WaterElytra/LevitationElytra/ElytraInput, and on_ground exempts AlreadyGliding: {flags:?}"
     );
     ps.client_version = V::V_1_21_2;
     ps.on_ground = false;
     ps.last_on_ground = false;
     flags.clear();
     let _ = elytra.on_start_gliding(&ps, &entities, true, true, &mut flags, false, true, false, false);
-    for expected in ["ElytraWater", "ElytraLevitation", "ElytraInput", "ElytraAlreadyGliding"] {
+    for expected in ["WaterElytra", "LevitationElytra", "ElytraInput", "ElytraAlreadyGliding"] {
         assert!(
             flags.iter().any(|f| f.check_name == expected),
             "1.21.2 must flag {expected}: {flags:?}"

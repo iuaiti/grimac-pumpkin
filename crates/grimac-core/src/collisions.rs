@@ -566,10 +566,10 @@ pub fn jump_from_ground_versioned(
     if is_sprinting {
         let rad = GrimMath::radians(yaw);
         if client_version >= JavaMinecraftVersion::V_1_20_5 {
-            vel.x -= f64::from(trig.sin(rad)) * 0.2;
+            vel.x += f64::from(-trig.sin(rad)) * 0.2;
             vel.z += f64::from(trig.cos(rad)) * 0.2;
         } else {
-            vel.x -= f64::from(trig.sin(rad) * 0.2_f32);
+            vel.x += f64::from(-trig.sin(rad) * 0.2_f32);
             vel.z += f64::from(trig.cos(rad) * 0.2_f32);
         }
     }
