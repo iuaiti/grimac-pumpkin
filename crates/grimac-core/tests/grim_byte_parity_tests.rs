@@ -654,11 +654,13 @@ fn physics_primitives_bit_for_bit_match_grim_java() {
     );
     assert_eq!(vb.to_bits(), 0x3fe3_dd59_b69e_b852_u64, "vbounce 26.4.1");
 
-    // FluidFallingAdjustedMovement (<1.14 uses vel.y < 0, >=1.14 uses is_falling)
+    // FluidFallingAdjustedMovement (<1.14 uses vel.y < 0, >=1.14 uses is_falling).
+    // With slow falling (gravity = 0.01 => g/16 = 0.000625) and vel.y = 0.001:
+    // |0.001 - 0.005| = 0.004 >= 0.003 and |0.001 - 0.000625| = 0.000375 < 0.003.
     let fv = Vec3d::new(0.0, 0.001, 0.0);
-    let fl_old = fluid_falling_adjusted_movement_versioned(0.08, true, fv, true, false, V::V_1_13_2);
-    let fl_new = fluid_falling_adjusted_movement_versioned(0.08, true, fv, true, false, V::V_1_14);
-    assert_eq!(fl_old.y, 0.001 - 0.08 / 16.0, "<1.14 ignores is_falling when vel.y >= 0");
+    let fl_old = fluid_falling_adjusted_movement_versioned(0.01, true, fv, true, false, V::V_1_13_2);
+    let fl_new = fluid_falling_adjusted_movement_versioned(0.01, true, fv, true, false, V::V_1_14);
+    assert_eq!(fl_old.y, 0.001 - 0.01 / 16.0, "<1.14 ignores is_falling when vel.y >= 0");
     assert_eq!(fl_new.y, -0.003, ">=1.14 clamps to -0.003 when is_falling");
 
     // CompensatedFireworks::boost exact IEEE-754 evaluation order
