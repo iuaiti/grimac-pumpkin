@@ -5473,3 +5473,468 @@ fn m53_flowing_water_walk_upstream() {
         assert_no_false_flags(&h, &all_fx, &format!("m53_flowing_water_upstream_{ver:?}"));
     }
 }
+
+/// Helper: send a `BLOCK_UPDATE` for a `26.4.1` host `BlockStateId`, automatically translating
+/// the wire block state ID when testing `ViaOrder::ViaBeforeGrim`.
+fn send_block_update_versioned(
+    h: &mut SessionHarness,
+    x: i32,
+    y: i32,
+    z: i32,
+    host_state_id: BlockStateId,
+) -> bool {
+    let out_ver = h.outbound_wire_version();
+    let wire_id = if out_ver >= JavaMinecraftVersion::V_26_4 || host_state_id == BlockStateId::AIR {
+        host_state_id.as_u16()
+    } else {
+        let target = host_state_id.as_u16();
+        let Some(found) = (1_u16..40_000_u16)
+            .find(|&cand| remap_block_state_to_host(out_ver, cand) == target)
+        else {
+            return false;
+        };
+        found
+    };
+    let mut buf = Vec::new();
+    let pos = BlockPos::new(x, y, z);
+    assert!(buf.write_block_pos(&pos, &out_ver).is_ok());
+    assert!(buf.write_var_int(&VarInt(i32::from(wire_id))).is_ok());
+    h.send_outbound(clientbound::play::BLOCK_UPDATE.0, &buf);
+    true
+}
+
+// ============================================================================
+// M54: Creative Fly Up Continuously -> Stop Flying -> Drop From Height Onto
+//      Flowers, Grass, Snow, Carpets, Slabs & All Non-Full / Partial Blocks
+// ============================================================================
+#[test]
+fn m54_fly_up_and_drop_onto_flowers_grass_and_partial_blocks() {
+    let snow_l1 = Block::SNOW
+        .with_property(Block::SNOW.default_state.id, Property::Layers(1))
+        .unwrap_or(Block::SNOW.default_state.id);
+    let snow_l2 = Block::SNOW
+        .with_property(Block::SNOW.default_state.id, Property::Layers(2))
+        .unwrap_or(Block::SNOW.default_state.id);
+    let snow_l4 = Block::SNOW
+        .with_property(Block::SNOW.default_state.id, Property::Layers(4))
+        .unwrap_or(Block::SNOW.default_state.id);
+
+    // (label, floor_y63_block, plant_or_partial_y64_block, expected_landing_y, climb_ticks)
+    // `climb_ticks = 90` reaches ~34 blocks high so the fall takes >30 ticks (expiring
+    // `last_flying_status_change` BEFORE touchdown, exercising GroundSpoof, Phase, NoFall & Simulation!).
+    let cases: &[(&str, BlockStateId, BlockStateId, f64, usize)] = &[
+        ("short_grass", Block::GRASS_BLOCK.default_state.id, Block::SHORT_GRASS.default_state.id, 64.0, 90),
+        ("dandelion", Block::GRASS_BLOCK.default_state.id, Block::DANDELION.default_state.id, 64.0, 90),
+        ("poppy", Block::GRASS_BLOCK.default_state.id, Block::POPPY.default_state.id, 64.0, 45),
+        ("tall_grass", Block::GRASS_BLOCK.default_state.id, Block::TALL_GRASS.default_state.id, 64.0, 45),
+        ("wildflowers", Block::GRASS_BLOCK.default_state.id, Block::WILDFLOWERS.default_state.id, 64.0, 45),
+        ("leaf_litter", Block::GRASS_BLOCK.default_state.id, Block::LEAF_LITTER.default_state.id, 64.0, 45),
+        ("snow_layer_1", Block::GRASS_BLOCK.default_state.id, snow_l1, 64.0, 90),
+        ("snow_layer_2", Block::GRASS_BLOCK.default_state.id, snow_l2, 64.125, 45),
+        ("snow_layer_4", Block::GRASS_BLOCK.default_state.id, snow_l4, 64.375, 45),
+        ("white_carpet", Block::GRASS_BLOCK.default_state.id, Block::WHITE_CARPET.default_state.id, 64.0625, 90),
+        ("moss_carpet", Block::GRASS_BLOCK.default_state.id, Block::MOSS_CARPET.default_state.id, 64.0625, 45),
+        ("oak_slab", Block::STONE.default_state.id, Block::OAK_SLAB.default_state.id, 64.5, 90),
+        ("flower_pot", Block::STONE.default_state.id, Block::FLOWER_POT.default_state.id, 64.375, 45),
+        ("lily_pad", Block::STONE.default_state.id, Block::LILY_PAD.default_state.id, 64.09375, 45),
+        ("big_dripleaf", Block::GRASS_BLOCK.default_state.id, Block::BIG_DRIPLEAF.default_state.id, 64.9375, 45),
+        ("azalea", Block::GRASS_BLOCK.default_state.id, Block::AZALEA.default_state.id, 65.0, 45),
+        ("sweet_berry_bush", Block::GRASS_BLOCK.default_state.id, Block::SWEET_BERRY_BUSH.default_state.id, 64.0, 45),
+        ("farmland", Block::FARMLAND.default_state.id, BlockStateId::AIR, 63.9375, 90),
+        ("dirt_path", Block::DIRT_PATH.default_state.id, BlockStateId::AIR, 63.9375, 45),
+        ("soul_sand", Block::SOUL_SAND.default_state.id, BlockStateId::AIR, 63.875, 45),
+    ];
+
+    for (ver, order) in [
+        (V2641, ViaOrder::Native),
+        (V12111, ViaOrder::GrimBeforeVia),
+        (V12111, ViaOrder::ViaBeforeGrim),
+        (V1214, ViaOrder::GrimBeforeVia),
+    ] {
+        let mut h = SessionHarness::new(
+            &format!("m54_fly_drop_{ver:?}_{order:?}"),
+            "SkyDropper",
+            ver,
+            order,
+            true,
+            None,
+            |_| {},
+        );
+        let ver_in = h.inbound_wire_version();
+        let mut all_fx = Vec::new();
+
+        // Grant creative flight ability (`allow_flying = 0x04`).
+        let grant_fly = CPlayerAbilities::new(0x04, 0.05, 0.1);
+        h.send_outbound(clientbound::play::PLAYER_ABILITIES.0, &enc(&grant_fly, V2641));
+        // Toggle flight immediately BEFORE PONG returns -> must NOT false-flag `BadPacketsI`!
+        let (c_imm, fx_imm) = h.send_inbound_raw(
+            serverbound::play::PLAYER_ABILITIES.0,
+            &enc(&SPlayerAbilities::new(0x02, None, None), ver_in),
+        );
+        assert!(
+            !c_imm,
+            "Immediate fly toggle after CPlayerAbilities(allow_flying) must not cancel ({ver:?}/{order:?})"
+        );
+        all_fx.extend(fx_imm);
+        h.ack_all_pings();
+        // Turn flight back off cleanly before entering the block loop
+        let (_, fx_off0) = h.send_inbound_raw(
+            serverbound::play::PLAYER_ABILITIES.0,
+            &enc(&SPlayerAbilities::new(0x00, None, None), ver_in),
+        );
+        all_fx.extend(fx_off0);
+
+        for (idx, &(label, floor_sid, top_sid, landing_y, climb_ticks)) in cases.iter().enumerate() {
+            // Skip blocks that did not exist on 1.21.4 when testing ViaBeforeGrim
+            if !send_block_update_versioned(&mut h, 8, 63, 8, floor_sid) {
+                continue;
+            }
+            if !send_block_update_versioned(&mut h, 8, 64, 8, top_sid) {
+                continue;
+            }
+            let _ = send_block_update_versioned(&mut h, 8, 65, 8, BlockStateId::AIR);
+            h.ack_all_pings();
+
+            // Place player squarely standing on top of the landing surface
+            let tp_id = 500 + idx as i32;
+            let tp = CPlayerPosition::new(
+                VarInt(tp_id),
+                Vector3::new(8.5, landing_y, 8.5),
+                Vector3::new(0.0, 0.0, 0.0),
+                0.0,
+                0.0,
+                Vec::new(),
+            );
+            h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+            h.ack_all_pings();
+            all_fx.extend(h.confirm_teleport(tp_id, 8.5, landing_y, 8.5, 0.0, 0.0));
+            if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+                gp.setback.post_teleport_grace_ticks = 0;
+            }
+
+            // 1. Start flying (`SPlayerAbilities(0x02)`) and climb continuously with NO idle ticks!
+            let (_, fx_fly_on) = h.send_inbound_raw(
+                serverbound::play::PLAYER_ABILITIES.0,
+                &enc(&SPlayerAbilities::new(0x02, None, None), ver_in),
+            );
+            all_fx.extend(fx_fly_on);
+            // Simulate PumpkinMC echoing `CPlayerAbilities(can_fly | is_flying)`
+            let echo_on = CPlayerAbilities::new(0x06, 0.05, 0.1);
+            h.send_outbound(clientbound::play::PLAYER_ABILITIES.0, &enc(&echo_on, V2641));
+            h.ack_all_pings();
+
+            let mut y = landing_y;
+            let mut vy = 0.0_f64;
+            h.send_input(false, true, false);
+            for _ in 0..climb_ticks {
+                reset_timer(&mut h);
+                vy += f64::from(0.05_f32 * 3.0_f32);
+                y += vy;
+                let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+                all_fx.extend(fx);
+                let _ = h.send_tick_end();
+                vy *= 0.6;
+            }
+
+            // Verify `bounding_box` and `last_known_good_position` tracked the player up while flying!
+            let bb_min_y = h.rt.players[&h.uuid].physics.bounding_box.min_y;
+            assert!(
+                (bb_min_y - y).abs() < 1e-6,
+                "bounding_box must stay synced while flying ({label}, {ver:?}): bb_min_y={bb_min_y} vs y={y}"
+            );
+            let lkg_y = h.rt.players[&h.uuid]
+                .setback
+                .last_known_good_position
+                .as_ref()
+                .map_or(0.0, |p| p.pos.y);
+            assert!(
+                (lkg_y - y).abs() < 1e-6,
+                "last_known_good_position must update while flying ({label}, {ver:?}): lkg_y={lkg_y} vs y={y}"
+            );
+
+            // Release Space for 3 flying ticks (still moving >0.0002, NO idle tick).
+            // On odd indices, also tap Shift for 1 tick so Drop Tick 1 starts with `vy < 0`
+            // (directly catching any stale ground-level `bounding_box` on the very first drop tick!).
+            h.send_input(false, false, false);
+            for _ in 0..3 {
+                reset_timer(&mut h);
+                y += vy;
+                let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+                all_fx.extend(fx);
+                let _ = h.send_tick_end();
+                vy *= 0.6;
+            }
+            if idx % 2 == 1 {
+                reset_timer(&mut h);
+                vy -= f64::from(0.05_f32 * 3.0_f32);
+                y += vy;
+                let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+                all_fx.extend(fx);
+                let _ = h.send_tick_end();
+                vy *= 0.6;
+            }
+
+            // 2. Stop flying (`SPlayerAbilities(0x00)`) and drop straight onto the non-full block!
+            let (_, fx_fly_off) = h.send_inbound_raw(
+                serverbound::play::PLAYER_ABILITIES.0,
+                &enc(&SPlayerAbilities::new(0x00, None, None), ver_in),
+            );
+            all_fx.extend(fx_fly_off);
+            let echo_off = CPlayerAbilities::new(0x04, 0.05, 0.1);
+            h.send_outbound(clientbound::play::PLAYER_ABILITIES.0, &enc(&echo_off, V2641));
+            h.ack_all_pings();
+
+            let mut landed = false;
+            let mut fall_ticks = 0_usize;
+            for _ in 0..160 {
+                reset_timer(&mut h);
+                if vy.abs() < 0.003 {
+                    vy = 0.0;
+                }
+                let prev_y = y;
+                let next_y = y + vy;
+                let on_ground = next_y <= landing_y;
+                if on_ground {
+                    y = landing_y;
+                } else {
+                    y = next_y;
+                }
+                if (y - prev_y).abs() > 0.0002 {
+                    let (_, fx) = h.send_pos_ground(8.5, y, 8.5, on_ground);
+                    all_fx.extend(fx);
+                } else if on_ground {
+                    let st = SSetPlayerGround {
+                        on_ground: true,
+                        horizontal_collision: false,
+                    };
+                    let (_, fx) = h.send_inbound_raw(
+                        serverbound::play::MOVE_PLAYER_STATUS_ONLY.0,
+                        &enc(&st, ver_in),
+                    );
+                    all_fx.extend(fx);
+                }
+                let _ = h.send_tick_end();
+                fall_ticks += 1;
+                if on_ground {
+                    vy = 0.0;
+                    vy = (vy - 0.08) * f64::from(0.98_f32);
+                    landed = true;
+                    break;
+                }
+                vy = (vy - 0.08) * f64::from(0.98_f32);
+            }
+            assert!(
+                landed,
+                "Player must have landed on {label} ({ver:?}/{order:?}), y={y}"
+            );
+            if climb_ticks >= 90 {
+                assert!(
+                    fall_ticks > 30,
+                    "Long drop onto {label} must exceed 30 ticks so last_flying_status_change expires (ticks={fall_ticks})"
+                );
+            }
+
+            // 3. Post-landing camera rotations (`MOVE_PLAYER_ROT` with `on_ground = true` -> exercises `NoFall`!)
+            for rot_i in 1..=3 {
+                reset_timer(&mut h);
+                let rot_pkt = SPlayerRotation {
+                    yaw: (rot_i as f32) * 15.0,
+                    pitch: 20.0,
+                    ground: true,
+                    horizontal_collision: false,
+                };
+                let (_, fx_rot) =
+                    h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&rot_pkt, ver_in));
+                all_fx.extend(fx_rot);
+                let _ = h.send_tick_end();
+            }
+
+            assert_no_false_flags(
+                &h,
+                &all_fx,
+                &format!("m54_fly_drop_{label}_{ver:?}_{order:?}"),
+            );
+        }
+    }
+}
+
+// ============================================================================
+// M55: Creative Fly Down Auto-Touchdown (Custom fly_speed) + Real Cheat Guard
+// ============================================================================
+#[test]
+fn m55_fly_down_touchdown_and_real_cheat_detection_after_drop() {
+    let snow_l2 = Block::SNOW
+        .with_property(Block::SNOW.default_state.id, Property::Layers(2))
+        .unwrap_or(Block::SNOW.default_state.id);
+
+    let mut h = SessionHarness::new(
+        "m55_fly_down_touchdown",
+        "TouchdownTester",
+        V2641,
+        ViaOrder::Native,
+        true,
+        None,
+        |_| {},
+    );
+    let mut all_fx = Vec::new();
+
+    // 55A. Grant flight with custom `fly_speed = 0.1` (2x vanilla default) and verify decoding!
+    let custom_fly = CPlayerAbilities::new(0x04, 0.1, 0.1);
+    h.send_outbound(clientbound::play::PLAYER_ABILITIES.0, &enc(&custom_fly, V2641));
+    h.ack_all_pings();
+    assert!(
+        (h.rt.players[&h.uuid].physics.fly_speed - 0.1_f32).abs() < 1e-6,
+        "CPlayerAbilities must update physics.fly_speed"
+    );
+
+    let surfaces: &[(&str, BlockStateId, f64)] = &[
+        ("short_grass", Block::SHORT_GRASS.default_state.id, 64.0),
+        ("dandelion", Block::DANDELION.default_state.id, 64.0),
+        ("white_carpet", Block::WHITE_CARPET.default_state.id, 64.0625),
+        ("snow_layer_2", snow_l2, 64.125),
+        ("oak_slab", Block::OAK_SLAB.default_state.id, 64.5),
+    ];
+
+    for (idx, &(label, top_sid, landing_y)) in surfaces.iter().enumerate() {
+        send_block_update(&mut h, 8, 63, 8, Block::GRASS_BLOCK.default_state.id);
+        send_block_update(&mut h, 8, 64, 8, top_sid);
+        h.ack_all_pings();
+
+        let tp_id = 600 + idx as i32;
+        let tp = CPlayerPosition::new(
+            VarInt(tp_id),
+            Vector3::new(8.5, 80.0, 8.5),
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            Vec::new(),
+        );
+        h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp, V2641));
+        h.ack_all_pings();
+        all_fx.extend(h.confirm_teleport(tp_id, 8.5, 80.0, 8.5, 0.0, 0.0));
+        if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+            gp.setback.post_teleport_grace_ticks = 0;
+        }
+
+        // Start flying and hover 2 idle ticks at y = 80.0 (updates bounding_box to mid-air y = 80.0)
+        let (_, fx_on) = h.send_inbound_raw(
+            serverbound::play::PLAYER_ABILITIES.0,
+            &enc(&SPlayerAbilities::new(0x02, None, None), V2641),
+        );
+        all_fx.extend(fx_on);
+        for _ in 0..2 {
+            reset_timer(&mut h);
+            let (_, fx_te) = h.send_tick_end();
+            all_fx.extend(fx_te);
+        }
+
+        // Fly continuously DOWN holding Shift (`vy -= fly_speed * 3.0`, drag `0.6`) until touching `landing_y`!
+        let mut y = 80.0_f64;
+        let mut vy = 0.0_f64;
+        let mut touched = false;
+        for _ in 0..80 {
+            reset_timer(&mut h);
+            vy -= f64::from(0.1_f32 * 3.0_f32);
+            let next_y = y + vy;
+            if next_y <= landing_y {
+                y = landing_y;
+                // Exact vanilla `LocalPlayer.aiStep()` touchdown order:
+                // sends `SPlayerAbilities(flying = false)` BEFORE `MOVE_PLAYER_POS(on_ground = true)`!
+                let (_, fx_off) = h.send_inbound_raw(
+                    serverbound::play::PLAYER_ABILITIES.0,
+                    &enc(&SPlayerAbilities::new(0x00, None, None), V2641),
+                );
+                all_fx.extend(fx_off);
+                let (_, fx_pos) = h.send_pos_ground(8.5, y, 8.5, true);
+                all_fx.extend(fx_pos);
+                let _ = h.send_tick_end();
+                touched = true;
+                break;
+            }
+            y = next_y;
+            let (_, fx_pos) = h.send_pos_ground(8.5, y, 8.5, false);
+            all_fx.extend(fx_pos);
+            let _ = h.send_tick_end();
+            vy *= 0.6;
+        }
+        assert!(touched, "Must touch down on {label}");
+        assert_no_false_flags(&h, &all_fx, &format!("m55_fly_down_touchdown_{label}"));
+    }
+
+    // 55B. Revoke flight (`can_fly = false`) and verify real Survival Fly & NoFall STILL flag!
+    let revoke_fly = CPlayerAbilities::new(0x00, 0.05, 0.1);
+    h.send_outbound(clientbound::play::PLAYER_ABILITIES.0, &enc(&revoke_fly, V2641));
+    h.ack_all_pings();
+
+    let tp_surv = CPlayerPosition::new(
+        VarInt(650),
+        Vector3::new(8.5, 64.5, 8.5),
+        Vector3::new(0.0, 0.0, 0.0),
+        0.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_surv, V2641));
+    h.ack_all_pings();
+    let _ = h.confirm_teleport(650, 8.5, 64.5, 8.5, 0.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+    }
+
+    let mut cheat_fx = Vec::new();
+    let mut y = 64.5_f64;
+    for _ in 0..10 {
+        reset_timer(&mut h);
+        y += 0.4;
+        let (_, fx) = h.send_pos_ground(8.5, y, 8.5, false);
+        cheat_fx.extend(fx);
+        let _ = h.send_tick_end();
+    }
+    let logs = h.rt.datastore.recent_logs(1, 30).0;
+    let flagged_sim = cheat_fx.iter().any(|e| {
+        matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("Simulation"))
+    }) || logs.iter().any(|l| l.check_name == "Simulation");
+    assert!(
+        flagged_sim,
+        "Real Survival Fly after revoking creative flight MUST still flag Simulation!"
+    );
+
+    // Real NoFall spoof high in mid-air (`y = 75.0`, `MOVE_PLAYER_ROT` claiming `on_ground = true`)
+    let tp_air = CPlayerPosition::new(
+        VarInt(651),
+        Vector3::new(8.5, 75.0, 8.5),
+        Vector3::new(0.0, 0.0, 0.0),
+        0.0,
+        0.0,
+        Vec::new(),
+    );
+    h.send_outbound(clientbound::play::PLAYER_POSITION.0, &enc(&tp_air, V2641));
+    h.ack_all_pings();
+    let _ = h.confirm_teleport(651, 8.5, 75.0, 8.5, 0.0, 0.0);
+    if let Some(gp) = h.rt.players.get_mut(&h.uuid) {
+        gp.setback.post_teleport_grace_ticks = 0;
+        gp.setback.block_offsets = false;
+    }
+    let mut nofall_fx = Vec::new();
+    for i in 1..=4 {
+        reset_timer(&mut h);
+        let rot = SPlayerRotation {
+            yaw: (i as f32) * 10.0,
+            pitch: 0.0,
+            ground: true,
+            horizontal_collision: false,
+        };
+        let (_, fx) =
+            h.send_inbound_raw(serverbound::play::MOVE_PLAYER_ROT.0, &enc(&rot, V2641));
+        nofall_fx.extend(fx);
+        let _ = h.send_tick_end();
+    }
+    let logs2 = h.rt.datastore.recent_logs(1, 30).0;
+    let flagged_nofall = nofall_fx.iter().any(|e| {
+        matches!(e, SideEffect::BroadcastAlert { message, .. } if message.contains("NoFall"))
+    }) || logs2.iter().any(|l| l.check_name == "NoFall");
+    assert!(
+        flagged_nofall,
+        "Real mid-air NoFall ground spoof MUST still flag NoFall!"
+    );
+}

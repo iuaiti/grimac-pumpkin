@@ -115,6 +115,7 @@ pub enum LatencyTask {
     SetAbilities {
         can_fly: bool,
         is_flying: bool,
+        fly_speed: Option<f32>,
     },
     SetGameMode(pumpkin_util::GameMode),
     SetShowsDeathScreen(bool),

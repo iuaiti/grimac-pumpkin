@@ -893,9 +893,19 @@ impl GrimPlayer {
             LatencyTask::SetRaining(raining) => {
                 self.world.is_raining = raining;
             }
-            LatencyTask::SetAbilities { can_fly, is_flying } => {
+            LatencyTask::SetAbilities {
+                can_fly,
+                is_flying,
+                fly_speed,
+            } => {
                 self.physics.can_fly = can_fly;
                 self.physics.is_flying = is_flying;
+                if let Some(fs) = fly_speed
+                    && fs.is_finite()
+                    && fs >= 0.0
+                {
+                    self.physics.fly_speed = fs;
+                }
             }
             LatencyTask::SetGameMode(gm) => {
                 self.gamemode = gm;

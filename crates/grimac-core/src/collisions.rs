@@ -643,6 +643,7 @@ impl Collisions {
             || name == "bamboo"
             || name == "scaffolding"
             || name == "sniffer_egg"
+            || name == "pitcher_crop"
     }
 
     /// `Collisions.addWorldBorder`: returns `true` if `only_check_collide` hit a border wall.
@@ -852,6 +853,48 @@ impl Collisions {
                 f64::from(x + 1),
                 f64::from(y) + 9.0 / 16.0,
                 f64::from(z + 1),
+            );
+            if only_check_collide {
+                return b.is_collided(wanted);
+            }
+            out.push(b);
+            return false;
+        }
+        if block.name == "shelf_mushroom" && client_version < JavaMinecraftVersion::V_26_3 {
+            // ViaBackwards replaces `shelf_mushroom` with `cocoa` facing the opposite direction (`CollisionData.java:703`).
+            let age = match block.get_property(state_id_of(st), PropertyKey::Age) {
+                Some(Property::Age(a)) => a.min(2),
+                _ => 0,
+            };
+            let facing = match block.get_property(state_id_of(st), PropertyKey::Facing) {
+                Some(Property::Facing(f)) => f,
+                _ => pumpkin_data::block_properties::Facing::North,
+            };
+            let (x0, y0, z0, x1, y1, z1) = match (facing, age) {
+                // Opposite of West => East cocoa
+                (pumpkin_data::block_properties::Facing::West, 0) => (11.0, 7.0, 6.0, 15.0, 12.0, 10.0),
+                (pumpkin_data::block_properties::Facing::West, 1) => (9.0, 5.0, 5.0, 15.0, 12.0, 11.0),
+                (pumpkin_data::block_properties::Facing::West, _) => (7.0, 3.0, 4.0, 15.0, 12.0, 12.0),
+                // Opposite of East => West cocoa
+                (pumpkin_data::block_properties::Facing::East, 0) => (1.0, 7.0, 6.0, 5.0, 12.0, 10.0),
+                (pumpkin_data::block_properties::Facing::East, 1) => (1.0, 5.0, 5.0, 7.0, 12.0, 11.0),
+                (pumpkin_data::block_properties::Facing::East, _) => (1.0, 3.0, 4.0, 9.0, 12.0, 12.0),
+                // Opposite of South => North cocoa
+                (pumpkin_data::block_properties::Facing::South, 0) => (6.0, 7.0, 1.0, 10.0, 12.0, 5.0),
+                (pumpkin_data::block_properties::Facing::South, 1) => (5.0, 5.0, 1.0, 11.0, 12.0, 7.0),
+                (pumpkin_data::block_properties::Facing::South, _) => (4.0, 3.0, 1.0, 12.0, 12.0, 9.0),
+                // Opposite of North (default) => South cocoa
+                (_, 0) => (6.0, 7.0, 11.0, 10.0, 12.0, 15.0),
+                (_, 1) => (5.0, 5.0, 9.0, 11.0, 12.0, 15.0),
+                (_, _) => (4.0, 3.0, 7.0, 12.0, 12.0, 15.0),
+            };
+            let b = Aabb::new(
+                f64::from(x) + x0 / 16.0,
+                f64::from(y) + y0 / 16.0,
+                f64::from(z) + z0 / 16.0,
+                f64::from(x) + x1 / 16.0,
+                f64::from(y) + y1 / 16.0,
+                f64::from(z) + z1 / 16.0,
             );
             if only_check_collide {
                 return b.is_collided(wanted);
@@ -1875,7 +1918,12 @@ impl Collisions {
                         let block = st.id.to_block();
                         let hit = if matches!(
                             block.name,
-                            "powder_snow" | "scaffolding" | "chorus_plant" | "straw_bed" | "icicle"
+                            "powder_snow"
+                                | "scaffolding"
+                                | "chorus_plant"
+                                | "straw_bed"
+                                | "shelf_mushroom"
+                                | "icicle"
                         ) || block.name.ends_with("_fence_gate")
                         {
                             single_boxes.clear();

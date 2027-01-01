@@ -1483,9 +1483,9 @@ fn run_flying(
             has_pos,
             gp.physics.can_skip_ticks(),
             gp.physics.uncertainty.last_teleport_ticks.has_occurred_since(1),
-            gp.physics.last_x,
-            gp.physics.last_y,
-            gp.physics.last_z,
+            gp.physics.x,
+            gp.physics.y,
+            gp.physics.z,
             p.x,
             p.y,
             p.z,
@@ -1523,7 +1523,7 @@ fn run_flying(
         gp.checks.velocity.pop_pending_for_movement(gp.entity_id, gp.tx.last_received_id());
     }
 
-    if !has_pos {
+    if !has_pos && !gp.physics.is_flying && gp.gamemode != GameMode::Spectator {
         let _ = gp.checks.prediction.on_no_fall_packet(
             on_ground,
             false,
@@ -1637,6 +1637,8 @@ fn run_flying(
         // (doing `*= 0.546` or air gravity breaks floating in water/lava, mid-air, ice, slime, and wind charges!).
         gp.physics.uncertainty.last_point_three.reset();
         if !is_teleport
+            && !gp.physics.is_flying
+            && gp.gamemode != GameMode::Spectator
             && on_ground != gp.packet_state.packet_player_on_ground
             && gp.entities.self_entity.riding.is_none()
         {
@@ -1980,7 +1982,7 @@ fn run_prediction(
         &outcome,
     );
 
-    let clean_tick = outcome.complete.checked
+    let clean_tick = (outcome.complete.checked || gp.physics.is_flying || is_spec)
         && !gp.setback.block_offsets
         && !in_hard_settle
         && outcome.complete.offset < 0.02
@@ -2278,13 +2280,26 @@ pub fn handle_outbound_for_version(
         }
         id if id == clientbound::play::PLAYER_ABILITIES.0 => {
             if let Ok(flags) = payload.get_i8() {
-                push_critical_ping(gp, &mut extra_packets);
-                let tx = gp.tx.last_sent_id();
+                let fly_speed = payload.get_f32_be().ok();
+                let can_fly = (flags & 0x04) != 0;
+                let is_flying = (flags & 0x02) != 0;
+                // When granting flight (`false -> true`), schedule at the pre-packet tx so an immediate
+                // client fly toggle cannot race `BadPacketsI`; otherwise ping first so revocation/toggles
+                // apply strictly after the client receives `PLAYER_ABILITIES`.
+                let tx = if can_fly && !gp.physics.can_fly {
+                    let prev_tx = gp.tx.last_sent_id();
+                    push_critical_ping(gp, &mut extra_packets);
+                    prev_tx
+                } else {
+                    push_critical_ping(gp, &mut extra_packets);
+                    gp.tx.last_sent_id()
+                };
                 gp.schedule_or_apply(
                     tx,
                     LatencyTask::SetAbilities {
-                        can_fly: (flags & 0x04) != 0,
-                        is_flying: (flags & 0x02) != 0,
+                        can_fly,
+                        is_flying,
+                        fly_speed,
                     },
                 );
             }

@@ -1585,6 +1585,9 @@ impl PlayerBaseTick {
         ps.base_tick_addition = Vec3d::ZERO;
         ps.base_tick_water_pushing = Vec3d::ZERO;
         ps.base_tick_applied = Vec3d::ZERO;
+        // Keep `bounding_box` synchronized to `(last_x, last_y, last_z)` before fluid/corner/collision checks
+        // even immediately after exempt ticks (flying, spectator, bed, or unsupported vehicles).
+        ps.bounding_box = ps.collision_box_for_player(entities, ps.last_x, ps.last_y, ps.last_z);
 
         if ps.is_flying && ps.is_sneaking && entities.self_entity.riding.is_none() {
             let add_y = f64::from(ps.fly_speed * -3.0_f32);
@@ -2193,10 +2196,83 @@ pub struct CheckOutcome {
     pub old_gliding: bool,
     pub old_sprinting: bool,
     pub old_sneaking: bool,
+    pub fell_before_gliding: bool,
+    pub glided_after_stop: bool,
     pub stuck_prev_index: u8,
 }
 
 impl MovementCheckRunner {
+    /// Mirrors `MovementCheckRunner.movedLikeAGlide` (`MovementCheckRunner.java:108-120`):
+    /// checks whether this tick's actual movement matches one more glide step from `client_velocity`
+    /// rather than a plain fall, without mutating `is_step_movement`.
+    fn moved_like_a_glide(
+        ps: &PhysicsState,
+        world: &CompensatedWorld,
+        entities: &CompensatedEntities,
+        wearing_boots: bool,
+    ) -> bool {
+        let start = ps.client_velocity;
+        let look = crate::math::ReachUtils::get_look(ps.yaw, ps.pitch, &ps.trig);
+        let base_g = entities.self_entity.attributes.gravity.get();
+        let slow_falling = entities.self_entity.has_potion(effect_ids::SLOW_FALLING);
+        let stuck = ps.stuck_speed_multiplier;
+        let step = engines::PredictionEngine::get_elytra_movement_versioned(
+            start,
+            look,
+            ps.pitch,
+            base_g,
+            slow_falling,
+            &ps.trig,
+            ps.client_version,
+        )
+        .mul_components(stuck.x, stuck.y, stuck.z)
+        .mul_components(0.99_f32 as f64, 0.98_f32 as f64, 0.99_f32 as f64);
+        let bb = ps.collision_box_for_player(entities, ps.last_x, ps.last_y, ps.last_z);
+        let last_pos = Vec3d::new(ps.last_x, ps.last_y, ps.last_z);
+        let step_h = ps.max_up_step(entities);
+        let mut dummy_step1 = false;
+        let (glided, _) = Collisions::collide_ex(
+            world,
+            bb,
+            last_pos,
+            ps.actual_movement,
+            step,
+            step.y,
+            step_h,
+            ps.last_on_ground,
+            false,
+            ps.is_sneaking,
+            wearing_boots,
+            ps.fall_distance,
+            false,
+            false,
+            ps.client_version,
+            &mut dummy_step1,
+            |_, _, _| false,
+        );
+        let mut dummy_step2 = false;
+        let (plain, _) = Collisions::collide_ex(
+            world,
+            bb,
+            last_pos,
+            ps.actual_movement,
+            start,
+            start.y,
+            step_h,
+            ps.last_on_ground,
+            false,
+            ps.is_sneaking,
+            wearing_boots,
+            ps.fall_distance,
+            false,
+            false,
+            ps.client_version,
+            &mut dummy_step2,
+            |_, _, _| false,
+        );
+        glided.distance_sq(ps.actual_movement) < 1.0e-8
+            && plain.distance_sq(ps.actual_movement) > 1.0e-8
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn check(
         ps: &mut PhysicsState,
@@ -2241,6 +2317,8 @@ impl MovementCheckRunner {
             old_gliding: ps.is_gliding,
             old_sprinting: ps.is_sprinting,
             old_sneaking: ps.is_sneaking,
+            fell_before_gliding: false,
+            glided_after_stop: false,
             stuck_prev_index: ps.last_stuck_speed_multiplier.index,
         };
 
@@ -2384,6 +2462,7 @@ impl MovementCheckRunner {
         }
         ps.last_in_bed = ps.is_in_bed;
         if ps.is_in_bed {
+            ps.bounding_box = ps.collision_box_for_player(entities, ps.x, ps.y, ps.z);
             return outcome;
         }
 
@@ -2426,6 +2505,29 @@ impl MovementCheckRunner {
         outcome.old_sprinting = ps.is_sprinting;
         outcome.old_sneaking = ps.is_sneaking;
 
+        // Verbatim `MovementCheckRunner.java:365-380`: handle 1-RTT glide start/stop transition window.
+        let gliding_change_pending =
+            !in_vehicle && last_tx_received == packet_state.gliding_change_transaction;
+        let fell_before_gliding = gliding_change_pending
+            && ps.is_gliding
+            && !ps.was_gliding
+            && ps.client_version < JavaMinecraftVersion::V_1_15
+            && !ps.was_touching_water
+            && !ps.was_touching_lava
+            && (ps.actual_movement.y - ps.client_velocity.y).abs() < 1.0e-9;
+        let glided_after_stop = gliding_change_pending
+            && !ps.is_gliding
+            && ps.was_gliding
+            && Self::moved_like_a_glide(ps, world, entities, wearing_boots);
+        if fell_before_gliding {
+            ps.is_gliding = false;
+        }
+        if glided_after_stop {
+            ps.is_gliding = true;
+        }
+        outcome.fell_before_gliding = fell_before_gliding;
+        outcome.glided_after_stop = glided_after_stop;
+
         if in_vehicle {
             ps.is_flying = false;
             ps.is_gliding = false;
@@ -2462,7 +2564,15 @@ impl MovementCheckRunner {
         }
 
         // 19. Stepping-on block scan matching `MovementCheckRunner.java:430-467`
-        let step_bb = ps.bounding_box.expand_uniform(threshold).offset(0.0, -0.2, 0.0);
+        let step_y_off = if ps.client_version < JavaMinecraftVersion::V_1_15 {
+            -1.0
+        } else {
+            -0.2
+        };
+        let step_bb = ps
+            .collision_box_for_player(entities, ps.last_x, ps.last_y, ps.last_z)
+            .expand_uniform(threshold)
+            .offset(0.0, step_y_off, 0.0);
         for bp in step_bb.between_closed() {
             let b = world.get_block_pos(bp);
             match b.name {
@@ -2564,15 +2674,36 @@ impl MovementCheckRunner {
         if entities.self_entity.is_dead || entities.riding_entity().is_some_and(|r| r.is_dead) {
             ps.predicted_velocity = VectorData::new(Vec3d::ZERO, VectorType::Dead);
             ps.client_velocity = Vec3d::ZERO;
+            ps.bounding_box = ps.collision_box_for_player(entities, ps.x, ps.y, ps.z);
         } else if disable_grim || is_spectator || ps.is_flying || (config.exempt_elytra && ps.is_gliding) {
             ps.predicted_velocity = VectorData::new(ps.actual_movement, VectorType::Spectator);
             ps.client_velocity = ps.actual_movement;
             ps.gravity = 0.0;
             let air_mod = entities.self_entity.attributes.air_drag_modifier.get() as f32;
-            ps.friction = BlockProperties::modified_air_drag(0.91_f32, air_mod);
+            ps.friction = BlockProperties::modified_air_drag_versioned(
+                0.91_f32,
+                air_mod,
+                ps.client_version,
+            );
             ps.client_velocity.x *= f64::from(ps.friction);
-            ps.client_velocity.y *= f64::from(BlockProperties::modified_air_drag(0.98_f32, air_mod));
+            // Vanilla `Player.travel` flying vertical drag is `0.6`, whereas gliding/air uses `0.98`.
+            let y_drag = if ps.is_flying && !ps.is_gliding {
+                0.6_f64
+            } else {
+                f64::from(BlockProperties::modified_air_drag_versioned(
+                    0.98_f32,
+                    air_mod,
+                    ps.client_version,
+                ))
+            };
+            ps.client_velocity.y *= y_drag;
             ps.client_velocity.z *= f64::from(ps.friction);
+            // Keep `bounding_box` (and `pose` for non-spectators) synced while flying/exempt
+            // so the first non-flying tick (drop/touchdown) and `Phase` never collide against a stale box!
+            ps.bounding_box = ps.collision_box_for_player(entities, ps.x, ps.y, ps.z);
+            if !in_vehicle && !is_spectator {
+                PlayerBaseTick::update_player_pose(ps, world, entities, inv);
+            }
         } else if !in_vehicle {
             was_checked = true;
             ps.depth_strider_level = entities.self_entity.attributes.water_movement_efficiency.get() as f32;
@@ -2681,6 +2812,8 @@ impl MovementCheckRunner {
                     on_exp_analysis,
                     on_noslow_analysis,
                 );
+            } else {
+                ps.bounding_box = ps.collision_box_for_player(entities, ps.x, ps.y, ps.z);
             }
         }
 
@@ -2774,6 +2907,12 @@ impl MovementCheckRunner {
         ps.last_sprinting_for_speed = ps.is_sprinting;
         ps.was_flying = ps.is_flying;
         ps.was_gliding = ps.is_gliding;
+        if outcome.fell_before_gliding {
+            ps.is_gliding = true;
+        }
+        if outcome.glided_after_stop {
+            ps.is_gliding = false;
+        }
         ps.was_swimming = ps.is_swimming;
         ps.was_sneaking = ps.is_sneaking;
         packet_state.trying_to_riptide = false;
