@@ -14,7 +14,7 @@ use grimac_core::punishment::AlertManager;
 use pumpkin_util::GameMode;
 
 use crate::calcite_abi::{
-    CalciteLocation, HostCtx, PERM_EVERYONE, PERM_NOBODY, PERM_OP_2, PROTOCOL_STATE_PLAY,
+    CalciteLocation, HostCtx, PERM_NOBODY, PERM_OP_2, PROTOCOL_STATE_PLAY,
 };
 use crate::nbt::{self, CommandSource, Tag};
 use crate::{CONFIG_FILE, FLAGS_FILE, with_state};
@@ -49,7 +49,7 @@ pub enum SubKind {
 /// Register every `uac.*` permission node in Calcite during `on_load`.
 pub fn register_permissions(ctx: HostCtx) {
     let defs: &[(&str, u32)] = &[
-        ("uac.help", PERM_EVERYONE),
+        ("uac.help", PERM_OP_2),
         ("uac.alerts", PERM_OP_2),
         ("uac.verbose", PERM_OP_2),
         ("uac.brand", PERM_OP_2),
@@ -309,7 +309,11 @@ fn check_perm(ctx: HostCtx, sender: CommandSource, prefix: &str, short_node: &st
     match sender {
         CommandSource::Console | CommandSource::Rcon => true,
         CommandSource::Player(handle) => {
-            if ctx.permission_check(handle, &node) {
+            let allowed = ctx
+                .player_uuid(handle)
+                .ok()
+                .is_some_and(|uuid| crate::is_staff_op(ctx, uuid, handle, &node));
+            if allowed {
                 true
             } else {
                 reply_err(ctx, &format!("{prefix} Missing permission: {node}"));
@@ -376,6 +380,9 @@ pub fn handle_command(ctx: HostCtx, kind: SubKind, raw_input: &[u8]) {
 
     match kind {
         SubKind::Help => {
+            if !check_perm(ctx, sender, &prefix, "help") {
+                return;
+            }
             reply(
                 ctx,
                 &format!(
@@ -384,6 +391,9 @@ pub fn handle_command(ctx: HostCtx, kind: SubKind, raw_input: &[u8]) {
             );
         }
         SubKind::Version => {
+            if !check_perm(ctx, sender, &prefix, "help") {
+                return;
+            }
             let runtime_kind = if cfg!(target_arch = "wasm32") {
                 "wasm32"
             } else {
@@ -929,16 +939,7 @@ pub fn handle_command(ctx: HostCtx, kind: SubKind, raw_input: &[u8]) {
                 )
             });
             if let Some(((targets, log_console), proxy_send)) = collected {
-                if log_console {
-                    ctx.log_info(&formatted);
-                }
-                for uuid in targets {
-                    if let Ok(player) = ctx.player_by_uuid(uuid)
-                        && ctx.player_online(player)
-                    {
-                        let _ = ctx.player_send_text(player, &formatted, false);
-                    }
-                }
+                crate::deliver_staff_broadcast(ctx, targets, log_console, &formatted, "uac.alerts");
                 if proxy_send
                     && let Some((pid, payload)) = AlertManager::encode_proxy_alert_packet(&formatted)
                     && let Ok(players) = ctx.server_players()

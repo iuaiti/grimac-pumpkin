@@ -1047,8 +1047,12 @@ fn calcite_abi_bind_validation_and_load_subscriptions() {
             ] {
                 assert!(st.events.contains_key(&ev), "missing event {ev}");
             }
-            assert!(st.permissions.contains_key("uac.help"));
-            assert!(st.permissions.contains_key("uac.alerts"));
+            assert_eq!(st.permissions.get("uac.help").copied(), Some(uac::calcite_abi::PERM_OP_2));
+            assert_eq!(st.permissions.get("uac.alerts").copied(), Some(uac::calcite_abi::PERM_OP_2));
+            assert!(
+                !st.permissions.values().any(|&v| v == uac::calcite_abi::PERM_EVERYONE),
+                "no UAC/Grim command permission may be PERM_EVERYONE (must stay hidden from non-OP)"
+            );
             assert!(st.commands.values().any(|p| p == &["uac", "version"]));
             assert!(st.commands.values().any(|p| p == &["grim", "debug"]));
             assert!(st.files.contains_key("config.toml"));
@@ -1359,4 +1363,242 @@ fn nbt_round_trip_and_abi_layouts() {
     assert_eq!(size_of::<CalciteUuid>(), 16);
     assert_eq!(size_of::<CalciteLocation>(), 40);
     assert_eq!(size_of::<CalcitePlayerInfo>(), 88);
+}
+
+#[test]
+fn non_op_and_deopped_players_cannot_run_commands_or_see_cheat_alerts() {
+    with_loaded_plugin(|host| {
+        let (non_op_h, op_h, non_op_join_len, op_join_len) = edit_host(host, |st| {
+            let non_op_h = st.alloc_handle();
+            let non_op_ch = st.alloc_handle();
+            st.players.insert(
+                non_op_h,
+                MockPlayer {
+                    handle: non_op_h,
+                    conn_handle: non_op_ch,
+                    uuid: Uuid::from_u128(0xAAAA_0000_0000_0001),
+                    name: "RegularPlayer".to_owned(),
+                    protocol: 779,
+                    op_level: 0,
+                    gamemode: GAME_MODE_SURVIVAL,
+                    loc: CalciteLocation::default(),
+                    online: true,
+                },
+            );
+            let op_h = st.alloc_handle();
+            let op_ch = st.alloc_handle();
+            st.players.insert(
+                op_h,
+                MockPlayer {
+                    handle: op_h,
+                    conn_handle: op_ch,
+                    uuid: Uuid::from_u128(0xAAAA_0000_0000_0002),
+                    name: "StaffOp".to_owned(),
+                    protocol: 779,
+                    op_level: 4,
+                    gamemode: GAME_MODE_SURVIVAL,
+                    loc: CalciteLocation::default(),
+                    online: true,
+                },
+            );
+            st.current_conn_protocol = 779;
+            st.current_conn_player = non_op_h;
+            st.invocation_input =
+                nbt::encode_tag(&Tag::compound(vec![("player", Tag::Long(non_op_h as i64))]));
+            let non_op_len = st.invocation_input.len() as u32;
+            (non_op_h, op_h, non_op_len, non_op_len)
+        });
+
+        assert_eq!(
+            calcite_v1_on_call(
+                scope_ctx(SCOPE_SERVER),
+                CALL_KIND_EVENT,
+                u64::from(EVENT_PLAYER_JOIN),
+                non_op_join_len,
+            ),
+            STATUS_OK
+        );
+
+        let _ = edit_host(host, |st| {
+            st.current_conn_player = op_h;
+            st.invocation_input =
+                nbt::encode_tag(&Tag::compound(vec![("player", Tag::Long(op_h as i64))]));
+            st.sent_messages.clear();
+        });
+        assert_eq!(
+            calcite_v1_on_call(
+                scope_ctx(SCOPE_SERVER),
+                CALL_KIND_EVENT,
+                u64::from(EVENT_PLAYER_JOIN),
+                op_join_len,
+            ),
+            STATUS_OK
+        );
+
+        // Non-OP must be denied EVERY command including /uac, /uac help, /uac version, /uac alerts, /uac log, /grim version
+        for path in [
+            &["uac"][..],
+            &["uac", "help"][..],
+            &["uac", "version"][..],
+            &["uac", "alerts"][..],
+            &["uac", "log"][..],
+            &["grim", "version"][..],
+        ] {
+            let (cmd_h, cmd_len) = edit_host(host, |st| {
+                let h = st
+                    .commands
+                    .iter()
+                    .find_map(|(&h, p)| (p.iter().map(String::as_str).eq(path.iter().copied())).then_some(h))
+                    .unwrap_or(0);
+                assert_ne!(h, 0, "missing command path {path:?}");
+                st.command_replies.clear();
+                st.invocation_input = nbt::encode_tag(&Tag::compound(vec![
+                    ("command", Tag::String(path[0].to_owned())),
+                    (
+                        "path",
+                        Tag::list(path.iter().map(|s| Tag::String((*s).to_owned())).collect()),
+                    ),
+                    ("sender", Tag::String("player".to_owned())),
+                    ("player", Tag::Long(non_op_h as i64)),
+                    ("args", Tag::Compound(Vec::new())),
+                ]));
+                (h, st.invocation_input.len() as u32)
+            });
+            assert_eq!(
+                calcite_v1_on_call(scope_ctx(SCOPE_SERVER), CALL_KIND_COMMAND, cmd_h, cmd_len),
+                STATUS_OK
+            );
+            edit_host(host, |st| {
+                assert_eq!(st.command_replies.len(), 1);
+                assert!(
+                    st.command_replies[0].1 && st.command_replies[0].0.contains("Missing permission"),
+                    "non-OP must be denied {path:?}, got {:?}",
+                    st.command_replies
+                );
+            });
+        }
+
+        // Dispatch a manual staff alert from console while StaffOp is OP: ONLY StaffOp receives it, NOT RegularPlayer.
+        let (sendalert_h, sa_len) = edit_host(host, |st| {
+            st.sent_messages.clear();
+            let h = st
+                .commands
+                .iter()
+                .find_map(|(&h, p)| (p == &["uac", "sendalert"]).then_some(h))
+                .unwrap_or(0);
+            assert_ne!(h, 0);
+            st.invocation_input = nbt::encode_tag(&Tag::compound(vec![
+                ("command", Tag::String("uac".to_owned())),
+                (
+                    "path",
+                    Tag::list(vec![
+                        Tag::String("uac".to_owned()),
+                        Tag::String("sendalert".to_owned()),
+                    ]),
+                ),
+                ("sender", Tag::String("console".to_owned())),
+                (
+                    "args",
+                    Tag::compound(vec![("message", Tag::String("Cheater failed Fly".to_owned()))]),
+                ),
+            ]));
+            (h, st.invocation_input.len() as u32)
+        });
+        assert_eq!(
+            calcite_v1_on_call(scope_ctx(SCOPE_SERVER), CALL_KIND_COMMAND, sendalert_h, sa_len),
+            STATUS_OK
+        );
+        edit_host(host, |st| {
+            assert!(
+                st.sent_messages.iter().any(|(h, m)| *h == op_h && m.contains("Cheater failed Fly")),
+                "OP must receive cheat alert"
+            );
+            assert!(
+                !st.sent_messages.iter().any(|(h, _)| *h == non_op_h),
+                "non-OP must NEVER receive cheat alert"
+            );
+        });
+
+        // Deop StaffOp (op_level = 0) and IMMEDIATELY send another alert BEFORE tick 20 sync:
+        // StaffOp must receive ZERO alerts and be revoked immediately!
+        let sa_len2 = edit_host(host, |st| {
+            if let Some(p) = st.players.get_mut(&op_h) {
+                p.op_level = 0;
+            }
+            st.sent_messages.clear();
+            st.invocation_input = nbt::encode_tag(&Tag::compound(vec![
+                ("command", Tag::String("uac".to_owned())),
+                (
+                    "path",
+                    Tag::list(vec![
+                        Tag::String("uac".to_owned()),
+                        Tag::String("sendalert".to_owned()),
+                    ]),
+                ),
+                ("sender", Tag::String("console".to_owned())),
+                (
+                    "args",
+                    Tag::compound(vec![("message", Tag::String("Secret cheat alert".to_owned()))]),
+                ),
+            ]));
+            st.invocation_input.len() as u32
+        });
+        assert_eq!(
+            calcite_v1_on_call(scope_ctx(SCOPE_SERVER), CALL_KIND_COMMAND, sendalert_h, sa_len2),
+            STATUS_OK
+        );
+        edit_host(host, |st| {
+            assert!(
+                st.sent_messages.is_empty(),
+                "deopped player must NEVER receive cheat alerts, got {:?}",
+                st.sent_messages
+            );
+        });
+
+        // Also run tick 20 OP sync and verify deopped player is denied /uac log & /uac version.
+        let tick_len = edit_host(host, |st| {
+            st.tick = 20;
+            st.invocation_input = nbt::encode_tag(&Tag::compound(vec![("tick", Tag::Long(20))]));
+            st.invocation_input.len() as u32
+        });
+        assert_eq!(
+            calcite_v1_on_call(
+                scope_ctx(SCOPE_SERVER),
+                CALL_KIND_EVENT,
+                u64::from(EVENT_TICK_START),
+                tick_len,
+            ),
+            STATUS_OK
+        );
+        let (log_h, log_len) = edit_host(host, |st| {
+            let h = st
+                .commands
+                .iter()
+                .find_map(|(&h, p)| (p == &["uac", "log"]).then_some(h))
+                .unwrap_or(0);
+            st.command_replies.clear();
+            st.invocation_input = nbt::encode_tag(&Tag::compound(vec![
+                ("command", Tag::String("uac".to_owned())),
+                (
+                    "path",
+                    Tag::list(vec![
+                        Tag::String("uac".to_owned()),
+                        Tag::String("log".to_owned()),
+                    ]),
+                ),
+                ("sender", Tag::String("player".to_owned())),
+                ("player", Tag::Long(op_h as i64)),
+                ("args", Tag::Compound(Vec::new())),
+            ]));
+            (h, st.invocation_input.len() as u32)
+        });
+        assert_eq!(
+            calcite_v1_on_call(scope_ctx(SCOPE_SERVER), CALL_KIND_COMMAND, log_h, log_len),
+            STATUS_OK
+        );
+        edit_host(host, |st| {
+            assert_eq!(st.command_replies.len(), 1);
+            assert!(st.command_replies[0].1 && st.command_replies[0].0.contains("Missing permission"));
+        });
+    });
 }

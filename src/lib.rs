@@ -343,6 +343,45 @@ fn apply_effects_in_net(ctx: HostCtx, active_uuid: Uuid, effects: Vec<SideEffect
     }
 }
 
+/// Check whether an online player currently holds OP (>= level 2) AND the given `uac.*` permission.
+pub(crate) fn is_staff_op(ctx: HostCtx, uuid: Uuid, player: u64, perm: &str) -> bool {
+    ctx.player_op_level(uuid) >= 2 && ctx.permission_check(player, perm)
+}
+
+/// Deliver a staff alert/verbose/brand message only to online players who still have OP (>= 2)
+/// and `perm`; immediately revoke subscriptions for any deopped or non-OP player.
+pub(crate) fn deliver_staff_broadcast(
+    ctx: HostCtx,
+    targets: Vec<Uuid>,
+    log_console: bool,
+    message: &str,
+    perm: &str,
+) {
+    if log_console {
+        ctx.log_info(message);
+    }
+    let mut revoked = Vec::new();
+    for uuid in targets {
+        if let Ok(player) = ctx.player_by_uuid(uuid)
+            && ctx.player_online(player)
+        {
+            if is_staff_op(ctx, uuid, player, perm) {
+                let _ = ctx.player_send_text(player, message, false);
+            } else {
+                revoked.push(uuid);
+            }
+        }
+    }
+    if !revoked.is_empty() {
+        let _ = with_state(|s| {
+            for uuid in revoked {
+                s.rt.alerts.revoke_all(uuid);
+                s.rt.known_ops.remove(&uuid);
+            }
+        });
+    }
+}
+
 /// Apply [`SideEffect`]s in `SCOPE_SERVER` / `SCOPE_GLOBAL` (full access to players, bans,
 /// console commands, and queued raw packets).
 fn apply_effects_in_server(ctx: HostCtx, effects: Vec<SideEffect>) {
@@ -386,27 +425,22 @@ fn apply_effects_in_server(ctx: HostCtx, effects: Vec<SideEffect>) {
                 targets,
                 log_console,
                 message,
+            } => {
+                deliver_staff_broadcast(ctx, targets, log_console, &message, "uac.alerts");
             }
-            | SideEffect::BroadcastVerbose {
-                targets,
-                log_console,
-                message,
-            }
-            | SideEffect::BroadcastBrand {
+            SideEffect::BroadcastVerbose {
                 targets,
                 log_console,
                 message,
             } => {
-                if log_console {
-                    ctx.log_info(&message);
-                }
-                for uuid in targets {
-                    if let Ok(player) = ctx.player_by_uuid(uuid)
-                        && ctx.player_online(player)
-                    {
-                        let _ = ctx.player_send_text(player, &message, false);
-                    }
-                }
+                deliver_staff_broadcast(ctx, targets, log_console, &message, "uac.verbose");
+            }
+            SideEffect::BroadcastBrand {
+                targets,
+                log_console,
+                message,
+            } => {
+                deliver_staff_broadcast(ctx, targets, log_console, &message, "uac.brand");
             }
             SideEffect::PunishmentCommand {
                 player_name,
@@ -514,7 +548,7 @@ fn handle_player_join(ctx: HostCtx, raw_input: &[u8]) {
         .player_entity(player)
         .ok()
         .map_or(0_i32, |h| (h & 0xFFFF_FFFF) as i32);
-    let is_op = ctx.player_op_level(uuid) > 0;
+    let is_op = ctx.player_op_level(uuid) >= 2;
 
     let Some(effects) = with_state(|s| {
         s.player_protocols.insert(uuid, protocol);
@@ -577,7 +611,7 @@ fn handle_tick_start(ctx: HostCtx, raw_input: &[u8]) {
             .iter()
             .map(|info| {
                 let uid = info.uuid();
-                (uid, ctx.player_op_level(uid) > 0)
+                (uid, ctx.player_op_level(uid) >= 2)
             })
             .collect();
         if let Some(op_fx) = with_state(|s| {
