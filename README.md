@@ -7,7 +7,7 @@
 **A pure-Rust & WebAssembly fork and port of [GrimAC](https://github.com/GrimAnticheat/Grim)**
 
 [![CI](https://github.com/iuaiti/UAC/actions/workflows/ci.yml/badge.svg)](https://github.com/iuaiti/UAC/actions/workflows/ci.yml)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 [![Upstream: GrimAC](https://img.shields.io/badge/Fork%20of-GrimAC%20(509db822)-00d4ff.svg)](https://github.com/GrimAnticheat/Grim/tree/509db8228f475b185881a7978fe093df2f1d7d9d)
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.21.4%20--%2026.4.1-2ea44f.svg)](#supported-versions)
 [![Rust / WASM](https://img.shields.io/badge/Rust-WASM%20(WIT%20v0.2.1)-dea584.svg)](#why-wasm-on-pumpkinmc)
@@ -27,7 +27,7 @@ Rather than relying on naive heuristics, UAC faithfully reproduces GrimAC's lag-
 | Branch | Target Server | Implementation | Status |
 | :--- | :--- | :--- | :--- |
 | **`main`** | **[PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin)** | Rust + WASM Component (`wasm32-wasip3`, WIT `pumpkin:plugin@0.2.1`) | Active & CI-verified |
-| **`calcite`** | **Calcite** (Calx server) | **Rust rewrite** (written in Rust instead of Calx for maximum performance) | Active development branch |
+| **`calcite`** | **[Calcite](https://calcitemc.com/)** (Calx server) | **Rust rewrite** (written in Rust instead of Calx for maximum performance) | Active development branch |
 
 ---
 
@@ -123,4 +123,5 @@ Base command: `/grim` (alias `/grimac`)
 
 - **[GrimAC](https://github.com/GrimAnticheat/Grim)** — Original open-source simulation anticheat engine, check suite, prediction physics, and configuration design. UAC is a fork/port built directly on GrimAC's architecture.
 - **[PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin)** — Rust Minecraft server and WIT WASM plugin API.
-- **License**: Distributed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)**, in compliance with upstream GrimAC.
+- **[Calcite](https://calcitemc.com/)** — High-performance Minecraft server written in Calx (target of the `calcite` Rust rewrite branch).
+- **License**: Distributed under the **[GNU General Public License v3.0 only (`GPL-3.0-only`)](LICENSE)**, in compliance with upstream GrimAC.
