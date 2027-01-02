@@ -18,7 +18,7 @@
 
 > **Branch: `calcite` (Rust Rewrite for Calcite / Calx)**
 >
-> This branch is dedicated to rewriting **UAC** (fork of [GrimAC](https://github.com/GrimAnticheat/Grim)) for the **Calcite** Minecraft server.
+> This branch is dedicated to rewriting **UAC** (fork of [GrimAC](https://github.com/GrimAnticheat/Grim)) for the **[Calcite](https://calcitemc.com/)** Minecraft server.
 > Rather than implementing the anticheat in Calx, this rewrite is built directly in **Rust** for maximum runtime performance and zero-overhead physics simulation—reusing and adapting UAC's pure-Rust simulation core (`crates/grimac-core`) to Calcite's plugin interface.
 >
 > Looking for the stable **PumpkinMC** WASM component build? Switch to the [`main`](https://github.com/iuaiti/UAC/tree/main) branch.
