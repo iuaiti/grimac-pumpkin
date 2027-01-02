@@ -24,10 +24,10 @@ Rather than relying on naive heuristics, UAC faithfully reproduces GrimAC's lag-
 
 ## Branches
 
-| Branch | Target Server | Implementation | Status |
-| :--- | :--- | :--- | :--- |
-| **`main`** | **[PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin)** | Rust + WASM Component (`wasm32-wasip3`, WIT `pumpkin:plugin@0.2.1`) | Active & CI-verified |
-| **`calcite`** | **[Calcite](https://calcitemc.com/)** (Calx server) | **Rust rewrite** (written in Rust instead of Calx for maximum performance) | Active development branch |
+| Branch | Target Server | Multi-Version Layer | Implementation & Scope | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **`main`** | **[PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin)** | `pumpkinvia.wasm` | Rust + WASM Component (`wasm32-wasip3`, WIT `pumpkin:plugin@0.2.1`) | Active & CI-verified |
+| **`calcite`** | **[Calcite](https://calcitemc.com/)** | **[Refract](https://github.com/TrygveDev/refract)** *(no `pumpkinvia`)* | **Rust rewrite** (not Calx); supports **`1.21.4`–`26.4.1` only** (`< 1.21.4` auto-kicked) | Active development branch |
 
 ---
 
@@ -42,8 +42,11 @@ Rather than relying on naive heuristics, UAC faithfully reproduces GrimAC's lag-
 
 ### Supported Versions
 
+> **Version Policy (`1.21.4` – `26.4.1` Only):** UAC strictly supports **Minecraft Java `1.21.4` through `26.4.1`**. Older legacy versions (`< 1.21.4`) are **not supported yet**—clients joining on unsupported older versions (including legacy `1.8`–`1.21.3` versions allowed through by [Refract](https://github.com/TrygveDev/refract) on the `calcite` branch) are **automatically kicked immediately by UAC**.
+
 - **Native**: Java `26.4`, `26.4.1`
-- **Via `pumpkinvia.wasm`**: `1.21.4`, `1.21.5`, `1.21.6`, `1.21.7`/`1.21.8`, `1.21.9`/`1.21.10`, `1.21.11`, `26.1`, `26.2`, `26.3`
+- **Multi-Version (`1.21.4`–`26.3`)**: `1.21.4`, `1.21.5`, `1.21.6`, `1.21.7`/`1.21.8`, `1.21.9`/`1.21.10`, `1.21.11`, `26.1`, `26.2`, `26.3` (via `pumpkinvia.wasm` on `main`, or [Refract](https://github.com/TrygveDev/refract) on `calcite`)
+- **Legacy (`< 1.21.4`, e.g. `1.8`–`1.21.3`)**: ❌ Not supported yet — **auto-kicked on join by UAC**
 
 ### Why WASM on PumpkinMC?
 
@@ -124,4 +127,5 @@ Base command: `/grim` (alias `/grimac`)
 - **[GrimAC](https://github.com/GrimAnticheat/Grim)** — Original open-source simulation anticheat engine, check suite, prediction physics, and configuration design. UAC is a fork/port built directly on GrimAC's architecture.
 - **[PumpkinMC](https://github.com/Pumpkin-MC/Pumpkin)** — Rust Minecraft server and WIT WASM plugin API.
 - **[Calcite](https://calcitemc.com/)** — High-performance Minecraft server written in Calx (target of the `calcite` Rust rewrite branch).
+- **[Refract](https://github.com/TrygveDev/refract)** — Calcite protocol translation plugin (`1.8`–`26.4.1`) that the `calcite` branch aligns with for `1.21.4`–`26.4.1` (replacing `pumpkinvia` on Calcite).
 - **License**: Distributed under the **[GNU General Public License v3.0 only (`GPL-3.0-only`)](LICENSE)**, in compliance with upstream GrimAC.
