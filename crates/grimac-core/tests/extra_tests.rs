@@ -853,13 +853,13 @@ fn deop_immediately_revokes_all_alert_subscriptions() {
     let _ = rt.alerts.toggle_brands(u);
     assert!(rt.alerts.collect_alert().0.contains(&u));
     assert!(rt.alerts.collect_verbose().0.contains(&u));
-    assert!(rt.alerts.collect_brands().0.contains(&u));
+    assert!(rt.alerts.collect_brand().0.contains(&u));
 
     let deop_fx = rt.sync_op_status(u, false);
     assert!(deop_fx.is_empty());
     assert!(!rt.known_ops.contains(&u));
     assert!(!rt.alerts.collect_alert().0.contains(&u));
     assert!(!rt.alerts.collect_verbose().0.contains(&u));
-    assert!(!rt.alerts.collect_brands().0.contains(&u));
+    assert!(!rt.alerts.collect_brand().0.contains(&u));
     let _ = std::fs::remove_dir_all(&dir);
 }
