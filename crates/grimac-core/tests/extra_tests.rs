@@ -840,7 +840,11 @@ fn cross_channel_pings_and_pumpkinvia_teleport_confirm_never_loop() {
 fn deop_immediately_revokes_all_alert_subscriptions() {
     let dir = std::env::temp_dir().join("grimac_deop_alert_test");
     let _ = std::fs::remove_dir_all(&dir);
-    let mut rt = grimac_core::GrimRuntime::load_or_init(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut rt = grimac_core::GrimRuntime::new(
+        dir.join("config.toml"),
+        grimac_core::config::GrimConfig::default(),
+    );
     let u = Uuid::from_u128(0xDEAD_BEEF_0000_0001);
 
     let join_fx = rt.on_join(u, "Staff".to_owned(), 1, pumpkin_util::GameMode::Survival, Vec3d::ZERO, true);
