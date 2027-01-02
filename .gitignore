@@ -8,6 +8,7 @@
 *.p12
 *.pfx
 config.toml
+!.cargo/config.toml
 
 __pycache__/
 *.pyc

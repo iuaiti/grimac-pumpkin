@@ -407,6 +407,7 @@ pub const fn ctx_scope(ctx: u64) -> u32 {
 
 /// Fixed header of `CalciteHostV1` from `calcite_v1.h`, immediately followed in memory
 /// by `fn_count` C function pointers indexed densely by ABI function ID (`0..fn_count`).
+#[cfg(not(target_arch = "wasm32"))]
 #[repr(C)]
 pub struct CalciteHostV1Header {
     pub abi_major: u32,
@@ -1430,4 +1431,58 @@ impl HostCtx {
         );
         if rc < 0 { Err(rc) } else { Ok(()) }
     }
+}
+
+// ============================================================================
+// Zero-Import `getrandom` v0.4 Custom Backend (`wasm32-unknown-unknown`)
+// ============================================================================
+
+/// Zero-import PRNG backend for `getrandom` 0.4 (`getrandom_backend = "custom"`) on
+/// `wasm32-unknown-unknown`.
+///
+/// `pumpkin-util` and `pumpkin-protocol` inherit `uuid/v4` from upstream `Pumpkin`, which
+/// requires a `getrandom` backend on `wasm32-unknown-unknown`. Calcite's sandboxed WASM
+/// host strictly permits imports ONLY from `"calcite_v1"` (no WASI, no JS/wasm-bindgen),
+/// so we satisfy `getrandom`'s `__getrandom_v03_custom` hook purely in-module using a
+/// SplitMix64 generator seeded from the host-synchronized clock and a monotonic counter.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[allow(clippy::missing_safety_doc, clippy::unnecessary_wraps)]
+#[unsafe(no_mangle)]
+unsafe extern "Rust" fn __getrandom_v03_custom(
+    dest: *mut u8,
+    len: usize,
+) -> Result<(), getrandom::Error> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+    if len == 0 {
+        return Ok(());
+    }
+
+    let mut state = COUNTER
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (grimac_core::latency::now_nanos() as u64)
+        ^ u64::from(dest.addr() as u32);
+
+    let mut offset = 0_usize;
+    while offset < len {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+
+        let bytes = z.to_le_bytes();
+        let take = (len - offset).min(bytes.len());
+        // SAFETY: `getrandom` guarantees `dest` is valid for writes of `len` bytes
+        // (`offset + take <= len`), and `bytes` is a non-overlapping stack array.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest.add(offset), take);
+        }
+        offset += take;
+    }
+
+    Ok(())
 }

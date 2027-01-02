@@ -74,6 +74,8 @@ jobs:
     name: Build Calcite Native (.so) & Sandboxed WASM (plugin.wasm)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: '--cfg getrandom_backend="custom"'
     steps:
       - name: Checkout UAC (calcite)
         uses: actions/checkout@v4

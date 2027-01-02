@@ -22,6 +22,10 @@ pumpkin-util = { path = "../Pumpkin/crates/pumpkin-util", default-features = fal
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 uuid = { version = "1.29", features = ["std"] }
 
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = "0.4"
+uuid = { version = "1.29", features = ["std", "rng-getrandom"] }
+
 [profile.release]
 lto = true
 codegen-units = 1
