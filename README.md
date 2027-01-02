@@ -80,6 +80,22 @@ This branch starts from UAC's pure-Rust simulation core (`crates/grimac-core`) b
 
 ---
 
+## Installation on Calcite
+
+1. Download **`uac.calcite`** from the latest `calcite` GitHub Actions artifact (`uac-calcite-bundle`) and place it directly into your Calcite server's `plugins/` folder:
+   ```text
+   plugins/
+   ├── uac.calcite       # contains plugin.toml + plugin.wasm + native/linux-x64.so
+   └── refract.calcite   # optional, for 1.21.4 - 26.3 clients (< 1.21.4 auto-kicked by UAC)
+   ```
+   > **Note**: Do **not** copy a bare `plugin.wasm` into `plugins/` without its matching `<name>.toml` sidecar — Calcite only reads `plugin.toml` (`protocol = [779]` and `capabilities`) from a packed `.calcite` bundle or a matching `<name>.toml` sidecar.
+2. **Runtime mode** (handled automatically from the same `uac.calcite` bundle):
+   - Default Calcite (`require-trusted-plugins=false`): runs sandboxed `plugin.wasm` automatically with zero extra config.
+   - Maximum native speed: add `uac` to `trusted-plugins` in `calcite.properties` to run `native/linux-x64.so` directly.
+   - Strict mode (`require-trusted-plugins=true`): copy the `[plugins.uac]` block from `capabilities.toml` into `plugins/capabilities.toml`.
+
+---
+
 ## Credits & License
 
 - **[GrimAC](https://github.com/GrimAnticheat/Grim)** — Original open-source simulation anticheat engine, check suite, prediction physics, and configuration design. UAC is a fork/port built directly on GrimAC's architecture.

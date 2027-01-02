@@ -713,10 +713,12 @@ fn is_observe_only_serverbound(packet_id: i32) -> bool {
 fn on_load_impl(ctx: HostCtx) -> i32 {
     sync_clock(ctx);
 
-    if !ctx.has_feature(FEATURE_RAW_PACKETS) || !ctx.has_capability(CAP_RAW_PACKETS) {
-        ctx.log_error(
-            "[UAC] Missing `raw_packets` feature/capability (ensure `protocol = [779]` and grant `raw_packets` in plugins/capabilities.toml if strict mode is enabled).",
-        );
+    let has_raw_feat = ctx.has_feature(FEATURE_RAW_PACKETS);
+    let has_raw_cap = ctx.has_capability(CAP_RAW_PACKETS);
+    if !has_raw_feat || !has_raw_cap {
+        ctx.log_error(&format!(
+            "[UAC] Missing `raw_packets` (has_feature={has_raw_feat}, has_capability={has_raw_cap}). Drop the packed `uac.calcite` bundle into `plugins/` (or place `<name>.toml` beside a loose `<name>.wasm`/`.so`), ensure `protocol = [779]`, and grant `raw_packets` in `plugins/capabilities.toml` if `require-trusted-plugins=true`.",
+        ));
         return crate::calcite_abi::STATUS_MISSING_CAPABILITY;
     }
 
