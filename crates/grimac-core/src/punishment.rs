@@ -446,6 +446,12 @@ impl AlertManager {
     }
 
     pub fn handle_quit(&self, uuid: Uuid) {
+        self.revoke_all(uuid);
+    }
+
+    /// Immediately remove a player from all staff alert/verbose/brand channels
+    /// (called on leave, deop, or when a target no longer has staff permission).
+    pub fn revoke_all(&self, uuid: Uuid) {
         if let Ok(mut s) = self.inner.lock() {
             s.alerts_players.remove(&uuid);
             s.verbose_players.remove(&uuid);

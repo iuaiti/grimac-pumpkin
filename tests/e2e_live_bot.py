@@ -31,6 +31,7 @@ PROTOCOL_26_4_1 = 779
 
 # Clientbound Play IDs (26.4.1)
 CB_CHUNK_BATCH_FINISHED = 12
+CB_COMMANDS = 17
 CB_DISCONNECT = 33
 CB_KEEP_ALIVE = 46
 CB_LEVEL_CHUNK = 47
@@ -184,6 +185,7 @@ class McBot:
         self.chat_messages = []
         self.teleports = []
         self.chunks_received = 0
+        self.commands_packets = 0
         self.pings_replied = 0
         self.auto_confirm_tp = True
 
@@ -366,6 +368,8 @@ class McBot:
                 self._send_raw_frame(SB_CHUNK_BATCH_RECEIVED, struct.pack(">f", 20.0))
             elif pid == CB_LEVEL_CHUNK:
                 self.chunks_received += 1
+            elif pid == CB_COMMANDS:
+                self.commands_packets += 1
             elif pid == CB_PLAYER_POSITION:
                 tp_id, off = decode_varint(data, 0)
                 x, y, z, dx, dy, dz, yaw, pitch, flags = struct.unpack_from(">ddddddffi", data, off)
@@ -606,16 +610,19 @@ def run_e2e():
                 flush=True,
             )
 
-            # Verify non-OP CAN run `/grim version`, and is DENIED on `/grim reload`!
+            # Verify non-OP is DENIED ALL `/grim` commands (hidden from command tree via Op(Two))!
             cheater.chat_messages.clear()
             cheater.send_command("grim version")
-            ver_reply = cheater.wait_for_chat("GrimAC-Pumpkin WASM v", timeout=5.0)
-            print(f"[E2E] Non-OP `/grim version` -> {ver_reply}", flush=True)
-
-            cheater.chat_messages.clear()
+            cheater.send_command("grim help")
+            cheater.send_command("grim alerts")
+            cheater.send_command("grim log")
             cheater.send_command("grim reload")
-            deny_reply = cheater.wait_for_chat("Missing permission", timeout=5.0)
-            print(f"[E2E] Non-OP `/grim reload` properly denied -> {deny_reply}", flush=True)
+            pace_ticks([legit, cheater], 10, 0.05, lambda _i: (legit.send_tick_end(), cheater.send_tick_end()))
+            for forbidden in ("GrimAC-Pumpkin WASM v", "/grim <alerts|", "Alerts enabled", "Recent violations"):
+                assert not any(forbidden in m for m in cheater.chat_messages), (
+                    f"Non-OP CheaterBot unexpectedly received Grim output ({forbidden!r}): {cheater.chat_messages}"
+                )
+            print(f"[E2E] Non-OP `/grim *` properly hidden/denied -> chat={cheater.chat_messages}", flush=True)
 
             # Wait 4.25s real wall-clock time past default join_grace_ms (3500ms) at exact 20 TPS
             def idle_both(_i: int):
@@ -729,6 +736,9 @@ def run_e2e():
             saw_live_warn = cheat_state["saw_warn"]
 
             assert saw_op_alert, f"OP (LegitOp) never received cheat alert! chat={legit.chat_messages}"
+            assert not any("CheaterBot failed" in m for m in cheater.chat_messages), (
+                f"Non-OP CheaterBot must NEVER receive cheat alerts! chat={cheater.chat_messages}"
+            )
             assert saw_live_setback, f"CheaterBot never received live setback! tps={cheater.teleports}"
             assert saw_live_warn, f"CheaterBot never received live warn! chat={cheater.chat_messages}"
             assert cheater.disconnected_reason is not None, (
@@ -741,6 +751,27 @@ def run_e2e():
                 f"disconnect={cheater.disconnected_reason!r}",
                 flush=True,
             )
+
+            # 6. Deop LegitOp -> verify command tree updates (hiding /grim) AND deopped player
+            #    can no longer see cheat alerts or execute /grim commands!
+            print("\n=== [E2E] Testing /deop LegitOp (hide commands + revoke cheat alerts) ===", flush=True)
+            cmds_before_deop = legit.commands_packets
+            legit.chat_messages.clear()
+            console_cmd("deop LegitOp")
+            pace_ticks([legit], 25, 0.05, lambda _i: legit.send_tick_end())
+            assert legit.commands_packets > cmds_before_deop, (
+                f"Expected fresh CB_COMMANDS packet after /deop LegitOp (before={cmds_before_deop}, after={legit.commands_packets})"
+            )
+            legit.chat_messages.clear()
+            console_cmd("grim sendalert DeopSecretAlertCheck")
+            legit.send_command("grim version")
+            legit.send_command("grim log")
+            pace_ticks([legit], 15, 0.05, lambda _i: legit.send_tick_end())
+            for forbidden in ("DeopSecretAlertCheck", "GrimAC-Pumpkin WASM v", "Recent violations"):
+                assert not any(forbidden in m for m in legit.chat_messages), (
+                    f"Deopped LegitOp unexpectedly received {forbidden!r}! chat={legit.chat_messages}"
+                )
+            print(f"[E2E] /deop LegitOp verified: command tree refreshed & alerts/commands revoked!", flush=True)
         finally:
             if cheater:
                 cheater.close()

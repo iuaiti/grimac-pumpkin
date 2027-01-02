@@ -291,6 +291,7 @@ impl GrimRuntime {
             }
         } else {
             self.known_ops.remove(&uuid);
+            self.alerts.revoke_all(uuid);
         }
         effects
     }
@@ -330,6 +331,9 @@ impl GrimRuntime {
             gp.reload(&new_cfg, &new_flags);
             let is_op = self.known_ops.contains(&uuid);
             gp.disable_grim = is_op && !new_flags.global.check_ops;
+            if !is_op {
+                self.alerts.revoke_all(uuid);
+            }
         }
         self.discord.reload(new_cfg.discord.clone());
         self.config = new_cfg;

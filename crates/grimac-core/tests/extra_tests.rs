@@ -835,3 +835,27 @@ fn cross_channel_pings_and_pumpkinvia_teleport_confirm_never_loop() {
     assert!(sb.required_setback.as_ref().is_some_and(|r| r.is_complete));
     assert!(sb.in_post_teleport_grace());
 }
+
+#[test]
+fn deop_immediately_revokes_all_alert_subscriptions() {
+    let dir = std::env::temp_dir().join("grimac_deop_alert_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut rt = grimac_core::GrimRuntime::load_or_init(&dir);
+    let u = Uuid::from_u128(0xDEAD_BEEF_0000_0001);
+
+    let join_fx = rt.on_join(u, "Staff".to_owned(), 1, pumpkin_util::GameMode::Survival, Vec3d::ZERO, true);
+    assert!(!join_fx.is_empty());
+    let _ = rt.alerts.toggle_verbose(u);
+    let _ = rt.alerts.toggle_brands(u);
+    assert!(rt.alerts.collect_alert().0.contains(&u));
+    assert!(rt.alerts.collect_verbose().0.contains(&u));
+    assert!(rt.alerts.collect_brands().0.contains(&u));
+
+    let deop_fx = rt.sync_op_status(u, false);
+    assert!(deop_fx.is_empty());
+    assert!(!rt.known_ops.contains(&u));
+    assert!(!rt.alerts.collect_alert().0.contains(&u));
+    assert!(!rt.alerts.collect_verbose().0.contains(&u));
+    assert!(!rt.alerts.collect_brands().0.contains(&u));
+    let _ = std::fs::remove_dir_all(&dir);
+}

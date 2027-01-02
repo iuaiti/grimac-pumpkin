@@ -110,6 +110,47 @@ pub(crate) const fn remap_cb_packet_id(version: WitJavaVersion, host_id: i32) ->
     protocol_compat::remap_cb_from_host(from_wit_java_version(version), host_id)
 }
 
+/// Check whether `player` currently holds server OP at permission level >= 2.
+pub(crate) fn is_staff_op_player(server: &Server, player: &WitPlayer) -> bool {
+    server.get_op_manager().is_op(player.get_id())
+        && !matches!(
+            player.get_permission_level(),
+            PermissionLevel::Zero | PermissionLevel::One
+        )
+}
+
+/// Deliver a staff alert/verbose/brand message only to online OP players who still hold `perm`;
+/// immediately revoke alert subscriptions for any non-OP or deopped player.
+pub(crate) async fn deliver_staff_broadcast(
+    server: &Server,
+    targets: Vec<Uuid>,
+    log_console: bool,
+    message: &str,
+    perm: &str,
+) {
+    if log_console {
+        tracing::info!("{message}");
+    }
+    let mut revoked = Vec::new();
+    for uuid in targets {
+        if let Some(player) = server.get_player_by_uuid(to_wit_uuid(uuid)) {
+            if is_staff_op_player(server, &player) && player.has_permission(perm.to_owned()).await {
+                player.send_system_message(TextComponent::text(message), false);
+            } else {
+                revoked.push(uuid);
+            }
+        }
+    }
+    if !revoked.is_empty() {
+        let _ = with_state(|rt| {
+            for uuid in revoked {
+                rt.alerts.revoke_all(uuid);
+                rt.known_ops.remove(&uuid);
+            }
+        });
+    }
+}
+
 fn ensure_player_tracked(
     rt: &mut GrimRuntime,
     server: &Server,
@@ -125,8 +166,7 @@ fn ensure_player_tracked(
     let entity_id = player.as_entity().get_id() as i32;
     let gm = from_wit_gamemode(player.get_gamemode());
     let (x, y, z) = player.get_position();
-    let is_op = server.get_op_manager().is_op(wit_uuid)
-        || !matches!(player.get_permission_level(), PermissionLevel::Zero);
+    let is_op = is_staff_op_player(server, player);
     rt.ensure_player(
         uuid,
         name,
@@ -184,25 +224,43 @@ pub(crate) async fn apply_effects(server: &Server, effects: Vec<SideEffect>) {
                 targets,
                 log_console,
                 message,
+            } => {
+                deliver_staff_broadcast(
+                    server,
+                    targets,
+                    log_console,
+                    &message,
+                    "grimac-pumpkin:grim.alerts",
+                )
+                .await;
             }
-            | SideEffect::BroadcastVerbose {
-                targets,
-                log_console,
-                message,
-            }
-            | SideEffect::BroadcastBrand {
+            SideEffect::BroadcastVerbose {
                 targets,
                 log_console,
                 message,
             } => {
-                if log_console {
-                    tracing::info!("{message}");
-                }
-                for uuid in targets {
-                    if let Some(player) = server.get_player_by_uuid(to_wit_uuid(uuid)) {
-                        player.send_system_message(TextComponent::text(&message), false);
-                    }
-                }
+                deliver_staff_broadcast(
+                    server,
+                    targets,
+                    log_console,
+                    &message,
+                    "grimac-pumpkin:grim.verbose",
+                )
+                .await;
+            }
+            SideEffect::BroadcastBrand {
+                targets,
+                log_console,
+                message,
+            } => {
+                deliver_staff_broadcast(
+                    server,
+                    targets,
+                    log_console,
+                    &message,
+                    "grimac-pumpkin:grim.brand",
+                )
+                .await;
             }
             SideEffect::PunishmentCommand {
                 player_name,
@@ -321,8 +379,7 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
             .map_or(JavaMinecraftVersion::V_26_4_1, |j| {
                 from_wit_java_version(j.get_version())
             });
-        let is_op = server.get_op_manager().is_op(wit_uuid)
-            || !matches!(ev.player.get_permission_level(), PermissionLevel::Zero);
+        let is_op = is_staff_op_player(&server, &ev.player);
         let Some(effects) = with_state(|rt| {
             rt.on_join_with_version(
                 uuid,
@@ -361,14 +418,12 @@ impl EventHandler<ServerTickStartEvent> for TickStartHandler {
             return;
         };
         if ev.tick % 20 == 0 {
-            let op_mgr = server.get_op_manager();
             let op_states: Vec<(Uuid, bool)> = server
                 .get_all_players()
                 .into_iter()
                 .map(|p| {
                     let wid = p.get_id();
-                    let op = op_mgr.is_op(wid)
-                        || !matches!(p.get_permission_level(), PermissionLevel::Zero);
+                    let op = is_staff_op_player(&server, &p);
                     (to_uuid(wid), op)
                 })
                 .collect();

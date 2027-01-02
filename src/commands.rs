@@ -22,7 +22,7 @@ pub fn register_permissions(context: &Context) {
         (
             "grim.help",
             "Allows viewing GrimAC help and version",
-            PermissionDefault::Allow,
+            PermissionDefault::Op(PermissionLevel::Two),
         ),
         (
             "grim.alerts",
@@ -208,13 +208,19 @@ fn send_reply(sender: &CommandSender, msg: &str) {
     sender.send_message(TextComponent::text(msg));
 }
 
-async fn check_perm(sender: &CommandSender, prefix: &str, node: &str) -> bool {
+async fn check_perm(sender: &CommandSender, server: &Server, prefix: &str, node: &str) -> bool {
     let full = if node.contains(':') {
         node.to_owned()
     } else {
         format!("{PERM_NS}:{node}")
     };
-    if sender.is_console() || sender.has_permission(full.clone()).await {
+    if sender.is_console() {
+        return true;
+    }
+    if let Some(player) = sender.as_player()
+        && crate::is_staff_op_player(server, &player)
+        && sender.has_permission(full.clone()).await
+    {
         true
     } else {
         send_reply(sender, &format!("{prefix} Missing permission: {full}"));
@@ -236,7 +242,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
 
         match self.0 {
             SubKind::Alerts => {
-                if !check_perm(&sender, &prefix, "grim.alerts").await {
+                if !check_perm(&sender, &server, &prefix, "grim.alerts").await {
                     return Ok(0);
                 }
                 if let Some(p) = sender.as_player() {
@@ -255,7 +261,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::Verbose => {
-                if !check_perm(&sender, &prefix, "grim.verbose").await {
+                if !check_perm(&sender, &server, &prefix, "grim.verbose").await {
                     return Ok(0);
                 }
                 if let Some(p) = sender.as_player() {
@@ -274,7 +280,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::Brands => {
-                if !check_perm(&sender, &prefix, "grim.brand").await {
+                if !check_perm(&sender, &server, &prefix, "grim.brand").await {
                     return Ok(0);
                 }
                 if let Some(p) = sender.as_player() {
@@ -293,7 +299,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::List => {
-                if !check_perm(&sender, &prefix, "grim.list").await {
+                if !check_perm(&sender, &server, &prefix, "grim.list").await {
                     return Ok(0);
                 }
                 if let Some(msg) = with_state(|rt| {
@@ -312,6 +318,9 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::Version => {
+                if !check_perm(&sender, &server, &prefix, "grim.help").await {
+                    return Ok(0);
+                }
                 send_reply(
                     &sender,
                     &format!(
@@ -321,7 +330,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 );
             }
             SubKind::Reload => {
-                if !check_perm(&sender, &prefix, "grim.reload").await {
+                if !check_perm(&sender, &server, &prefix, "grim.reload").await {
                     return Ok(0);
                 }
                 let res = with_state(grimac_core::GrimRuntime::reload);
@@ -332,7 +341,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::Debug => {
-                if !check_perm(&sender, &prefix, "grim.debug").await {
+                if !check_perm(&sender, &server, &prefix, "grim.debug").await {
                     return Ok(0);
                 }
                 let target_name = get_string(&args, "player");
@@ -381,7 +390,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 send_reply(&sender, &msg);
             }
             SubKind::Spectate => {
-                if !check_perm(&sender, &prefix, "grim.spectate").await {
+                if !check_perm(&sender, &server, &prefix, "grim.spectate").await {
                     return Ok(0);
                 }
                 let Some(viewer) = sender.as_player() else {
@@ -419,7 +428,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 );
             }
             SubKind::StopSpectating => {
-                if !check_perm(&sender, &prefix, "grim.spectate").await {
+                if !check_perm(&sender, &server, &prefix, "grim.spectate").await {
                     return Ok(0);
                 }
                 let Some(viewer) = sender.as_player() else {
@@ -448,7 +457,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::Profile => {
-                if !check_perm(&sender, &prefix, "grim.profile").await {
+                if !check_perm(&sender, &server, &prefix, "grim.profile").await {
                     return Ok(0);
                 }
                 let Some(name) = get_string(&args, "player") else {
@@ -482,7 +491,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 send_reply(&sender, &msg);
             }
             SubKind::Perf => {
-                if !check_perm(&sender, &prefix, "grim.perf").await {
+                if !check_perm(&sender, &server, &prefix, "grim.perf").await {
                     return Ok(0);
                 }
                 if let Some(msg) = with_state(|rt| {
@@ -500,7 +509,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::Log => {
-                if !check_perm(&sender, &prefix, "grim.log").await {
+                if !check_perm(&sender, &server, &prefix, "grim.log").await {
                     return Ok(0);
                 }
                 let page = get_page(&args, "page");
@@ -512,7 +521,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::HistoryPlayer => {
-                if !check_perm(&sender, &prefix, "grim.history").await {
+                if !check_perm(&sender, &server, &prefix, "grim.history").await {
                     return Ok(0);
                 }
                 let Some(name) = get_string(&args, "player") else {
@@ -538,7 +547,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::HistoryCopy => {
-                if !check_perm(&sender, &prefix, "grim.history").await {
+                if !check_perm(&sender, &server, &prefix, "grim.history").await {
                     return Ok(0);
                 }
                 let Some(file) = get_string(&args, "file") else {
@@ -561,7 +570,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::HistoryMigrate => {
-                if !check_perm(&sender, &prefix, "grim.history").await {
+                if !check_perm(&sender, &server, &prefix, "grim.history").await {
                     return Ok(0);
                 }
                 let Some(file) = get_string(&args, "file") else {
@@ -584,7 +593,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::Dump => {
-                if !check_perm(&sender, &prefix, "grim.dump").await {
+                if !check_perm(&sender, &server, &prefix, "grim.dump").await {
                     return Ok(0);
                 }
                 if let Some(msg) = with_state(|rt| {
@@ -622,7 +631,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::Flags => {
-                if !check_perm(&sender, &prefix, "grim.flags").await {
+                if !check_perm(&sender, &server, &prefix, "grim.flags").await {
                     return Ok(0);
                 }
                 let filter = get_string(&args, "flag");
@@ -675,7 +684,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::SendAlert => {
-                if !check_perm(&sender, &prefix, "grim.sendalert").await {
+                if !check_perm(&sender, &server, &prefix, "grim.sendalert").await {
                     return Ok(0);
                 }
                 let Some(raw) = get_string(&args, "message") else {
@@ -685,14 +694,14 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 let formatted = format!("{prefix} {raw}");
                 let collected = with_state(|rt| (rt.alerts.collect_alert(), rt.config.alerts.proxy_send));
                 if let Some(((targets, log_console), proxy_send)) = collected {
-                    if log_console {
-                        tracing::info!("{formatted}");
-                    }
-                    for uuid in targets {
-                        if let Some(p) = server.get_player_by_uuid(crate::to_wit_uuid(uuid)) {
-                            p.send_system_message(TextComponent::text(&formatted), false);
-                        }
-                    }
+                    crate::deliver_staff_broadcast(
+                        &server,
+                        targets,
+                        log_console,
+                        &formatted,
+                        "grimac-pumpkin:grim.alerts",
+                    )
+                    .await;
                     if proxy_send
                         && let Some((pid, payload)) =
                             AlertManager::encode_proxy_alert_packet(&formatted)
@@ -707,7 +716,7 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::TestWebhook => {
-                if !check_perm(&sender, &prefix, "grim.testwebhook").await {
+                if !check_perm(&sender, &server, &prefix, "grim.testwebhook").await {
                     return Ok(0);
                 }
                 match with_state(|rt| rt.discord.send_test()) {
@@ -717,6 +726,9 @@ impl pumpkin_plugin_api::commands::CommandHandler for GrimSub {
                 }
             }
             SubKind::Help => {
+                if !check_perm(&sender, &server, &prefix, "grim.help").await {
+                    return Ok(0);
+                }
                 send_reply(
                     &sender,
                     &format!(
