@@ -1284,14 +1284,56 @@ impl HostCtx {
     }
 
     pub fn packet_read(self, hint_len: usize) -> Result<Vec<u8>, i32> {
+        let mut buf = Vec::new();
+        self.packet_read_into(&mut buf, hint_len)?;
+        Ok(buf)
+    }
+
+    /// Read the current intercepted packet payload into a reusable buffer without
+    /// zero-initializing its capacity on every call.
+    pub fn packet_read_into(self, buf: &mut Vec<u8>, hint_len: usize) -> Result<(), i32> {
+        buf.clear();
+        let target_cap = hint_len.max(256);
+        if buf.capacity() < target_cap {
+            buf.reserve(target_cap);
+        }
+        let cap = buf.capacity();
         let ctx = self.0;
-        self.read_growing(hint_len.max(128), |out_ptr, out_cap| {
-            abi_call!(
-                FN_PACKET_READ,
-                wasm_packet_read,
-                (ctx: u64, out_ptr: *mut u8, out_cap: usize)
-            )
-        })
+        let out_ptr = buf.as_mut_ptr();
+        let out_cap = cap;
+        let rc = abi_call!(
+            FN_PACKET_READ,
+            wasm_packet_read,
+            (ctx: u64, out_ptr: *mut u8, out_cap: usize)
+        );
+        if rc < 0 {
+            return Err(rc);
+        }
+        let needed = rc as usize;
+        if needed <= cap {
+            // SAFETY: Calcite wrote `needed` initialized bytes into `out_ptr[..needed]`.
+            unsafe {
+                buf.set_len(needed);
+            }
+            return Ok(());
+        }
+        buf.reserve(needed);
+        let out_ptr = buf.as_mut_ptr();
+        let out_cap = buf.capacity();
+        let rc2 = abi_call!(
+            FN_TAKE_RESULT,
+            wasm_take_result,
+            (ctx: u64, out_ptr: *mut u8, out_cap: usize)
+        );
+        if rc2 < 0 {
+            return Err(rc2);
+        }
+        let written = (rc2 as usize).min(out_cap);
+        // SAFETY: Calcite wrote `written` initialized bytes into `out_ptr[..written]`.
+        unsafe {
+            buf.set_len(written);
+        }
+        Ok(())
     }
 
     pub fn packet_replace(self, data: &[u8]) -> Result<(), i32> {

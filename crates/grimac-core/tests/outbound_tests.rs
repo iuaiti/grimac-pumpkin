@@ -112,6 +112,108 @@ fn chunk_column_single_indirect_and_direct_sections() {
         col.sections[2].as_ref().map(|s| s.get(0, 0, 0).as_u16()),
         Some(stone)
     );
+
+    // Verify lazy expansion on `set()` for Single, Indirect, and Direct sections.
+    let mut col = col;
+    if let Some(sec0) = col.sections[0].as_mut() {
+        let old = sec0.set(5, 5, 5, pumpkin_data::BlockStateId::new_or_air(dirt));
+        assert_eq!(old.as_u16(), stone);
+        assert_eq!(sec0.get(5, 5, 5).as_u16(), dirt);
+        assert_eq!(sec0.get(4, 5, 5).as_u16(), stone);
+    }
+    if let Some(sec1) = col.sections[1].as_mut() {
+        // No-op set keeps compact storage and returns same ID.
+        let same = sec1.set(0, 0, 0, pumpkin_data::BlockStateId::new_or_air(dirt));
+        assert_eq!(same.as_u16(), dirt);
+        let old = sec1.set(1, 0, 0, pumpkin_data::BlockStateId::new_or_air(stone));
+        assert_eq!(old.as_u16(), 0);
+        assert_eq!(sec1.get(0, 0, 0).as_u16(), dirt);
+        assert_eq!(sec1.get(1, 0, 0).as_u16(), stone);
+    }
+    if let Some(sec2) = col.sections[2].as_mut() {
+        let old = sec2.set(2, 3, 4, pumpkin_data::BlockStateId::new_or_air(dirt));
+        assert_eq!(old.as_u16(), 0);
+        assert_eq!(sec2.get(0, 0, 0).as_u16(), stone);
+        assert_eq!(sec2.get(2, 3, 4).as_u16(), dirt);
+    }
+}
+
+#[test]
+fn chunk_column_skips_empty_sections_and_handles_5bit_indirect_and_burst() {
+    let stone = Block::STONE.default_state.id.as_u16();
+    let dirt = Block::DIRT.default_state.id.as_u16();
+    let water = Block::WATER.default_state.id.as_u16();
+
+    let mut sections = Vec::new();
+    // 14 empty sections (non_air=0) with indirect 4-bit payload -> skipped in O(1)
+    for _ in 0..14 {
+        assert!(sections.write_i16_be(0).is_ok());
+        assert!(sections.write_i16_be(0).is_ok());
+        assert!(sections.write_u8(0).is_ok());
+        assert!(sections.write_var_int(&VarInt(0)).is_ok());
+        assert!(sections.write_u8(0).is_ok());
+        assert!(sections.write_var_int(&VarInt(0)).is_ok());
+    }
+    // 9 single-value stone sections
+    for _ in 0..9 {
+        assert!(sections.write_i16_be(4096).is_ok());
+        assert!(sections.write_i16_be(0).is_ok());
+        assert!(sections.write_u8(0).is_ok());
+        assert!(sections.write_var_int(&VarInt(i32::from(stone))).is_ok());
+        assert!(sections.write_u8(0).is_ok());
+        assert!(sections.write_var_int(&VarInt(0)).is_ok());
+    }
+    // 1 non-power-of-two 5-bit indirect section (12 entries/long => 342 longs)
+    // Put palette [0, stone, dirt, water], place dirt at idx=12 (word 1, slot 0) and water at idx=4095 (word 341, slot 3).
+    assert!(sections.write_i16_be(2).is_ok());
+    assert!(sections.write_i16_be(1).is_ok());
+    assert!(sections.write_u8(5).is_ok());
+    assert!(sections.write_var_int(&VarInt(4)).is_ok());
+    for id in [0, stone, dirt, water] {
+        assert!(sections.write_var_int(&VarInt(i32::from(id))).is_ok());
+    }
+    for w in 0..342_usize {
+        let word: u64 = if w == 1 {
+            2_u64 // slot 0 => idx 12 => dirt
+        } else if w == 341 {
+            3_u64 << (3 * 5) // slot 3 => 341*12 + 3 = 4095 => water
+        } else {
+            0
+        };
+        assert!(sections.write_i64_be(word as i64).is_ok());
+    }
+    assert!(sections.write_u8(0).is_ok());
+    assert!(sections.write_var_int(&VarInt(0)).is_ok());
+
+    let mut raw = Vec::new();
+    assert!(raw.write_i32_be(10).is_ok());
+    assert!(raw.write_i32_be(-4).is_ok());
+    assert!(raw.write_var_int(&VarInt(0)).is_ok());
+    assert!(raw.write_var_int(&VarInt(sections.len() as i32)).is_ok());
+    raw.extend_from_slice(&sections);
+
+    // Decode 100 full 24-section chunks in a row (simulating join burst).
+    for i in 0..100 {
+        let mut slice = raw.as_slice();
+        let col = decode_chunk_column(&mut slice, -64, 320, i);
+        let Some(col) = col else {
+            assert!(col.is_some());
+            return;
+        };
+        assert_eq!(col.sections.len(), 24);
+        assert!(col.sections[0].is_none());
+        assert!(col.sections[13].is_none());
+        assert_eq!(
+            col.sections[14].as_ref().map(|s| s.get(7, 8, 9).as_u16()),
+            Some(stone)
+        );
+        let sec23 = col.sections[23].as_ref();
+        assert!(sec23.is_some_and(grimac_core::world::ChunkSection::has_fluid));
+        // idx 12 => (y=0, z=0, x=12); idx 4095 => (y=15, z=15, x=15)
+        assert_eq!(sec23.map(|s| s.get(12, 0, 0).as_u16()), Some(dirt));
+        assert_eq!(sec23.map(|s| s.get(15, 15, 15).as_u16()), Some(water));
+        assert_eq!(sec23.map(|s| s.get(0, 0, 0).as_u16()), Some(0));
+    }
 }
 
 #[test]

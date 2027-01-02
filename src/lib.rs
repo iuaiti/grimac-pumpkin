@@ -14,6 +14,7 @@ pub mod calcite_abi;
 pub mod commands;
 pub mod nbt;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -68,10 +69,16 @@ pub(crate) struct UacState {
     pub cmd_subs: HashMap<u64, SubKind>,
     pub pending_server_effects: Vec<SideEffect>,
     pub player_protocols: HashMap<Uuid, i32>,
+    pub player_handles: HashMap<u64, (Uuid, i32)>,
     pub spectate_worlds: HashMap<Uuid, CalciteLocation>,
 }
 
 static STATE: LazyLock<Mutex<Option<UacState>>> = LazyLock::new(|| Mutex::new(None));
+
+thread_local! {
+    /// Per-thread reusable packet read buffer avoiding heap alloc/zero-fill per packet.
+    static PACKET_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 pub(crate) fn with_state<R>(f: impl FnOnce(&mut UacState) -> R) -> Option<R> {
     let mut guard = STATE.lock().ok()?;
@@ -511,6 +518,7 @@ fn handle_player_join(ctx: HostCtx, raw_input: &[u8]) {
 
     let Some(effects) = with_state(|s| {
         s.player_protocols.insert(uuid, protocol);
+        s.player_handles.insert(player, (uuid, protocol));
         s.rt.on_join_host_translated(
             uuid,
             name,
@@ -540,6 +548,8 @@ fn handle_player_quit(ctx: HostCtx, raw_input: &[u8]) {
     let _ = with_state(|s| {
         s.rt.on_leave(uuid);
         s.player_protocols.remove(&uuid);
+        s.player_handles.remove(&player);
+        s.player_handles.retain(|_, (u, _)| *u != uuid);
         s.spectate_worlds.remove(&uuid);
     });
 }
@@ -587,32 +597,53 @@ fn handle_tick_start(ctx: HostCtx, raw_input: &[u8]) {
     flush_datastore(ctx);
 }
 
+enum PacketOutcome {
+    Inbound {
+        cancelled: bool,
+        effects: Vec<SideEffect>,
+    },
+    Outbound {
+        extras: Vec<(i32, Vec<u8>)>,
+    },
+    None,
+}
+
 /// Handle `CALL_KIND_PACKET` (runs in `SCOPE_NET` with wire protocol `779` / `26.4.1`).
 fn handle_packet(ctx: HostCtx, sub_handle: u64, input_len: usize) {
-    let Some(sub) = with_state(|s| s.packet_subs.get(&sub_handle).copied()).flatten() else {
-        return;
-    };
     let Ok(player) = ctx.connection_player(CURRENT_CONNECTION) else {
         return;
     };
-    let Ok(uuid) = ctx.player_uuid(player) else {
+
+    // Fast lookup of (sub, cached (uuid, protocol)) under a single lock.
+    let lookup = with_state(|s| {
+        let sub = s.packet_subs.get(&sub_handle).copied()?;
+        let cached = s.player_handles.get(&player).copied();
+        Some((sub, cached))
+    })
+    .flatten();
+    let Some((sub, cached)) = lookup else {
         return;
     };
 
-    // Resolve client's real protocol (cached after first lookup for zero per-packet NBT overhead).
-    let cached_proto = with_state(|s| s.player_protocols.get(&uuid).copied()).flatten();
-    let protocol = match cached_proto {
-        Some(p) => p,
-        None => match ctx.connection_info(CURRENT_CONNECTION) {
-            Ok(info) => {
-                let p = info.protocol;
-                let _ = with_state(|s| {
-                    s.player_protocols.insert(uuid, p);
-                });
-                p
-            }
-            Err(_) => MAX_SUPPORTED_PROTOCOL,
-        },
+    let (uuid, protocol) = if let Some(pair) = cached {
+        pair
+    } else {
+        let Ok(uuid) = ctx.player_uuid(player) else {
+            return;
+        };
+        let cached_proto = with_state(|s| s.player_protocols.get(&uuid).copied()).flatten();
+        let protocol = match cached_proto {
+            Some(p) => p,
+            None => match ctx.connection_info(CURRENT_CONNECTION) {
+                Ok(info) => info.protocol,
+                Err(_) => MAX_SUPPORTED_PROTOCOL,
+            },
+        };
+        let _ = with_state(|s| {
+            s.player_protocols.insert(uuid, protocol);
+            s.player_handles.insert(player, (uuid, protocol));
+        });
+        (uuid, protocol)
     };
 
     let core_ver = match validate_client_protocol(protocol) {
@@ -626,49 +657,21 @@ fn handle_packet(ctx: HostCtx, sub_handle: u64, input_len: usize) {
         }
     };
 
-    let Ok(payload) = ctx.packet_read(input_len) else {
-        return;
-    };
-
-    let name_for_fallback = || {
-        ctx.player_name(player)
-            .unwrap_or_else(|_| uuid.to_string())
-    };
-
-    match sub.direction {
-        PacketDirection::Inbound => {
-            let Some(res) = with_state(|s| {
-                if !s.rt.players.contains_key(&uuid) {
-                    s.rt.ensure_player_host_translated(
-                        uuid,
-                        name_for_fallback(),
-                        0,
-                        GameMode::Survival,
-                        Vec3d::ZERO,
-                        false,
-                        core_ver,
-                    );
-                }
-                packets::handle_inbound_for_version(
-                    &mut s.rt,
-                    uuid,
-                    sub.packet_id,
-                    &payload,
-                    core_ver,
-                )
-            }) else {
-                return;
-            };
-
-            if res.cancelled && !sub.observe_only {
-                let _ = ctx.packet_cancel();
-            }
-            if !res.effects.is_empty() {
-                apply_effects_in_net(ctx, uuid, res.effects);
-            }
+    let outcome = PACKET_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            return PacketOutcome::None;
+        };
+        if ctx.packet_read_into(&mut scratch, input_len).is_err() {
+            return PacketOutcome::None;
         }
-        PacketDirection::Outbound => {
-            let Some(extras) = with_state(|s| {
+        let payload = scratch.as_slice();
+        let name_for_fallback = || {
+            ctx.player_name(player)
+                .unwrap_or_else(|_| uuid.to_string())
+        };
+
+        let res = match sub.direction {
+            PacketDirection::Inbound => with_state(|s| {
                 if !s.rt.players.contains_key(&uuid) {
                     s.rt.ensure_player_host_translated(
                         uuid,
@@ -680,18 +683,61 @@ fn handle_packet(ctx: HostCtx, sub_handle: u64, input_len: usize) {
                         core_ver,
                     );
                 }
-                packets::handle_outbound_for_version(
+                let r = packets::handle_inbound_for_version(
                     &mut s.rt,
                     uuid,
                     sub.packet_id,
-                    &payload,
+                    payload,
+                    core_ver,
+                );
+                PacketOutcome::Inbound {
+                    cancelled: r.cancelled,
+                    effects: r.effects,
+                }
+            })
+            .unwrap_or(PacketOutcome::None),
+            PacketDirection::Outbound => with_state(|s| {
+                if !s.rt.players.contains_key(&uuid) {
+                    s.rt.ensure_player_host_translated(
+                        uuid,
+                        name_for_fallback(),
+                        0,
+                        GameMode::Survival,
+                        Vec3d::ZERO,
+                        false,
+                        core_ver,
+                    );
+                }
+                let extras = packets::handle_outbound_for_version(
+                    &mut s.rt,
+                    uuid,
+                    sub.packet_id,
+                    payload,
                     core_ver,
                     true,
-                )
-            }) else {
-                return;
-            };
+                );
+                PacketOutcome::Outbound { extras }
+            })
+            .unwrap_or(PacketOutcome::None),
+        };
 
+        if scratch.capacity() > 262_144 {
+            scratch.clear();
+            scratch.shrink_to(262_144);
+        }
+        res
+    });
+
+    match outcome {
+        PacketOutcome::Inbound { cancelled, effects } => {
+            if cancelled && !sub.observe_only {
+                let _ = ctx.packet_cancel();
+            }
+            if !effects.is_empty() {
+                apply_effects_in_net(ctx, uuid, effects);
+            }
+        }
+        PacketOutcome::Outbound { extras } => {
             for (extra_pid, extra_payload) in extras {
                 let _ = ctx.packet_send(
                     CURRENT_CONNECTION,
@@ -701,6 +747,7 @@ fn handle_packet(ctx: HostCtx, sub_handle: u64, input_len: usize) {
                 );
             }
         }
+        PacketOutcome::None => {}
     }
 }
 
@@ -826,6 +873,7 @@ fn on_load_impl(ctx: HostCtx) -> i32 {
             cmd_subs,
             pending_server_effects: Vec::new(),
             player_protocols: HashMap::new(),
+            player_handles: HashMap::new(),
             spectate_worlds: HashMap::new(),
         });
     } else {

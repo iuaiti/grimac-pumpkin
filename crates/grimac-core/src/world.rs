@@ -22,11 +22,60 @@ pub const fn chunk_pos_key(cx: i32, cz: i32) -> u64 {
     ((cx as u32 as u64) << 32) | (cz as u32 as u64)
 }
 
+/// Compact storage backing a 16x16x16 chunk section.
+///
+/// Incoming `LEVEL_CHUNK_WITH_LIGHT` sections stay in their wire-packed paletted form
+/// (`Single` / `Indirect` / `Direct`) with O(1) reads and zero 4096-block unpacking loops,
+/// and only expand lazily to `Dense` if a block inside that section is mutated via `set()`.
+#[derive(Debug, Clone)]
+enum SectionStorage {
+    /// All 4096 entries share one block state ID (`bits == 0`).
+    Single(u16),
+    /// Wire-packed indirect paletted container (`bits` in `1..=8`): raw big-endian `u64` words.
+    Indirect {
+        bits: u8,
+        palette: Box<[u16]>,
+        data: Box<[u8]>,
+    },
+    /// Wire-packed direct container (`bits` in `9..=32`): raw big-endian `u64` words.
+    Direct {
+        bits: u8,
+        wire_version: Option<JavaMinecraftVersion>,
+        data: Box<[u8]>,
+    },
+    /// Expanded mutable 4096-block array (materialized lazily on first mutation).
+    Dense(Box<[u16; 4096]>),
+}
+
+/// Read one packed entry `idx` (`0..4096`) out of raw big-endian `u64` words.
+#[inline]
+fn read_packed_entry(data: &[u8], bits: u8, idx: usize) -> Option<u64> {
+    let (word_idx, bit_off, mask) = match bits {
+        4 => (idx >> 4, (idx & 15) << 2, 0xF_u64),
+        8 => (idx >> 3, (idx & 7) << 3, 0xFF_u64),
+        16 => (idx >> 2, (idx & 3) << 4, 0xFFFF_u64),
+        b => {
+            let bpe = usize::from(b);
+            if bpe == 0 || bpe > 32 {
+                return None;
+            }
+            let entries_per_long = 64 / bpe;
+            let wi = idx / entries_per_long;
+            let slot = idx - wi * entries_per_long;
+            (wi, slot * bpe, (1_u64 << bpe) - 1)
+        }
+    };
+    let byte_off = word_idx.checked_mul(8)?;
+    let arr: [u8; 8] = data.get(byte_off..byte_off + 8)?.try_into().ok()?;
+    let word = u64::from_be_bytes(arr);
+    Some((word >> bit_off) & mask)
+}
+
 /// 16x16x16 chunk section storing `BlockStateId`s.
 #[derive(Debug, Clone)]
 pub struct ChunkSection {
     /// Flattened `(y << 8) | (z << 4) | x` indexing.
-    blocks: Box<[u16; 4096]>,
+    storage: SectionStorage,
     non_air_count: u16,
     fluid_count: u16,
 }
@@ -34,7 +83,7 @@ pub struct ChunkSection {
 impl Default for ChunkSection {
     fn default() -> Self {
         Self {
-            blocks: Box::new([0_u16; 4096]),
+            storage: SectionStorage::Single(0),
             non_air_count: 0,
             fluid_count: 0,
         }
@@ -44,9 +93,84 @@ impl Default for ChunkSection {
 impl ChunkSection {
     #[must_use]
     pub fn from_raw_blocks(blocks: Box<[u16; 4096]>) -> Self {
+        let (non_air_count, fluid_count) = Self::count_dense(&blocks);
+        Self {
+            storage: SectionStorage::Dense(blocks),
+            non_air_count,
+            fluid_count,
+        }
+    }
+
+    /// Construct a zero-allocation single-value section (`bits == 0`).
+    #[must_use]
+    pub fn from_single(state_id: u16, non_air_count: u16, liquid_count: Option<u16>) -> Self {
+        let fluid_count = liquid_count.unwrap_or_else(|| {
+            if state_id != 0 && BlockStateId::new_or_air(state_id).to_state().is_liquid() {
+                4096
+            } else {
+                0
+            }
+        });
+        Self {
+            storage: SectionStorage::Single(state_id),
+            non_air_count,
+            fluid_count,
+        }
+    }
+
+    /// Construct a compact wire-packed indirect paletted section (`bits` in `1..=8`)
+    /// without unpacking 4096 blocks.
+    #[must_use]
+    pub fn from_indirect(
+        bits: u8,
+        palette: Box<[u16]>,
+        data: Box<[u8]>,
+        non_air_count: u16,
+        liquid_count: Option<u16>,
+    ) -> Self {
+        let fluid_count = liquid_count.unwrap_or_else(|| {
+            u16::from(
+                palette
+                    .iter()
+                    .any(|&id| id != 0 && BlockStateId::new_or_air(id).to_state().is_liquid()),
+            )
+        });
+        Self {
+            storage: SectionStorage::Indirect {
+                bits,
+                palette,
+                data,
+            },
+            non_air_count,
+            fluid_count,
+        }
+    }
+
+    /// Construct a compact wire-packed direct section (`bits` in `9..=32`)
+    /// without unpacking 4096 blocks.
+    #[must_use]
+    pub fn from_direct(
+        bits: u8,
+        wire_version: Option<JavaMinecraftVersion>,
+        data: Box<[u8]>,
+        non_air_count: u16,
+        liquid_count: Option<u16>,
+    ) -> Self {
+        Self {
+            storage: SectionStorage::Direct {
+                bits,
+                wire_version,
+                data,
+            },
+            non_air_count,
+            fluid_count: liquid_count.unwrap_or(1),
+        }
+    }
+
+    fn count_dense(blocks: &[u16; 4096]) -> (u16, u16) {
         let mut non_air_count = 0_u16;
         let mut fluid_count = 0_u16;
-        for &raw in blocks.iter() {
+        for &raw in blocks {
             if raw == 0 {
                 continue;
             }
@@ -58,11 +182,7 @@ impl ChunkSection {
                 fluid_count = fluid_count.saturating_add(1);
             }
         }
-        Self {
-            blocks,
-            non_air_count,
-            fluid_count,
-        }
+        (non_air_count, fluid_count)
     }
 
     #[inline]
@@ -73,16 +193,142 @@ impl ChunkSection {
 
     #[inline]
     #[must_use]
+    fn get_index(&self, idx: usize) -> BlockStateId {
+        match &self.storage {
+            SectionStorage::Single(id) => BlockStateId::new_or_air(*id),
+            SectionStorage::Indirect {
+                bits,
+                palette,
+                data,
+            } => {
+                let Some(raw) = read_packed_entry(data, *bits, idx) else {
+                    return BlockStateId::AIR;
+                };
+                BlockStateId::new_or_air(palette.get(raw as usize).copied().unwrap_or(0))
+            }
+            SectionStorage::Direct {
+                bits,
+                wire_version,
+                data,
+            } => {
+                let Some(raw) = read_packed_entry(data, *bits, idx) else {
+                    return BlockStateId::AIR;
+                };
+                let state_id = match *wire_version {
+                    Some(ver) => crate::protocol_compat::remap_block_state_to_host(ver, raw as u16),
+                    None => raw as u16,
+                };
+                BlockStateId::new_or_air(state_id)
+            }
+            SectionStorage::Dense(blocks) => BlockStateId::new_or_air(blocks[idx]),
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub fn get(&self, lx: i32, ly: i32, lz: i32) -> BlockStateId {
-        BlockStateId::new_or_air(self.blocks[Self::index(lx, ly, lz)])
+        self.get_index(Self::index(lx, ly, lz))
+    }
+
+    fn expand_to_dense(&mut self) {
+        if matches!(self.storage, SectionStorage::Dense(_)) {
+            return;
+        }
+        let mut blocks = Box::new([0_u16; 4096]);
+        match &self.storage {
+            SectionStorage::Single(id) => {
+                if *id != 0 {
+                    blocks.fill(*id);
+                    let st = BlockStateId::new_or_air(*id).to_state();
+                    self.non_air_count = if st.is_air() { 0 } else { 4096 };
+                    self.fluid_count = if st.is_liquid() { 4096 } else { 0 };
+                } else {
+                    self.non_air_count = 0;
+                    self.fluid_count = 0;
+                }
+            }
+            SectionStorage::Indirect {
+                bits,
+                palette,
+                data,
+            } => {
+                let bpe = usize::from(*bits);
+                let entries_per_long = if bpe > 0 { 64 / bpe } else { 0 };
+                if entries_per_long > 0 {
+                    let mask = (1_u64 << bpe) - 1;
+                    let mut idx = 0_usize;
+                    for chunk in data.chunks_exact(8) {
+                        let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+                            break;
+                        };
+                        let word = u64::from_be_bytes(arr);
+                        for slot in 0..entries_per_long {
+                            if idx >= 4096 {
+                                break;
+                            }
+                            let raw = ((word >> (slot * bpe)) & mask) as usize;
+                            blocks[idx] = palette.get(raw).copied().unwrap_or(0);
+                            idx += 1;
+                        }
+                    }
+                }
+                let (na, fl) = Self::count_dense(&blocks);
+                self.non_air_count = na;
+                self.fluid_count = fl;
+            }
+            SectionStorage::Direct {
+                bits,
+                wire_version,
+                data,
+            } => {
+                let bpe = usize::from(*bits);
+                let entries_per_long = if bpe > 0 { 64 / bpe } else { 0 };
+                if entries_per_long > 0 {
+                    let mask = if bpe >= 64 {
+                        u64::MAX
+                    } else {
+                        (1_u64 << bpe) - 1
+                    };
+                    let mut idx = 0_usize;
+                    for chunk in data.chunks_exact(8) {
+                        let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+                            break;
+                        };
+                        let word = u64::from_be_bytes(arr);
+                        for slot in 0..entries_per_long {
+                            if idx >= 4096 {
+                                break;
+                            }
+                            let raw = ((word >> (slot * bpe)) & mask) as u16;
+                            blocks[idx] = match *wire_version {
+                                Some(ver) => {
+                                    crate::protocol_compat::remap_block_state_to_host(ver, raw)
+                                }
+                                None => raw,
+                            };
+                            idx += 1;
+                        }
+                    }
+                }
+                let (na, fl) = Self::count_dense(&blocks);
+                self.non_air_count = na;
+                self.fluid_count = fl;
+            }
+            SectionStorage::Dense(_) => return,
+        }
+        self.storage = SectionStorage::Dense(blocks);
     }
 
     pub fn set(&mut self, lx: i32, ly: i32, lz: i32, id: BlockStateId) -> BlockStateId {
         let idx = Self::index(lx, ly, lz);
-        let old = BlockStateId::new_or_air(self.blocks[idx]);
+        let old = self.get_index(idx);
         if old == id {
             return old;
         }
+        self.expand_to_dense();
+        let SectionStorage::Dense(ref mut blocks) = self.storage else {
+            return old;
+        };
         let old_state = old.to_state();
         let new_state = id.to_state();
         if !old_state.is_air() {
@@ -97,7 +343,7 @@ impl ChunkSection {
         if new_state.is_liquid() {
             self.fluid_count = self.fluid_count.saturating_add(1);
         }
-        self.blocks[idx] = id.as_u16();
+        blocks[idx] = id.as_u16();
         old
     }
 

@@ -318,16 +318,57 @@ fn skip_unnamed_nbt(buf: &mut &[u8]) -> Option<()> {
     skip_nbt_payload(buf, tag_id, 0)
 }
 
-/// Decode a block `PalettedContainer` (4096 entries) for `1.21.4`..=`26.4.1`,
-/// remapping pre-26.4 block state IDs back up to `26.4.1` host IDs.
-fn decode_block_section_palette_versioned(
+/// Zero-allocation skip for a block `PalettedContainer` (4096 entries) when `non_air_count <= 0`.
+fn skip_block_section_palette_versioned(buf: &mut &[u8], is_1_21_4: bool) -> Option<()> {
+    let bits = buf.get_u8().ok()?;
+    if bits == 0 {
+        let _ = buf.get_var_int().ok()?;
+        if is_1_21_4 {
+            let _long_len = buf.get_var_int().ok()?;
+        }
+        return Some(());
+    }
+    let bpe = usize::from(bits);
+    if bpe == 0 || bpe > 32 {
+        return None;
+    }
+    if bits <= 8 {
+        let len = buf.get_var_int().ok()?.0;
+        if !(0..=4096).contains(&len) {
+            return None;
+        }
+        for _ in 0..len {
+            let _ = buf.get_var_int().ok()?;
+        }
+    }
+    let entries_per_long = 64 / bpe;
+    if entries_per_long == 0 {
+        return None;
+    }
+    let long_count = if is_1_21_4 {
+        let declared = buf.get_var_int().ok()?.0;
+        if !(0..=4096).contains(&declared) {
+            return None;
+        }
+        declared as usize
+    } else {
+        4096_usize.div_ceil(entries_per_long)
+    };
+    let byte_len = long_count.checked_mul(8)?;
+    skip_bytes(buf, byte_len)
+}
+
+/// Decode a block `PalettedContainer` (4096 entries) for `1.21.4`..=`26.4.1` into a
+/// compact lazy [`ChunkSection`] without unpacking 4096 blocks on the network thread.
+fn decode_block_section_compact_versioned(
     buf: &mut &[u8],
     wire_version: JavaMinecraftVersion,
-) -> Option<Box<[u16; 4096]>> {
+    non_air_count: u16,
+    liquid_count: Option<u16>,
+) -> Option<ChunkSection> {
     let is_1_21_4 = wire_version <= JavaMinecraftVersion::V_1_21_4;
     let needs_remap = !crate::protocol_compat::is_native_host_version(wire_version);
     let bits = buf.get_u8().ok()?;
-    let mut blocks = Box::new([0_u16; 4096]);
     if bits == 0 {
         let raw_single = buf.get_var_int().ok()?.0 as u16;
         if is_1_21_4 {
@@ -338,10 +379,7 @@ fn decode_block_section_palette_versioned(
         } else {
             raw_single
         };
-        if single != 0 {
-            blocks.fill(single);
-        }
-        return Some(blocks);
+        return Some(ChunkSection::from_single(single, non_air_count, liquid_count));
     }
 
     let bpe = usize::from(bits);
@@ -363,7 +401,7 @@ fn decode_block_section_palette_versioned(
             };
             p.push(mapped);
         }
-        Some(p)
+        Some(p.into_boxed_slice())
     } else {
         None
     };
@@ -375,39 +413,37 @@ fn decode_block_section_palette_versioned(
     let expected_longs = 4096_usize.div_ceil(entries_per_long);
     let long_count = if is_1_21_4 {
         let declared = buf.get_var_int().ok()?.0;
-        if declared < 0 || declared > 4096 {
+        if !(0..=4096).contains(&declared) {
             return None;
         }
         declared as usize
     } else {
         expected_longs
     };
-    let mask = if bpe >= 64 {
-        u64::MAX
-    } else {
-        (1_u64 << bpe) - 1
-    };
-
-    let mut idx = 0_usize;
-    for _ in 0..long_count {
-        let word = buf.get_i64_be().ok()? as u64;
-        for slot in 0..entries_per_long {
-            if idx >= 4096 {
-                break;
-            }
-            let raw = (word >> (slot * bpe)) & mask;
-            let state_id = if let Some(ref pal) = palette {
-                pal.get(raw as usize).copied().unwrap_or(0)
-            } else if needs_remap {
-                crate::protocol_compat::remap_block_state_to_host(wire_version, raw as u16)
-            } else {
-                raw as u16
-            };
-            blocks[idx] = state_id;
-            idx += 1;
-        }
+    let byte_len = long_count.checked_mul(8)?;
+    if buf.len() < byte_len {
+        return None;
     }
-    Some(blocks)
+    let data: Box<[u8]> = buf[..byte_len].into();
+    *buf = &buf[byte_len..];
+
+    if let Some(pal) = palette {
+        Some(ChunkSection::from_indirect(
+            bits,
+            pal,
+            data,
+            non_air_count,
+            liquid_count,
+        ))
+    } else {
+        Some(ChunkSection::from_direct(
+            bits,
+            needs_remap.then_some(wire_version),
+            data,
+            non_air_count,
+            liquid_count,
+        ))
+    }
 }
 
 /// Skip a biome `PalettedContainer`:
@@ -507,15 +543,24 @@ pub fn decode_chunk_column_versioned(
             continue;
         }
         let non_air_count = section_buf.get_i16_be().ok()?;
-        if has_liquid_count {
-            let _liquid_count = section_buf.get_i16_be().ok()?;
-        }
-        let blocks = decode_block_section_palette_versioned(&mut section_buf, wire_version)?;
-        skip_biome_palette_versioned(&mut section_buf, biome_is_4096, is_1_21_4)?;
+        let liquid_count = if has_liquid_count {
+            Some(section_buf.get_i16_be().ok()?.max(0) as u16)
+        } else {
+            None
+        };
         if non_air_count <= 0 {
+            skip_block_section_palette_versioned(&mut section_buf, is_1_21_4)?;
+            skip_biome_palette_versioned(&mut section_buf, biome_is_4096, is_1_21_4)?;
             sections.push(None);
         } else {
-            sections.push(Some(ChunkSection::from_raw_blocks(blocks)));
+            let section = decode_block_section_compact_versioned(
+                &mut section_buf,
+                wire_version,
+                non_air_count as u16,
+                liquid_count,
+            )?;
+            skip_biome_palette_versioned(&mut section_buf, biome_is_4096, is_1_21_4)?;
+            sections.push(Some(section));
         }
     }
 
