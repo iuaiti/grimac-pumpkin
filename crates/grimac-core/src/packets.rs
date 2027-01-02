@@ -78,8 +78,92 @@ fn is_slowing_usable_item(tracked: &TrackedItem, food: i32) -> bool {
     tracked.is_consumable
 }
 
+/// All `26.4.1` (protocol `779`) serverbound play packet IDs that UAC inspects.
+pub const WATCHED_INBOUND_PLAY_PACKETS: &[i32] = &[
+    serverbound::play::PONG.0,
+    serverbound::play::KEEP_ALIVE.0,
+    serverbound::play::ACCEPT_TELEPORTATION.0,
+    serverbound::play::MOVE_PLAYER_POS.0,
+    serverbound::play::MOVE_PLAYER_POS_ROT.0,
+    serverbound::play::MOVE_PLAYER_ROT.0,
+    serverbound::play::MOVE_PLAYER_STATUS_ONLY.0,
+    serverbound::play::CLIENT_TICK_END.0,
+    serverbound::play::MOVE_VEHICLE.0,
+    serverbound::play::PLAYER_INPUT.0,
+    serverbound::play::PLAYER_COMMAND.0,
+    serverbound::play::PLAYER_ABILITIES.0,
+    serverbound::play::ATTACK.0,
+    serverbound::play::INTERACT.0,
+    serverbound::play::SWING.0,
+    serverbound::play::SET_CARRIED_ITEM.0,
+    serverbound::play::PLAYER_ACTION.0,
+    serverbound::play::USE_ITEM_ON.0,
+    serverbound::play::USE_ITEM.0,
+    serverbound::play::PADDLE_BOAT.0,
+    serverbound::play::CONTAINER_CLICK.0,
+    serverbound::play::CONTAINER_CLOSE.0,
+    serverbound::play::SET_CREATIVE_MODE_SLOT.0,
+    serverbound::play::BUNDLE_ITEM_SELECTED.0,
+    serverbound::play::COMMAND_SUGGESTION.0,
+    serverbound::play::CHAT.0,
+    serverbound::play::CHAT_COMMAND.0,
+    serverbound::play::CHAT_COMMAND_SIGNED.0,
+    serverbound::play::CLIENT_COMMAND.0,
+    serverbound::play::CLIENT_INFORMATION.0,
+    serverbound::play::RENAME_ITEM.0,
+    serverbound::play::EDIT_BOOK.0,
+    serverbound::play::TELEPORT_TO_ENTITY.0,
+    serverbound::play::SPECTATOR_ACTION.0,
+    serverbound::play::CUSTOM_PAYLOAD.0,
+];
+
+/// All `26.4.1` (protocol `779`) clientbound play packet IDs that UAC inspects.
+pub const WATCHED_OUTBOUND_PLAY_PACKETS: &[i32] = &[
+    clientbound::play::PING.0,
+    clientbound::play::KEEP_ALIVE.0,
+    clientbound::play::PLAYER_POSITION.0,
+    clientbound::play::MOVE_VEHICLE.0,
+    clientbound::play::SET_ENTITY_MOTION.0,
+    clientbound::play::BLOCK_UPDATE.0,
+    clientbound::play::BLOCK_EVENT.0,
+    clientbound::play::FORGET_LEVEL_CHUNK.0,
+    clientbound::play::PLAYER_ABILITIES.0,
+    clientbound::play::SET_HEALTH.0,
+    clientbound::play::SET_BORDER_SIZE.0,
+    clientbound::play::SET_BORDER_CENTER.0,
+    clientbound::play::SET_BORDER_LERP_SIZE.0,
+    clientbound::play::GAME_EVENT.0,
+    clientbound::play::OPEN_SCREEN.0,
+    clientbound::play::BLOCK_CHANGED_ACK.0,
+    clientbound::play::LEVEL_CHUNK_WITH_LIGHT.0,
+    clientbound::play::SECTION_BLOCKS_UPDATE.0,
+    clientbound::play::ADD_ENTITY.0,
+    clientbound::play::MOVE_ENTITY_POS.0,
+    clientbound::play::MOVE_ENTITY_POS_ROT.0,
+    clientbound::play::MOVE_ENTITY_ROT.0,
+    clientbound::play::TELEPORT_ENTITY.0,
+    clientbound::play::ENTITY_POSITION_SYNC.0,
+    clientbound::play::REMOVE_ENTITIES.0,
+    clientbound::play::SET_PASSENGERS.0,
+    clientbound::play::UPDATE_ATTRIBUTES.0,
+    clientbound::play::UPDATE_MOB_EFFECT.0,
+    clientbound::play::REMOVE_MOB_EFFECT.0,
+    clientbound::play::ADD_ENTITY_MOTION.0,
+    clientbound::play::EXPLODE.0,
+    clientbound::play::SET_ENTITY_DATA.0,
+    clientbound::play::INITIALIZE_BORDER.0,
+    clientbound::play::LOGIN.0,
+    clientbound::play::RESPAWN.0,
+    clientbound::play::SET_CAMERA.0,
+    clientbound::play::SET_PLAYER_INVENTORY.0,
+    clientbound::play::CONTAINER_SET_SLOT.0,
+    clientbound::play::CONTAINER_SET_CONTENT.0,
+    clientbound::play::CONTAINER_CLOSE.0,
+    clientbound::play::SET_HELD_SLOT.0,
+];
+
 /// Fast-path check for inbound packet IDs that GrimAC actually inspects.
-/// Allows the WASM shell to bypass mutex locking on unwatched packets.
+/// Allows the plugin shell to bypass mutex locking on unwatched packets.
 #[must_use]
 pub const fn is_watched_inbound_packet(packet_id: i32) -> bool {
     packet_id == serverbound::play::PONG.0
@@ -253,7 +337,8 @@ pub fn handle_inbound_for_version(
         }
         match gp.via_order {
             crate::protocol_compat::ViaOrder::Native
-            | crate::protocol_compat::ViaOrder::ViaBeforeGrim => (raw_packet_id, VERSION),
+            | crate::protocol_compat::ViaOrder::ViaBeforeGrim
+            | crate::protocol_compat::ViaOrder::HostTranslated => (raw_packet_id, VERSION),
             crate::protocol_compat::ViaOrder::GrimBeforeVia => {
                 let Some(mapped) =
                     crate::protocol_compat::remap_sb_to_host(client_version, raw_packet_id)
@@ -2128,6 +2213,7 @@ pub fn handle_outbound_for_version(
         }
         crate::protocol_compat::ViaOrder::Native
         | crate::protocol_compat::ViaOrder::GrimBeforeVia
+        | crate::protocol_compat::ViaOrder::HostTranslated
         | crate::protocol_compat::ViaOrder::Unknown => (raw_packet_id, VERSION),
     };
 

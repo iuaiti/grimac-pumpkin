@@ -47,7 +47,13 @@ pub const ALL_SUPPORTED_VERSIONS: [JavaMinecraftVersion; 11] = [
     JavaMinecraftVersion::V_26_4_1,
 ];
 
-/// Observed ordering between `grimac-pumpkin` and a multiversion plugin (`pumpkinvia.wasm`).
+/// Minimum Minecraft Java protocol version supported by UAC (`1.21.4`).
+pub const MIN_SUPPORTED_PROTOCOL: i32 = 769;
+
+/// Maximum Minecraft Java protocol version supported by UAC (`26.4.1`).
+pub const MAX_SUPPORTED_PROTOCOL: i32 = 779;
+
+/// Observed ordering between UAC and a multiversion translator (`pumpkinvia` or `Refract`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViaOrder {
     /// Not yet determined for a pre-26.4 client.
@@ -59,6 +65,72 @@ pub enum ViaOrder {
     GrimBeforeVia,
     /// `pumpkinvia` runs before `grimac-pumpkin` on both inbound and outbound events.
     ViaBeforeGrim,
+    /// Host/translator (e.g. Calcite + Refract) translates wire packets to/from protocol `779`
+    /// (`26.4.1`) on BOTH inbound and outbound before/after UAC hooks, while simulation physics
+    /// still run at the client's real protocol version (`1.21.4`..=`26.3`).
+    HostTranslated,
+}
+
+/// Map a Minecraft Java wire protocol number (`769..=779`) to its supported `JavaMinecraftVersion`.
+///
+/// Returns `None` for any unsupported legacy client (`< 769`, such as `1.8`..=`1.21.3` allowed
+/// through by Refract) or unknown future protocol (`> 779`).
+#[must_use]
+pub const fn protocol_version_to_java_version(protocol: i32) -> Option<JavaMinecraftVersion> {
+    match protocol {
+        769 => Some(JavaMinecraftVersion::V_1_21_4),
+        770 => Some(JavaMinecraftVersion::V_1_21_5),
+        771 => Some(JavaMinecraftVersion::V_1_21_6),
+        772 => Some(JavaMinecraftVersion::V_1_21_7),
+        773 => Some(JavaMinecraftVersion::V_1_21_9),
+        774 => Some(JavaMinecraftVersion::V_1_21_11),
+        775 => Some(JavaMinecraftVersion::V_26_1),
+        776 => Some(JavaMinecraftVersion::V_26_2),
+        777 => Some(JavaMinecraftVersion::V_26_3),
+        778 => Some(JavaMinecraftVersion::V_26_4),
+        779 => Some(JavaMinecraftVersion::V_26_4_1),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `protocol` is within UAC's supported range (`1.21.4`..=`26.4.1`, `769..=779`).
+#[must_use]
+pub const fn is_supported_protocol(protocol: i32) -> bool {
+    protocol >= MIN_SUPPORTED_PROTOCOL && protocol <= MAX_SUPPORTED_PROTOCOL
+}
+
+/// Human-readable Minecraft release label for a wire protocol number (used in kick & debug messages).
+#[must_use]
+pub const fn describe_protocol(protocol: i32) -> &'static str {
+    match protocol {
+        47 => "1.8.x",
+        107..=110 => "1.9.x",
+        210 => "1.10.x",
+        315..=316 => "1.11.x",
+        335..=340 => "1.12.x",
+        393..=404 => "1.13.x",
+        477..=498 => "1.14.x",
+        573..=578 => "1.15.x",
+        735..=754 => "1.16.x",
+        755..=756 => "1.17.x",
+        757..=758 => "1.18.x",
+        759..=762 => "1.19.x",
+        763..=766 => "1.20.x",
+        767 => "1.21/1.21.1",
+        768 => "1.21.2/1.21.3",
+        769 => "1.21.4",
+        770 => "1.21.5",
+        771 => "1.21.6",
+        772 => "1.21.7/1.21.8",
+        773 => "1.21.9/1.21.10",
+        774 => "1.21.11",
+        775 => "26.1",
+        776 => "26.2",
+        777 => "26.3",
+        778 => "26.4",
+        779 => "26.4.1",
+        _ => "unknown",
+    }
 }
 
 /// Map a translated PumpkinVia version (`1.21.4`..=`26.3`) to its table row (`0..=8`).

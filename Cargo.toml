@@ -3,24 +3,23 @@ resolver = "3"
 members = [".", "crates/grimac-core"]
 
 [package]
-name = "grimac-pumpkin"
+name = "uac-calcite"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
-authors = ["GrimAC-Pumpkin Port"]
-description = "WASM (WIT v0.2.1) port of GrimAC simulation anticheat engine for PumpkinMC (Java 26.4.1)"
+authors = ["UAC Contributors (GrimAC Fork)"]
+description = "Pure-Rust GrimAC simulation anticheat rewrite for Calcite (calcite_v1 ABI, aligned with Refract 1.21.4..=26.4.1)"
 license = "GPL-3.0-only"
 
 [lib]
-name = "grimac_pumpkin"
-crate-type = ["cdylib"]
+name = "uac"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 grimac-core = { path = "crates/grimac-core" }
-pumpkin-plugin-api = { path = "../Pumpkin/crates/pumpkin-plugin-api" }
+pumpkin-data = { path = "../Pumpkin/crates/pumpkin-data", features = ["default"] }
 pumpkin-util = { path = "../Pumpkin/crates/pumpkin-util", default-features = false }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
-tracing = "0.1.44"
 uuid = { version = "1.29", features = ["std"] }
 
 [profile.release]

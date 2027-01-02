@@ -125,6 +125,19 @@ impl GrimRuntime {
             .parent()
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
         let datastore = ViolationStore::open(data_dir.join("violations.jsonl"));
+        Self::with_store(config_path, flags_path, cfg, flag_config, datastore)
+    }
+
+    /// Construct a runtime with an explicit [`ViolationStore`] (e.g. host-managed `data_folder`
+    /// storage on Calcite, avoiding `std::fs` on `wasm32-unknown-unknown`).
+    #[must_use]
+    pub fn with_store(
+        config_path: PathBuf,
+        flags_path: PathBuf,
+        cfg: GrimConfig,
+        flag_config: FlagConfig,
+        datastore: ViolationStore,
+    ) -> Self {
         let discord = DiscordWebhook::new(cfg.discord.clone());
         let alerts = AlertManager::new(cfg.alerts.print_to_console, cfg.verbose.print_to_console);
         Self {
@@ -140,6 +153,53 @@ impl GrimRuntime {
             spectate: SpectateManager::default(),
             server_stall: ServerStall::default(),
         }
+    }
+
+    /// Ensure a player is tracked under `ViaOrder::HostTranslated` (Calcite + Refract, where wire
+    /// packets are always protocol `779` / `26.4.1` while physics run at `client_version`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_player_host_translated(
+        &mut self,
+        uuid: Uuid,
+        name: String,
+        entity_id: i32,
+        gamemode: GameMode,
+        pos: crate::math::Vec3d,
+        is_op: bool,
+        client_version: pumpkin_util::version::JavaMinecraftVersion,
+    ) {
+        self.ensure_player(uuid, name, entity_id, gamemode, pos, is_op, client_version);
+        if let Some(gp) = self.players.get_mut(&uuid) {
+            gp.via_order = if crate::protocol_compat::is_native_host_version(client_version) {
+                crate::protocol_compat::ViaOrder::Native
+            } else {
+                crate::protocol_compat::ViaOrder::HostTranslated
+            };
+        }
+    }
+
+    /// Handle player join under `ViaOrder::HostTranslated` (Calcite + Refract).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_join_host_translated(
+        &mut self,
+        uuid: Uuid,
+        name: String,
+        entity_id: i32,
+        gamemode: GameMode,
+        pos: crate::math::Vec3d,
+        is_op: bool,
+        client_version: pumpkin_util::version::JavaMinecraftVersion,
+    ) -> Vec<SideEffect> {
+        let effects =
+            self.on_join_with_version(uuid, name, entity_id, gamemode, pos, is_op, client_version);
+        if let Some(gp) = self.players.get_mut(&uuid) {
+            gp.via_order = if crate::protocol_compat::is_native_host_version(client_version) {
+                crate::protocol_compat::ViaOrder::Native
+            } else {
+                crate::protocol_compat::ViaOrder::HostTranslated
+            };
+        }
+        effects
     }
 
     /// Ensure a `GrimPlayer` exists before `PlayerJoinEvent` fires (PumpkinMC sends `CLogin`,
@@ -322,6 +382,11 @@ impl GrimRuntime {
     pub fn reload(&mut self) -> Result<String, String> {
         let new_cfg = GrimConfig::load_or_create(&self.config_path)?;
         let new_flags = FlagConfig::load_or_create(&self.flags_path)?;
+        Ok(self.reload_from_configs(new_cfg, new_flags))
+    }
+
+    /// Apply freshly parsed configs (used by host-managed storage such as Calcite `data_folder`).
+    pub fn reload_from_configs(&mut self, new_cfg: GrimConfig, new_flags: FlagConfig) -> String {
         let msg = new_cfg
             .messages
             .reloaded
@@ -334,7 +399,7 @@ impl GrimRuntime {
         self.discord.reload(new_cfg.discord.clone());
         self.config = new_cfg;
         self.flag_config = new_flags;
-        Ok(msg)
+        msg
     }
 
     #[must_use]

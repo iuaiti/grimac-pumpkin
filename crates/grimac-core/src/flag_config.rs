@@ -383,6 +383,14 @@ impl Default for FlagConfig {
 }
 
 impl FlagConfig {
+    /// Parse and normalize `flags.toml` from a TOML string (used by host-managed storage such as Calcite `data_folder`).
+    pub fn from_toml_str(text: &str) -> Result<Self, String> {
+        let mut cfg: Self =
+            toml::from_str(text).map_err(|e| format!("failed to parse flags.toml: {e}"))?;
+        cfg.normalize();
+        Ok(cfg)
+    }
+
     /// Load `flags.toml` from `path`, creating a richly documented default file if missing.
     pub fn load_or_create(path: &Path) -> Result<Self, String> {
         if !path.exists() {
@@ -396,10 +404,7 @@ impl FlagConfig {
         }
         let text =
             fs::read_to_string(path).map_err(|e| format!("failed to read flags.toml: {e}"))?;
-        let mut cfg: Self =
-            toml::from_str(&text).map_err(|e| format!("failed to parse flags.toml: {e}"))?;
-        cfg.normalize();
-        Ok(cfg)
+        Self::from_toml_str(&text)
     }
 
     /// Clamp config values to safe bounds.

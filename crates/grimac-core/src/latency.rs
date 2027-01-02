@@ -4,24 +4,59 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Current monotonic-ish timestamp in nanoseconds (process-relative via `OnceLock<Instant>`).
+static HOST_CLOCK_MILLIS: AtomicU64 = AtomicU64::new(0);
+static HOST_MONO_NANOS: AtomicI64 = AtomicI64::new(1);
+
+/// Update the host-supplied wall-clock timestamp in Unix milliseconds.
+///
+/// On `wasm32-unknown-unknown` (no WASI clock), `std::time::Instant::now()` and
+/// `std::time::SystemTime::now()` panic. Host shells (such as Calcite's `calcite_v1`)
+/// feed `server_now_millis` into this hook on every callback so transaction timing,
+/// VL decay windows, and violation timestamps remain accurate across both native
+/// and sandboxed WASM builds.
+pub fn set_host_clock_millis(ms: u64) {
+    let prev = HOST_CLOCK_MILLIS.load(Ordering::Relaxed);
+    if ms >= prev {
+        HOST_CLOCK_MILLIS.store(ms, Ordering::Relaxed);
+    }
+    let target_ns = ms.saturating_mul(1_000_000).min(i64::MAX as u64) as i64;
+    let _ = HOST_MONO_NANOS.fetch_max(target_ns, Ordering::Relaxed);
+}
+
+/// Current monotonic-ish timestamp in nanoseconds.
 #[must_use]
 pub fn now_nanos() -> i64 {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let epoch = EPOCH.get_or_init(Instant::now);
-    epoch.elapsed().as_nanos().min(i64::MAX as u128) as i64
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        let epoch = EPOCH.get_or_init(Instant::now);
+        epoch.elapsed().as_nanos().min(i64::MAX as u128) as i64
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        // Advance strictly by 1ns per call when called multiple times inside the same host ms.
+        HOST_MONO_NANOS.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 /// Current epoch timestamp in milliseconds.
 #[must_use]
 pub fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        HOST_CLOCK_MILLIS.load(Ordering::Relaxed)
+    }
 }
 
 /// Deferred state mutation keyed by transaction ID.

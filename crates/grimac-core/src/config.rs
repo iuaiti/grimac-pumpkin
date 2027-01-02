@@ -636,6 +636,19 @@ pub fn default_punishments() -> Vec<PunishmentGroupConfig> {
 }
 
 impl GrimConfig {
+    /// Parse and normalize configuration from a TOML string (used by host-managed storage such as Calcite `data_folder`).
+    pub fn from_toml_str(text: &str) -> Result<Self, String> {
+        let mut cfg: Self =
+            toml::from_str(text).map_err(|e| format!("failed to parse config: {e}"))?;
+        cfg.normalize();
+        Ok(cfg)
+    }
+
+    /// Serialize this configuration to pretty TOML.
+    pub fn to_toml_string(&self) -> Result<String, String> {
+        toml::to_string_pretty(self).map_err(|e| format!("failed to serialize config: {e}"))
+    }
+
     /// Load configuration from `path`, creating a default TOML file if missing.
     pub fn load_or_create(path: &Path) -> Result<Self, String> {
         if !path.exists() {
@@ -650,10 +663,7 @@ impl GrimConfig {
             return Ok(cfg);
         }
         let text = fs::read_to_string(path).map_err(|e| format!("failed to read config: {e}"))?;
-        let mut cfg: Self =
-            toml::from_str(&text).map_err(|e| format!("failed to parse config: {e}"))?;
-        cfg.normalize();
-        Ok(cfg)
+        Self::from_toml_str(&text)
     }
 
     /// Apply GrimAC bounds normalization matching `BaseConfigManager` and check `onReload`.

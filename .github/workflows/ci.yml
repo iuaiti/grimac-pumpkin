@@ -1,8 +1,8 @@
-name: Build and Test GrimAC-Pumpkin (WASM)
+name: Build and Test UAC for Calcite (Rust + WASM)
 
 on:
   push:
-    branches: [main, master]
+    branches: [calcite]
   pull_request:
   workflow_dispatch:
 
@@ -17,17 +17,17 @@ env:
   GRIM_COMMIT: 509db8228f475b185881a7978fe093df2f1d7d9d
 
 jobs:
-  core-tests:
-    name: Check, Clippy & Test (grimac-core)
+  tests:
+    name: Check, Clippy & Test (grimac-core + uac-calcite)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Checkout grimac-pumpkin
+      - name: Checkout UAC (calcite)
         uses: actions/checkout@v4
         with:
           path: grimac-pumpkin
 
-      - name: Checkout PumpkinMC (pinned commit)
+      - name: Checkout vanilla 26.4.1 data/protocol crates (pinned)
         run: |
           mkdir -p Pumpkin
           cd Pumpkin
@@ -55,32 +55,32 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Cache Cargo artifacts (core)
+      - name: Cache Cargo artifacts (workspace tests)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: grimac-pumpkin
-          shared-key: grimac-core-${{ env.PUMPKIN_COMMIT }}
+          shared-key: uac-calcite-tests-${{ env.PUMPKIN_COMMIT }}
 
-      - name: Cargo check (grimac-core)
-        run: cargo check --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --all-targets
+      - name: Cargo check (workspace)
+        run: cargo check --manifest-path grimac-pumpkin/Cargo.toml --workspace --all-targets
 
-      - name: Cargo clippy (grimac-core)
-        run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --all-targets
+      - name: Cargo clippy (workspace)
+        run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml --workspace --all-targets
 
-      - name: "Cargo test (grimac-core: unit + outbound + dual legit/cheat E2E)"
-        run: cargo test --manifest-path grimac-pumpkin/Cargo.toml -p grimac-core --no-fail-fast -- --nocapture
+      - name: Cargo test (grimac-core parity/E2E + uac-calcite ABI/Refract/auto-kick)
+        run: cargo test --manifest-path grimac-pumpkin/Cargo.toml --workspace --no-fail-fast -- --nocapture
 
-  build-wasm:
-    name: Build WASM Component (wasm32-wasip3)
+  build-calcite:
+    name: Build Calcite Native (.so) & Sandboxed WASM (plugin.wasm)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Checkout grimac-pumpkin
+      - name: Checkout UAC (calcite)
         uses: actions/checkout@v4
         with:
           path: grimac-pumpkin
 
-      - name: Checkout PumpkinMC (pinned commit)
+      - name: Checkout vanilla 26.4.1 data/protocol crates (pinned)
         run: |
           mkdir -p Pumpkin
           cd Pumpkin
@@ -90,115 +90,122 @@ jobs:
           git checkout -q FETCH_HEAD
           git rev-parse --short HEAD
 
-      - name: Install Rust stable + wasm32-wasip3 target
+      - name: Install Rust stable + wasm32-unknown-unknown target
         run: |
           rustup update stable
           rustup default stable
-          rustup target add wasm32-wasip3
+          rustup target add wasm32-unknown-unknown
           rustup component add clippy
           rustc --version
           cargo --version
 
-      - name: Cache Cargo artifacts (wasm)
+      - name: Cache Cargo artifacts (calcite build)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: grimac-pumpkin
-          shared-key: grimac-wasm-${{ env.PUMPKIN_COMMIT }}
+          shared-key: uac-calcite-build-${{ env.PUMPKIN_COMMIT }}
 
-      - name: Cargo clippy (wasm32-wasip3)
-        run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml -p grimac-pumpkin --target wasm32-wasip3
+      - name: Cargo clippy (wasm32-unknown-unknown)
+        run: cargo clippy --manifest-path grimac-pumpkin/Cargo.toml -p uac-calcite --target wasm32-unknown-unknown
 
-      - name: Cargo build release WASM component
-        run: cargo build --manifest-path grimac-pumpkin/Cargo.toml -p grimac-pumpkin --release --target wasm32-wasip3
+      - name: Build universal Calcite WASM module (plugin.wasm)
+        run: cargo build --manifest-path grimac-pumpkin/Cargo.toml -p uac-calcite --release --target wasm32-unknown-unknown
 
-      - name: Inspect WASM output
-        run: ls -lh grimac-pumpkin/target/wasm32-wasip3/release/grimac_pumpkin.wasm
+      - name: Build native Linux x64 Calcite library (linux-x64.so)
+        run: cargo build --manifest-path grimac-pumpkin/Cargo.toml -p uac-calcite --release
 
-      - name: Upload WASM plugin artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: grimac_pumpkin-wasm32-wasip3
-          path: grimac-pumpkin/target/wasm32-wasip3/release/grimac_pumpkin.wasm
-          if-no-files-found: error
-
-  smoke-test:
-    name: Live Headless PumpkinMC WASM E2E (Commands + Legit + Cheat Bot)
-    needs: [core-tests, build-wasm]
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - name: Checkout grimac-pumpkin (for live E2E bot script)
-        uses: actions/checkout@v4
-        with:
-          path: grimac-pumpkin
-
-      - name: Checkout PumpkinMC (pinned commit)
-        run: |
-          mkdir -p Pumpkin
-          cd Pumpkin
-          git init -q
-          git remote add origin https://github.com/Pumpkin-MC/Pumpkin.git
-          git fetch --depth 1 origin "${PUMPKIN_COMMIT}"
-          git checkout -q FETCH_HEAD
-          git rev-parse --short HEAD
-
-      - name: Install Rust stable toolchain
-        run: |
-          rustup update stable
-          rustup default stable
-          rustc --version
-          cargo --version
-
-      - name: Cache Pumpkin binary artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: Pumpkin
-          shared-key: pumpkin-bin-${{ env.PUMPKIN_COMMIT }}
-
-      - name: Build headless PumpkinMC server
-        run: cargo build --manifest-path Pumpkin/Cargo.toml --bin pumpkin
-
-      - name: Download WASM plugin artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: grimac_pumpkin-wasm32-wasip3
-          path: smoke-run/plugins
-
-      - name: Boot PumpkinMC & run Live TCP E2E (OP commands + Legit bot + Cheat bot)
-        timeout-minutes: 8
+      - name: Verify WASM imports/exports and native symbols for calcite_v1
         run: |
           set -euo pipefail
-          cd smoke-run
-          cat > pumpkin.toml <<'EOF'
-          allow_flight = true
+          WASM="grimac-pumpkin/target/wasm32-unknown-unknown/release/uac.wasm"
+          SO="grimac-pumpkin/target/release/libuac.so"
+          ls -lh "$WASM" "$SO"
 
-          [telemetry]
-          enabled = false
+          echo "=== Verifying native Linux x64 calcite_v1 exports ==="
+          nm -D --defined-only "$SO" | grep 'calcite_v1_'
+          for sym in calcite_v1_plugin_abi calcite_v1_bind calcite_v1_on_load calcite_v1_on_unload calcite_v1_on_call; do
+            nm -D --defined-only "$SO" | grep -q " $sym$" || { echo "Missing native export: $sym"; exit 1; }
+          done
 
-          [update_checker]
-          enabled = false
+          echo "=== Verifying WASM module exports and strict calcite_v1-only imports ==="
+          python3 - "$WASM" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          assert data[:8] == b"\x00asm\x01\x00\x00\x00", "invalid WASM header"
+          pos = 8
+          def leb():
+              global pos
+              val = 0
+              shift = 0
+              while True:
+                  b = data[pos]; pos += 1
+                  val |= (b & 0x7F) << shift
+                  if not (b & 0x80):
+                      return val
+                  shift += 7
+          def read_str():
+              global pos
+              n = leb()
+              s = data[pos:pos+n].decode("utf-8")
+              pos += n
+              return s
 
-          [networking.java]
-          enabled = true
-          address = "127.0.0.1:25599"
-          online_mode = false
-          encryption = false
-          view_distance = 4
+          imports = []
+          exports = []
+          while pos < len(data):
+              sec_id = data[pos]; pos += 1
+              sec_len = leb()
+              end = pos + sec_len
+              if sec_id == 2:  # Import section
+                  count = leb()
+                  for _ in range(count):
+                      mod = read_str()
+                      name = read_str()
+                      kind = data[pos]; pos += 1
+                      if kind == 0:
+                          _ = leb()
+                      elif kind == 1:
+                          pos += 1; flags = leb(); _ = leb()
+                          if flags & 1: _ = leb()
+                      elif kind == 2:
+                          flags = leb(); _ = leb()
+                          if flags & 1: _ = leb()
+                      elif kind == 3:
+                          pos += 2
+                      imports.append((mod, name))
+              elif sec_id == 7:  # Export section
+                  count = leb()
+                  for _ in range(count):
+                      name = read_str()
+                      kind = data[pos]; pos += 1
+                      _ = leb()
+                      exports.append((name, kind))
+              pos = end
 
-          [networking.bedrock]
-          enabled = false
+          print(f"WASM imports ({len(imports)}): {[f'{m}.{n}' for m, n in imports[:10]]} ...")
+          bad_mods = sorted({m for m, _ in imports if m != "calcite_v1"})
+          assert not bad_mods, f"Forbidden non-calcite_v1 WASM import modules: {bad_mods}"
+          export_names = {n for n, _ in exports}
+          print(f"WASM exports: {sorted(export_names)}")
+          for req in ("memory", "calcite_v1_plugin_abi", "calcite_v1_on_load", "calcite_v1_on_unload", "calcite_v1_on_call"):
+              assert req in export_names, f"Missing required WASM export: {req}"
+          print("WASM ABI check PASSED!")
+          PY
 
-          [plugins]
-          enabled = true
-          ask_permission_confirmation = false
-          allow_unsigned = true
+      - name: Stage Calcite plugin bundle layout
+        run: |
+          mkdir -p dist-calcite/uac/native dist-calcite/uac/assets
+          cp grimac-pumpkin/plugin.toml dist-calcite/uac/plugin.toml
+          cp grimac-pumpkin/capabilities.toml dist-calcite/capabilities.toml
+          cp grimac-pumpkin/LICENSE dist-calcite/uac/assets/LICENSE
+          cp grimac-pumpkin/assets/uac-icon.png dist-calcite/uac/assets/uac-icon.png
+          cp grimac-pumpkin/target/wasm32-unknown-unknown/release/uac.wasm dist-calcite/uac/plugin.wasm
+          cp grimac-pumpkin/target/release/libuac.so dist-calcite/uac/native/linux-x64.so
+          ls -lhR dist-calcite
 
-          [plugins.overrides."grimac-pumpkin"]
-          enabled = true
-          allowed_permissions = [
-            "fs.write.data",
-          ]
-          EOF
-
-          ls -lh plugins/grimac_pumpkin.wasm
-          python3 -u ../grimac-pumpkin/tests/e2e_live_bot.py
+      - name: Upload Calcite plugin artifacts (WASM + native Linux x64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: uac-calcite-bundle
+          path: dist-calcite
+          if-no-files-found: error

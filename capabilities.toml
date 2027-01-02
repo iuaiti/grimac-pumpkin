@@ -1,0 +1,11 @@
+# Operator capability grants for Calcite servers with `require-trusted-plugins = true`.
+# Copy this block into `<server>/plugins/capabilities.toml`.
+# Default Calcite servers (`require-trusted-plugins = false`) grant these automatically.
+[plugins.uac]
+grant = [
+    "raw_packets",
+    "whole_world",
+    "data_folder",
+    "console",
+    "moderation",
+]

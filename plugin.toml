@@ -1,0 +1,56 @@
+id = "uac"
+name = "UAC"
+version = "0.1.0"
+api_version = "1.20"
+# Raw packet interceptions target protocol 779 (Minecraft Java 26.4.1).
+# Multi-version 1.21.4..=26.3 clients are supported via Refract (TrygveDev/refract);
+# clients older than 1.21.4 (< 769) are automatically kicked by UAC on join.
+protocol = [779]
+capabilities = [
+    "events",
+    "commands",
+    "world_write",
+    "player_admin",
+    "console",
+    "moderation",
+    "raw_packets",
+    "whole_world",
+    "data_folder",
+]
+data_folder = "uac"
+
+[soft-dependencies]
+refract = ">=0.1.0"
+
+[directory]
+summary = "Pure-Rust GrimAC simulation anticheat for Calcite (129 checks, Refract 1.21.4-26.4.1 only; legacy <1.21.4 auto-kicked)."
+category = "protection"
+tags = ["anticheat", "grimac", "security", "rust", "refract"]
+homepage = "https://github.com/iuaiti/UAC"
+source = "https://github.com/iuaiti/UAC"
+issues = "https://github.com/iuaiti/UAC/issues"
+license = "GPL-3.0-only"
+commands = [
+    "/uac help",
+    "/uac alerts",
+    "/uac verbose",
+    "/uac brands",
+    "/uac list",
+    "/uac debug [player]",
+    "/uac flags [flag]",
+    "/uac spectate <player>",
+    "/uac stopspectating",
+    "/uac profile <player>",
+    "/uac perf",
+    "/uac log [page]",
+    "/uac history <player> [page]",
+    "/uac dump",
+    "/uac reload",
+    "/uac version",
+]
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "1.0.0"
+players = "no_client_install"

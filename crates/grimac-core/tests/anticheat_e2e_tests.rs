@@ -345,14 +345,20 @@ impl SessionHarness {
     const fn outbound_wire_version(&self) -> JavaMinecraftVersion {
         match self.via_order {
             ViaOrder::ViaBeforeGrim => self.client_ver,
-            ViaOrder::Native | ViaOrder::GrimBeforeVia | ViaOrder::Unknown => V2641,
+            ViaOrder::Native
+            | ViaOrder::GrimBeforeVia
+            | ViaOrder::HostTranslated
+            | ViaOrder::Unknown => V2641,
         }
     }
 
     const fn inbound_wire_version(&self) -> JavaMinecraftVersion {
         match self.via_order {
             ViaOrder::GrimBeforeVia => self.client_ver,
-            ViaOrder::Native | ViaOrder::ViaBeforeGrim | ViaOrder::Unknown => V2641,
+            ViaOrder::Native
+            | ViaOrder::ViaBeforeGrim
+            | ViaOrder::HostTranslated
+            | ViaOrder::Unknown => V2641,
         }
     }
 

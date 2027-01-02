@@ -55,8 +55,11 @@ impl ViolationRecord {
 pub struct ViolationStore {
     path: PathBuf,
     offenders_path: PathBuf,
+    persist_to_fs: bool,
     records: Mutex<VecDeque<ViolationRecord>>,
     kicked_players: Mutex<HashSet<Uuid>>,
+    pending_jsonl: Mutex<Vec<String>>,
+    dirty_offenders: Mutex<bool>,
 }
 
 impl ViolationStore {
@@ -86,9 +89,112 @@ impl ViolationStore {
         Self {
             path,
             offenders_path,
+            persist_to_fs: true,
             records: Mutex::new(loaded),
             kicked_players: Mutex::new(kicked),
+            pending_jsonl: Mutex::new(Vec::new()),
+            dirty_offenders: Mutex::new(false),
         }
+    }
+
+    /// Initialize an in-memory store pre-loaded from host-managed files (e.g. Calcite `data_folder`).
+    /// Writes are buffered in `pending_jsonl` / `dirty_offenders` so the host shell can flush them
+    /// without invoking `std::fs` (which is unavailable on `wasm32-unknown-unknown`).
+    #[must_use]
+    pub fn from_host_files(
+        display_path: PathBuf,
+        violations_jsonl: Option<&str>,
+        offenders_json: Option<&str>,
+    ) -> Self {
+        let mut loaded = VecDeque::new();
+        if let Some(text) = violations_jsonl {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(rec) = serde_json::from_str::<ViolationRecord>(trimmed) {
+                    if loaded.len() >= MAX_MEMORY_RECORDS {
+                        loaded.pop_front();
+                    }
+                    loaded.push_back(rec);
+                }
+            }
+        }
+        let kicked: HashSet<Uuid> = offenders_json
+            .and_then(|s| serde_json::from_str::<Vec<Uuid>>(s).ok())
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
+        let offenders_path = display_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("offenders.json");
+        Self {
+            path: display_path,
+            offenders_path,
+            persist_to_fs: false,
+            records: Mutex::new(loaded),
+            kicked_players: Mutex::new(kicked),
+            pending_jsonl: Mutex::new(Vec::new()),
+            dirty_offenders: Mutex::new(false),
+        }
+    }
+
+    /// Drain serialized JSONL lines queued since the last flush (for host-managed persistence).
+    #[must_use]
+    pub fn drain_pending_jsonl(&self) -> Vec<String> {
+        self.pending_jsonl
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut g| std::mem::take(&mut *g))
+    }
+
+    /// Return pretty JSON for `offenders.json` if `mark_kicked` updated it since the last flush.
+    #[must_use]
+    pub fn take_dirty_offenders_json(&self) -> Option<String> {
+        let mut dirty = self.dirty_offenders.lock().ok()?;
+        if !*dirty {
+            return None;
+        }
+        *dirty = false;
+        drop(dirty);
+        let list: Vec<Uuid> = self.kicked_players.lock().ok()?.iter().copied().collect();
+        serde_json::to_string_pretty(&list).ok()
+    }
+
+    /// Export all in-memory records into a JSONL string (for host-managed `/grim history copy`).
+    pub fn export_jsonl(&self) -> Result<(usize, String), String> {
+        let snapshot: Vec<ViolationRecord> = self
+            .records
+            .lock()
+            .map_err(|_| "violation store lock poisoned".to_owned())?
+            .iter()
+            .cloned()
+            .collect();
+        let mut out = String::new();
+        for rec in &snapshot {
+            let line = serde_json::to_string(rec)
+                .map_err(|e| format!("failed to serialize record: {e}"))?;
+            out.push_str(&line);
+            out.push('\n');
+        }
+        Ok((snapshot.len(), out))
+    }
+
+    /// Import records from a JSONL string (for host-managed `/grim history migrate`).
+    #[must_use]
+    pub fn import_jsonl(&self, text: &str) -> usize {
+        let mut imported = 0_usize;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<ViolationRecord>(trimmed) {
+                self.record(rec);
+                imported += 1;
+            }
+        }
+        imported
     }
 
     #[must_use]
@@ -108,25 +214,33 @@ impl ViolationStore {
             g.insert(uuid);
             g.iter().copied().collect()
         });
-        if let Some(list) = snapshot {
-            if let Some(parent) = self.offenders_path.parent() {
-                let _ = fs::create_dir_all(parent);
+        if self.persist_to_fs {
+            if let Some(list) = snapshot {
+                if let Some(parent) = self.offenders_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(json) = serde_json::to_string_pretty(&list) {
+                    let _ = fs::write(&self.offenders_path, json);
+                }
             }
-            if let Ok(json) = serde_json::to_string_pretty(&list) {
-                let _ = fs::write(&self.offenders_path, json);
-            }
+        } else if let Ok(mut dirty) = self.dirty_offenders.lock() {
+            *dirty = true;
         }
     }
 
     pub fn record(&self, rec: ViolationRecord) {
         if let Ok(line) = serde_json::to_string(&rec) {
-            if let Some(parent) = self.path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.path) {
-                let mut writer = BufWriter::new(file);
-                let _ = writeln!(writer, "{line}");
-                let _ = writer.flush();
+            if self.persist_to_fs {
+                if let Some(parent) = self.path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.path) {
+                    let mut writer = BufWriter::new(file);
+                    let _ = writeln!(writer, "{line}");
+                    let _ = writer.flush();
+                }
+            } else if let Ok(mut pending) = self.pending_jsonl.lock() {
+                pending.push(line);
             }
         }
         if let Ok(mut guard) = self.records.lock() {
